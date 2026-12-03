@@ -9,7 +9,7 @@ inline float tf_trig(float x, int cosine) {
   int n = int(nf);
   float r = fma(-nf, 1.5703125f, x);
   r = fma(-nf, 0.00048382679233327508f, r);
-  r = fma(-nf, 7.9466273561479284e-12f, r);
+  r = fma(-nf, 2.5633440682570896e-12f, r);
   float z = r * r;
   float s = 1.6059044372074283e-10f;
   s = fma(s, z, -2.5052107943679403e-08f);
@@ -35,7 +35,7 @@ inline std::string metal_trig_source() {
  float nf=floor(fma(x,0.63661974668502808f,0.5f)); int n=int(nf);
  float r=fma(-nf,1.5703125f,x);
  r=fma(-nf,0.00048382679233327508f,r);
- r=fma(-nf,7.9466273561479284e-12f,r);
+ r=fma(-nf,2.5633440682570896e-12f,r);
  float z=r*r;
  float s=1.6059044372074283e-10f;
  s=fma(s,z,-2.5052107943679403e-08f);

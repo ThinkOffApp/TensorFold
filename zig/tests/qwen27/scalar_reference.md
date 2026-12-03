@@ -184,7 +184,7 @@ explicit FMA Taylor polynomials (sine degree13, cosine14). Qualification is
 limited to the captured positions 0..4095; this is not a general unbounded
 context trigonometric implementation. GPU/CPU polynomial results agree bitwise
 on all 131,072 captured angles. The candidate full outputs agree with scalar
-FMA replay and change 137 q / 28 k BF16 elements. No serving changes are adopted.
+FMA replay and change 136 q / 28 k BF16 elements. No serving changes are adopted.
 Timings measure standalone q27_rope, not the fused norm/RoPE production kernel.
 
 ## Recurrent output, post norm and GDN mixer

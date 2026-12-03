@@ -7,7 +7,7 @@ one total across its two 2048-row command buffers. One entire invocation per
 mode is discarded before cycles begin; per-probe internal warmups also remain.
 """
 import argparse,json,pathlib,subprocess,statistics,datetime
-p=argparse.ArgumentParser();p.add_argument('artifacts',type=pathlib.Path);p.add_argument('repo',type=pathlib.Path);a=p.parse_args();out=a.artifacts/'interleaved-cost';out.mkdir(exist_ok=True)
+p=argparse.ArgumentParser();p.add_argument('artifacts',type=pathlib.Path);p.add_argument('repo',type=pathlib.Path);p.add_argument('--only');a=p.parse_args();out=a.artifacts/'interleaved-cost';out.mkdir(exist_ok=True)
 P=a.artifacts;R=a.repo;metal=R/'zig/kernels/metal';groups=[]
 groups.append(('attention',[0,2],lambda m,pref:[P/'attention_prompt_replay',P/'attention-case',metal,'4096',pref,str(m)],'.json','gpu_command_buffer_ms','sum'))
 groups.append(('inputnorm32',[0,2,3],lambda m,pref:[P/'norm_probe',P/'scalar4096',metal/'qwen27/norm_xs.metal',pref,str(m),'timing'],'.timing.json','gpu_command_buffer_ms','first'))
@@ -15,7 +15,9 @@ for layer in [32,35]:groups.append((f'postnorm{layer}',[0,2],lambda m,pref,layer
 groups.append(('rope',[0,2],lambda m,pref:[P/'rope_probe',P/'rope-case',metal/'qwen27/glue.metal',pref,str(m),'4096'],'.json',None,'heads'))
 groups.append(('mixer32',[0,1,2],lambda m,pref:[P/'mixer_probe',P/'remaining-cases/gdn32',metal/'core/deltanet.metal',pref,str(m),'timing'],'.json','gpu_ms','first'))
 report={'created_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'policy':__doc__,'groups':{}}
+if a.only and (P/'interleaved-cost-results.json').exists():report=json.loads((P/'interleaved-cost-results.json').read_text())
 for name,modes,command,suffix,key,how in groups:
+ if a.only and name!=a.only:continue
  entries={str(m):[] for m in modes}
  for cycle in range(-1,20):
   for mode in (modes if cycle%2==0 else list(reversed(modes))):
