@@ -4,6 +4,26 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 ## Unreleased
 
+- ci: fix cache eviction spiral, add fast PR gate, local CI, and label-triggered checks (#6074).
+
+- CI: speed up `tools/zig/env_names.py` environment-variable scanning (60s -> 9s, bit-identical output) (#6100).
+
+- CUDA: Qwen 3.5, Gemma 4, Nemotron and Flash Next keep their saved prompt states through the shared state walk instead of a loop of their own; the copies and tokens are the same (#2392, part of #1293).
+
+- Inkling 2 Mini on Metal: `TF_INKLING2_PREFILL_CHUNKS=1` (opt-in) skips logits for prompt chunks no token is drawn from and drops host waits the host does not need, about 1% less prompt time on long prompts with identical output text; default off.
+
+- GLM load: `TF_LOAD_PREFETCH`'s readers take only a rank's contiguous part of an EXL3 checkpoint — its tile rows of each expert's `down_proj` trellis and its half of the scales — instead of every tensor whole; gate and up stay whole because their 8 KiB strided rows read 7.4x slower per byte than whole rows on the Spark's NVMe (#5455, refs #5256).
+
+- GLM on CUDA: when every verification window in a step is sampled, the vocabulary is gathered once and every row is sampled together, with the same tokens (#4698).
+
+
+
+- Qwen on CUDA with DFlash2: a bounded draft tree scores only the head rows it reads, about 8% faster on an RTX 5090 with tokens unchanged.
+
+- Qwen 3.5: the looped Qwen3.8-27B adapter's sidecar and tensor headers are checked on load, including a scale that narrows to zero (#5876). Thanks to @philip-pentatonic.
+
+- Inkling 2 Mini on Metal: the prompt kernel reads its key tiles from the cache on M5 (a round at 96K context 28.6 to 21.5 ms, a 45K prompt 1,892 to 2,078 tok/s) (#4645). Thanks to @sethforprivacy.
+
 - Build: the host grammar checks reuse the target grammar library only when the CPU model and features match, so an AVX-512 build no longer crashes the checks on a host without it.
 
 - Multi-machine clusters: a malformed membership message is dropped and logged instead of failing the bring-up, and an oversized control message is refused and released instead of stalling the link.
