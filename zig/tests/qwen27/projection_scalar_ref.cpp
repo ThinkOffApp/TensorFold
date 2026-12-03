@@ -49,7 +49,7 @@ int main(int argc, char **argv) {
   const int threads = std::max(1, atoi(argv[7]));
   if (rows < 1 ||
       !(order == 1 || order == 2 || order == 4 || order == 8 || order == 16 ||
-        order == 32 || order == 64) ||
+        order == 32 || order == 64 || order == 65) ||
       !(splits == 1 || splits == 2 || splits == 4 || splits == 8))
     return 2;
   auto w = read<uint32_t>(dir + "/words.bin");
@@ -97,7 +97,21 @@ int main(int argc, char **argv) {
           for (int gi = first; gi < last; gi++) {
             int g = reverse ? last - 1 - (gi - first) : gi;
             auto product = vdupq_n_f32(0);
-            if (order == 64) {
+            if (order == 65) {
+              // Measured on qk: four-product tree, then one running sum of 16
+              // quads.
+              for (int block = 0; block < 16; block++) {
+                int base = (block % 4) * 2 + (block / 4) * 16;
+                auto mul = [&](int k) {
+                  return vmulq_n_f32(
+                      vld1q_f32(&codes[(size_t(g) * 64 + k) * N + n]),
+                      xf[size_t(r) * K + g * 64 + k]);
+                };
+                auto quad = vaddq_f32(vaddq_f32(mul(base), mul(base + 1)),
+                                      vaddq_f32(mul(base + 8), mul(base + 9)));
+                product = vaddq_f32(product, quad);
+              }
+            } else if (order == 64) {
               float64x2_t lo = vdupq_n_f64(0), hi = lo;
               for (int k = 0; k < 64; k++) {
                 auto q = vld1q_f32(&codes[(size_t(g) * 64 + k) * N + n]);

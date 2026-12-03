@@ -46,3 +46,38 @@ Do not infer NVIDIA rsqrt bits or classify individual CUDA differences from a
 host model alone: Stage A saved counts and first indices, not CUDA norm tensors
 or reduction statistics. Device telemetry must wait for the owner to release
 asus1. No Spark builds or runs are performed by these tools.
+
+## Measured projection association and rsqrt fingerprint
+
+`projection_fingerprint.mm` executes the real `core/qk.metal` source with all
+codes 1, scale 1, bias 0 and synthetic BF16 rows. A separate observer stores the
+existing FP32 accumulator before its original BF16 store. That observer is
+necessary: the BF16 output discards the tiny-term signal. One-large sweeps alone
+are not a unique tree fingerprint; this tool also supports all positive/negative
+large-value pairs, with tiny terms elsewhere. The diagonal pairs replace the
+positive marker and are not interpreted as cancellation probes.
+
+The observed group model is a running FP32 sum of 16 four-product trees. For
+block 0..15, `base = 2*(block%4) + 16*(block/4)`, and its tree is
+`(p[base]+p[base+1]) + (p[base+8]+p[base+9])`. Both pair sums, their sum and the
+running accumulation round to FP32. Mode 65 selects this measured model. Original
+BF16 inputs times integer codes have exact FP32 products in the measured case;
+these probes do not independently distinguish an exact multiply followed by an
+add from an equivalent FMA. Scale/bias FMAs follow the explicit production source.
+
+```
+clang++ -O3 -std=c++17 -ffp-contract=off -fno-fast-math -fobjc-arc zig/tests/qwen27/projection_fingerprint.mm -framework Foundation -framework Metal -o /tmp/projection_fingerprint
+/tmp/projection_fingerprint PREFIX zig/kernels/metal/core/qk.metal 64 sweep 0x1p-25
+/tmp/projection_fingerprint PREFIX_PAIRS zig/kernels/metal/core/qk.metal 64 pairs 0x1p-29
+/tmp/projection_scalar_ref CASE 4096 65 1 0 0 12 RESULT.json
+clang++ -O3 -std=c++17 -ffp-contract=off -fno-fast-math -fobjc-arc zig/tests/qwen27/rsqrt_fingerprint.mm -framework Foundation -framework Metal -o /tmp/rsqrt_fingerprint
+/tmp/rsqrt_fingerprint PREFIX_RSQRT
+```
+
+The rsqrt tool dumps every FP32 input in [1,4), 16,777,216 values, under the norm's
+safe-math/fast-functions compilation settings. It compares 12 host formulas,
+including ARM estimates with one/two Newton steps. The correctly rounded oracle
+uses exact unsigned 128-bit integer inequalities at the adjacent FP32 midpoints,
+with ties to even. FP64 supplies only its initial candidate; each final result
+is checked against the exact boundaries. The dump is an observation of this
+GPU/compiler combination, not a portable closed form or a serving dependency.
