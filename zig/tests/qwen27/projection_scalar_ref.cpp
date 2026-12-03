@@ -44,7 +44,16 @@ int main(int argc, char **argv) {
   const std::string dir = argv[1];
   const int rows = atoi(argv[2]), order = atoi(argv[3]), splits = atoi(argv[4]),
             reverse = atoi(argv[5]), swap = atoi(argv[6]);
-  const int N = 10240, K = 5120, G = 80;
+  int N = 10240, K = 5120;
+  if (std::ifstream(dir + "/shape.bin")) {
+    auto shape = read<int32_t>(dir + "/shape.bin");
+    if (shape.size() != 2 || shape[0] <= 0 || shape[0] % 4 || shape[1] <= 0 ||
+        shape[1] % 64)
+      return 3;
+    N = shape[0];
+    K = shape[1];
+  }
+  const int G = K / 64;
   // argv[7] is thread count; SIMD lanes represent four separate scalar results.
   const int threads = std::max(1, atoi(argv[7]));
   if (rows < 1 ||

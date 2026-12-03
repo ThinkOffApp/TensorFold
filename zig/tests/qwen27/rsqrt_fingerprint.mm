@@ -44,7 +44,10 @@ struct Result {
 };
 int main(int argc, char **argv) {
   @autoreleasepool {
-    if (argc != 2)
+    if (argc != 2 && argc != 3)
+      return 2;
+    int mode = argc == 3 ? atoi(argv[2]) : 0;
+    if (mode < 0 || mode > 3)
       return 2;
     NSString *prefix = @(argv[1]);
     NSError *error = nil;
@@ -54,9 +57,15 @@ int main(int argc, char **argv) {
                        @"i[[thread_position_in_grid]]){float "
                        @"x=as_type<float>(0x3f800000u+i);out[i]=as_type<uint>("
                        @"metal::rsqrt(x));}";
+    if (mode == 1 || mode == 3)
+      source = [source
+          stringByReplacingOccurrencesOfString:@"metal::rsqrt(x)"
+                                    withString:@"1.0f / metal::sqrt(x)"];
     MTLCompileOptions *opts = [MTLCompileOptions new];
     opts.mathMode = MTLMathModeSafe;
-    opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;
+    opts.mathFloatingPointFunctions = mode >= 2
+                                          ? MTLMathFloatingPointFunctionsPrecise
+                                          : MTLMathFloatingPointFunctionsFast;
     NSInteger major =
         NSProcessInfo.processInfo.operatingSystemVersion.majorVersion;
     opts.languageVersion =
@@ -163,8 +172,8 @@ int main(int argc, char **argv) {
     fprintf(f,
             "{\"device\":\"%s\",\"first_input_bits\":\"3f800000\",\"end_input_"
             "bits_exclusive\":\"40800000\",\"inputs\":%u,\"math_mode\":"
-            "\"safe\",\"math_functions\":\"fast\",\"models\":[",
-            d.name.UTF8String, n);
+            "\"safe\",\"math_functions\":\"%s\",\"mode\":%d,\"models\":[",
+            d.name.UTF8String, n, mode >= 2 ? "precise" : "fast", mode);
     for (size_t j = 0; j < r.size(); j++)
       fprintf(f,
               "%s{\"name\":\"%s\",\"misses\":%llu,\"first_input_bits\":\"%"

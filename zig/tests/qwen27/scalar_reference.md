@@ -81,3 +81,31 @@ uses exact unsigned 128-bit integer inequalities at the adjacent FP32 midpoints,
 with ties to even. FP64 supplies only its initial candidate; each final result
 is checked against the exact boundaries. The dump is an observation of this
 GPU/compiler combination, not a portable closed form or a serving dependency.
+
+## Projection coverage and portable inverse candidates
+
+`projection_coverage.py MODEL CAPTURE OUTPUT REFERENCE` extracts all 15 recorded
+projection planes of layers 32/35, including each member of fused z/b/a, k/v and
+gate/up matrices. It records the fused width and the actual prompt split rather
+than deriving a split from the member width. It runs mode 65 at 128 and 4096
+rows. A case's optional `shape.bin` contains little-endian int32 output/input
+widths; old layer-32 qkv cases retain their original default shape.
+
+`rsqrt_fingerprint PREFIX MODE` selects 0=fast rsqrt (original), 1=fast explicit
+`1.0f / sqrt(x)`, 2=precise rsqrt, or 3=precise explicit `1.0f / sqrt(x)`.
+All use safe math; the precise modes change the Metal math-functions option.
+The host comparisons retain explicit FP32 rounding boundaries and the verified
+correctly rounded reciprocal-square-root oracle.
+
+`norm_probe CASE SOURCE PREFIX MODE timing` disables the observer for timing.
+It runs the original norm body with only the candidate inverse expression/math
+option changed, discards one warmup, and saves three Metal command-buffer GPU
+durations in milliseconds. These are local candidate measurements, not a
+throughput benchmark. The normal invocation without `timing` retains statistics.
+No candidate is adopted in serving code.
+
+CUDA documents `__frsqrt_rn` for nearest-even reciprocal square root, and
+`__fsqrt_rn` / `__fdiv_rn` for separately rounded square root and division:
+https://docs.nvidia.com/cuda/archive/13.1.1/cuda-math-api/cuda_math_api/group__CUDA__MATH__INTRINSIC__SINGLE.html
+Those are candidate CUDA definitions for later device validation, not a claim
+that the current `rsqrtf` kernel has been changed or tested against these dumps.
