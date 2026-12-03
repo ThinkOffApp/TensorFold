@@ -109,3 +109,24 @@ CUDA documents `__frsqrt_rn` for nearest-even reciprocal square root, and
 https://docs.nvidia.com/cuda/archive/13.1.1/cuda-math-api/cuda_math_api/group__CUDA__MATH__INTRINSIC__SINGLE.html
 Those are candidate CUDA definitions for later device validation, not a claim
 that the current `rsqrtf` kernel has been changed or tested against these dumps.
+
+## Attention head norms
+
+`head_norm_cases.py MODEL CAPTURE OUTPUT` extracts layer35 qraw/kraw, the stored
+head gains, and attn.qnorm/attn.knorm. Q has 24 heads, 256 query values followed
+by 256 gate values per head; K has four contiguous 256-value heads.
+
+`head_norm_ref CASE ROWS DESCENDING INTERMEDIATE OUTPUT.json` models four
+consecutive squares per thread, ascending pairwise reduction in each 32-lane
+warp, then the two warp totals. The inverse is correctly rounded, checked with
+integer midpoint inequalities after exponent normalization. Mode INTERMEDIATE=1
+rounds x*inverse to BF16 before gain multiplication, then rounds the output again.
+DESCENDING=1 and INTERMEDIATE=0 are separate diagnostic deviations, not proposed
+Metal models. CUDA's current head_rows uses descending XOR and one final BF16
+round; no serving code is changed by these tests.
+
+The actual Metal q27_qk_norm_rope/head_norm source already calls
+`precise::rsqrt`, unlike the block norm's fast default. rsqrt_fingerprint mode4
+checks that per-call precise namespace under otherwise fast-functions compile
+settings against the correctly rounded oracle. This primitive therefore needs
+no Mac arithmetic change to share the documented __frsqrt_rn definition.
