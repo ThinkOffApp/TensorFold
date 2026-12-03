@@ -221,3 +221,11 @@ and primitive differences are zero. Optional timing removes extra statistics
 and exp writes, discards one warmup, and saves three GPU durations. Observed and
 unobserved outputs agree for each mode. Timings are local operator diagnostics.
 No CUDA kernels or serving math have been changed by these investigations.
+
+`interleaved_cost.py ARTIFACTS REPO` takes 20 samples per current/candidate
+variant, alternating visit order each cycle. One invocation of every variant
+is discarded first. For probes that internally save three timed runs after a
+warmup, the driver always selects the first timed run, retaining all raw JSON;
+attention saves the sum of its two chunk command buffers. It reports median and
+minimum, and archives the exact commands via this source definition. These are
+operator diagnostic timings, not end-to-end throughput or statistical claims.
