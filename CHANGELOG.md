@@ -4,6 +4,28 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 ## Unreleased
 
+- Tests: the GLM page-disk same-size rewrite test sets a later modification time explicitly, so it no longer flakes on Windows.
+
+- CUDA (GB10): `TF_CUDA_CARVEOUT_SOURCE=daemon` takes the display carveout from a display-memory daemon that lends it in 2 MiB slices, for a box whose driver refuses a DRM dumb buffer; `drm` stays the default, nothing changes with the carveout off, and a daemon that does not answer, a refused claim or a bad key file stops the load with the cause named (#2762, closes #2747). Thanks to @bertholomus.
+
+- CI: a performance receipt committed after the commit it measured passes when only `docs/receipts/` changed since.
+
+- CI: compile-only CUDA/DeepSeek checks use debug mode, host shards deduplicate aggregate children, and `server_tests` runs across 4 parallel shards without 90s idle stalls (#6198).
+
+- Ergo on Metal follows its reference's numerics: rotary cos and sin from fp64 trig rounded to fp32, the global layers' qk_scale and the router weights rounded to bf16, and the router normalised in the reference's order. Other models are unchanged.
+
+- inkling2 cuda: Mini's prompt experts stage their inputs once a block, same bits (stacked on #5929 and #5912) (#5975). Thanks to @jschmied.
+
+- `engines/vulkan_tf`: `gpu.zig` and `kernels_ergo.zig` split into files under 600 lines (moves only).
+
+- `engines/vulkan_tf`: Ergo checkpoints whose config sets `global_attention_scale` to null now load (every published Ergo config does) instead of being refused.
+
+- HIP: dense Qwen 3.5-family ModelOpt NVFP4 and FP8 checkpoints, refused before, load with their codes and E4M3 scales kept as stored (a group scale widens exactly to BF16 at read) and run on their own product kernels, whose rows have the same bits alone or in any round; a ModelOpt checkpoint is refused by name on an fp16 GPU, on more than one rank or with routed experts, and an FP8 weight holding a NaN code is refused at read (#2490). Thanks to @ElderOrb.
+
+- Inkling 2 on CUDA reports no structured-output support and refuses a named or `required` `tool_choice` with a 400 before any prompt work, instead of a late 500 (#6132).
+
+- Build: share one compiled test binary across filtered host test steps on the same unfiltered root module, removing 297 redundant compiles (#6184)
+
 - qwen3_5 cuda: exact prompt attention for 49-1,536-row chunks that fills the card (TF_QWEN_PROMPT_COOP, default off) (#6095). Thanks to @jojomondag.
 
 - Fixed the server's open-call detection to pick the last unclosed <tool_call> opener, so a stray unclosed opener earlier in a reply no longer hides a genuinely (#6124).
