@@ -105,6 +105,7 @@ pub const Engine = struct {
     // weights
     embed_w: u64,
     embed_s: u64,
+    embed_plan: ?@import("cuda_bytehinge.zig").Plan = null, // host directory until the embedding has loaded
     embed_b: u64,
     embed_bits: u8, // 4, 8, or 16 (bf16 rows: EXL3/ModelOpt/TFQ3)
     host_embed: ?cuda.HostBuffer = null, // BF16 rows in mapped host memory when selected or explicitly requested

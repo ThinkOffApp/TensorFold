@@ -4,6 +4,14 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 ## Unreleased
 
+- `engines/vulkan_tf`: `server.zig` split into modules under 600 lines (moves only).
+
+- CUDA: opt-in lossless ByteHinge embedding storage for Qwen3.8-27B NVFP4 (#6086). Thanks to @Maharajahu.
+
+- DFlash: a drafter config that omits `num_target_layers` takes the admitted target's layer count instead of being refused.
+
+
+
 - CI: cache stat-validated running-binary SHA-256 in file_identity, deduplicate test-host shards, and speed up dsv41/glm host gates (#6189)
 
 - Tests: chat templates keep earlier turns' bytes when a turn is added, apart from each template's declared history edit (Qwen3.8, LFM2, Dory, GLM and others).

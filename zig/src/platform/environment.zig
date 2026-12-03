@@ -133,6 +133,7 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_QWEN_POOL_LOG", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0)" },
     .{ .name = "TF_Q27_POCKET_OFF", .scope = .cuda, .kind = .path, .forms = "all, or a list of layer:neuron pairs without control characters (default off)" },
     .{ .name = "TF_Q27_TAIL", .scope = .cuda, .kind = .word, .words = &.{"off"}, .forms = "off (default: each nudged sequence's tail rows)" },
+    .{ .name = "TF_QWEN_BYTEHINGE_EMBED", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; lossless device embedding for dense Qwen3.8-27B ModelOpt NVFP4)" },
     .{ .name = "TF_Q27_GEMM", .scope = .cuda, .kind = .word, .words = &.{"narrow"}, .forms = "narrow (default: 128x128 tiles)" },
     .{ .name = "TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS", .scope = .cuda, .kind = .flag, .forms = "0 or 1" },
     .{ .name = "TENSORFOLD_ROWS_SECOND_SIGHT", .scope = .common, .kind = .flag, .forms = "0 or 1 (1 writes a chained page only after its second keep; default 0)" },

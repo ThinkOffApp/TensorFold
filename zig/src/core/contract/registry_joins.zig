@@ -23,6 +23,7 @@ pub const cuda_after = @import("registry_media.zig").cuda ++
     @import("lane_fused_records.zig").cuda ++
     @import("pocket_records.zig").cuda ++
     @import("minimax_cuda_records.zig").cuda ++
+    @import("bytehinge_cuda_records.zig").cuda ++
     @import("inkling2_cuda_records.zig").cuda ++
     @import("inkling2_dflash2_cuda_records.zig").cuda ++
     @import("ernie5_5_records.zig").cuda ++
