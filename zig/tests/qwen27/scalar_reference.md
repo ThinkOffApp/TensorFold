@@ -186,3 +186,38 @@ context trigonometric implementation. GPU/CPU polynomial results agree bitwise
 on all 131,072 captured angles. The candidate full outputs agree with scalar
 FMA replay and change 137 q / 28 k BF16 elements. No serving changes are adopted.
 Timings measure standalone q27_rope, not the fused norm/RoPE production kernel.
+
+## Recurrent output, post norm and GDN mixer
+
+`remaining_cases.py MODEL CAPTURE OUTPUT` extracts both residual norms and the
+layer32 recurrent case, preserving the two state snapshots. gdn_scalar_ref.cpp
+CLI is CASE MODE OUTPUT.json. Mode3 uses explicit FMAs for ordered dot products
+and state correction. It models eight lanes per value column, 16 consecutive
+key dimensions per lane, ascending XOR 1/2/4 reduction, FP32 decay/state and a
+final BF16 output. Each 2048-row chunk starts from its captured input state.
+It matches all 25,165,824 gdn.y BF16 values and 1,572,864 state-out FP32 values.
+The recurrence itself has no transcendental primitive; decay is an input plane.
+This does not claim that preparation of gdn.q/k/decay is modelled here.
+
+post_norm_ref.cpp CLI: CASE RSQRT_BINADES MODE PREFIX. Mode0 normalizes each
+positive argument to [1,4), uses the measured native rsqrt table and rescales
+by an exact power of two; mode1 uses the integer-checked RNE inverse. Residual
+addition rounds to BF16 before the block norm. Both post norms reproduce all
+20,971,520 outputs with native inverse bits; RNE changes 26 elements at layer32
+and 18 at layer35. The scalar candidate files equal the respective precise
+Metal candidate outputs byte for byte. Original rsqrt remains an open native
+primitive; a 64-MiB measured table is not an analytical implementation.
+
+mixer_probe.mm CLI: CASE DELTANET_METAL PREFIX MODE [timing]. Mode0 native,
+mode1 precise inverse, mode2 precise inverse plus explicit portable exp.
+The exp candidate computes portable_exp2((-z)*FP32(log2(e))) using the same
+polynomial definition as attention. Native scalar replay uses measured inverse
+and exp values, ordered four-value lane FMA sums, ascending warp reduction,
+BF16 normalization before the SiLU gate, FP32 division and final BF16. It matches
+all 25,165,824 elements. Mode1 changes 11 original outputs; mode2 changes 13.
+Mode2's inverse is independently checked by integer midpoint inequalities and
+its exp is computed on the host without an oracle; scalar/GPU output matches
+and primitive differences are zero. Optional timing removes extra statistics
+and exp writes, discards one warmup, and saves three GPU durations. Observed and
+unobserved outputs agree for each mode. Timings are local operator diagnostics.
+No CUDA kernels or serving math have been changed by these investigations.
