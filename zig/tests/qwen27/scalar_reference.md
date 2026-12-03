@@ -162,3 +162,27 @@ The x < -126 flush policy is part of this candidate, not an exp2 ABI promise.
 
 Command-buffer timings are local diagnostic samples, not production throughput.
 They include both prompt chunks and their merges. No serving code is modified.
+
+## Partial RoPE
+
+`rope_cases.py CAPTURE OUTPUT` extracts layer35 q/k normalized inputs and RoPE
+outputs. Layer32 is GDN: RoPE is not applicable. Build rope_probe.mm with the
+same frameworks/options as attention, including -ffp-contract=off. CLI:
+CASE GLUE_METAL PREFIX MODE ROWS; mode0 native, mode2 portable trig candidate.
+The tested text positions use all three equal M-RoPE position planes, theta
+10,000,000, 32 pairs and 64 rotating dimensions within each 256-value head.
+The production expression computes runtime FP32 pow(theta,-d/32), multiplies
+position in FP32, then native cos/sin. It contracts value*cos plus/minus the
+separately rounded partner*sin into an FMA. Native scalar replay using dumped
+frequencies/trig matches all captured q/k output bits; pow/cos/sin remain open
+native primitives. There is no original frequency table.
+
+The candidate shares the 32 native FP32 frequencies as a canonical 128-byte
+table, rather than independently evaluating pow on each backend. portable_trig.h
+specifies nearest quadrant reduction with three split pi/2 constants and
+explicit FMA Taylor polynomials (sine degree13, cosine14). Qualification is
+limited to the captured positions 0..4095; this is not a general unbounded
+context trigonometric implementation. GPU/CPU polynomial results agree bitwise
+on all 131,072 captured angles. The candidate full outputs agree with scalar
+FMA replay and change 137 q / 28 k BF16 elements. No serving changes are adopted.
+Timings measure standalone q27_rope, not the fused norm/RoPE production kernel.
