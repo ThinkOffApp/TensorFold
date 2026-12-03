@@ -130,3 +130,35 @@ The actual Metal q27_qk_norm_rope/head_norm source already calls
 checks that per-call precise namespace under otherwise fast-functions compile
 settings against the correctly rounded oracle. This primitive therefore needs
 no Mac arithmetic change to share the documented __frsqrt_rn definition.
+
+## Prompt attention arithmetic
+
+`attention_cases.py CAPTURE OUTPUT` extracts layer35 query/key/value and attn.y
+bits. Build the two .mm probes with clang++ -O2 -std=c++17 -framework Metal
+-framework Foundation; build attention_scalar_ref.cpp with clang++ -O3
+-std=c++17 -ffp-contract=off -pthread. Replay CLI is CASE METAL_SOURCE_ROOT ROWS
+PREFIX MODE (0 native, 1 precise namespace, 2 portable polynomial). Scalar CLI
+is CASE ROWS MODE LOOKUP CONTRACT OUTPUT.json (mode0 libm/collect inputs,
+mode1 measured native lookup, mode2 portable; CONTRACT=1 explicit scalar FMAs).
+exp2_oracle takes INPUTS.u32 PREFIX MODE and writes interleaved argument/result
+uint32 lookup pairs. Native lookup is empirical, not a closed-form primitive.
+
+The prompt path uses 512-key chunks and 32-key steps. Score halves accumulate
+128 dimensions each using the measured four-product MMA grouping; low half is
+added first. Probabilities remain FP32 for the normalizer but round to FP16 for
+PV. Four lane groups each sum four pairs before a balanced reduction. Online
+normalizer and chunk merge use explicit FMAs; replacing those with separately
+rounded operations breaks equality even with measured native exp2 values.
+
+On the selected 4096-row capture, native GPU replay and scalar replay with
+28,535,467 measured exp2 arguments both match all 25,165,824 BF16 outputs.
+This leaves native fast::exp2 an open primitive. precise::exp2 produces the same
+lookup bits on these arguments. The polynomial in portable_exp2.h instead
+specifies floor range reduction, ten explicit Horner FMAs and a power-of-two
+multiplier. It is not claimed correctly rounded. GPU and scalar candidate
+outputs match each other and differ from the original in 1,076 BF16 elements.
+The oracle checks CPU/GPU polynomial equality on all collected arguments.
+The x < -126 flush policy is part of this candidate, not an exp2 ABI promise.
+
+Command-buffer timings are local diagnostic samples, not production throughput.
+They include both prompt chunks and their merges. No serving code is modified.
