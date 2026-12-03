@@ -30,3 +30,21 @@ test "--handover: POSIX hosts keep it" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     try @import("handover.zig").platform();
 }
+
+fn refusesRemoteHandover(args: []const []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var u: cli.Usage = .{};
+    try std.testing.expectError(error.Usage, cli.parse(arena.allocator(), args, &u));
+    try std.testing.expect(std.mem.indexOf(u8, u.message, "--handover") != null);
+    try std.testing.expect(std.mem.indexOf(u8, u.message, "--prefill-from") != null);
+    try std.testing.expect(std.mem.indexOf(u8, u.message, "not supported yet") != null);
+}
+
+test "handover before remote prefill is refused before startup" {
+    try refusesRemoteHandover(&.{ "m", "--prompt-cache-disk=cache", "--handover", "--prefill-from=http://localhost:8000", "--mcdma-link=test" });
+}
+
+test "remote prefill before handover is refused before startup" {
+    try refusesRemoteHandover(&.{ "m", "--prefill-from=http://localhost:8000", "--mcdma-link=test", "--prompt-cache-disk=cache", "--handover" });
+}
