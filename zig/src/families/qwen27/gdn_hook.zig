@@ -40,8 +40,22 @@ pub const Hook = struct {
         try hook.quant.quant(e, weight.qkv, frame.get(.input), sums, frame.get(.dims), try hook.pool.projected(layer), rows);
         try hook.quant.quant(e, weight.zba, frame.get(.input), sums, frame.get(.dims), frame.get(.mixed), rows);
         e.barrier();
+        const trace = @import("layer_planes.zig");
+        if (trace.on) {
+            const c = frame.config;
+            try trace.record(e, block, "qkv", try hook.pool.projected(layer), rows, @intCast(c.gdnQkvDim()), @intCast(c.gdnQkvDim()));
+            try trace.record(e, block, "z", frame.get(.mixed), rows, @intCast(c.gdnValueDim()), @intCast(c.zbaDim()));
+            var b = frame.get(.mixed);
+            b.offset += c.zbaB() * 2;
+            try trace.record(e, block, "beta", b, rows, @intCast(c.v_heads), @intCast(c.zbaDim()));
+            b.offset = frame.get(.mixed).offset + c.zbaA() * 2;
+            try trace.record(e, block, "alpha", b, rows, @intCast(c.v_heads), @intCast(c.zbaDim()));
+        }
         var operands = try refs(weight, frame);
         operands.out_sums = hook.out_sums;
+        if (trace.on) {
+            if (trace.selected(block)) operands.trace_layer = block;
+        }
         if (hook.accepted_chain) try hook.pool.forwardChain(layer, devicePlan(hook.plan.*, frame), operands, e, hook.quant.prompt) else try hook.pool.forward(layer, devicePlan(hook.plan.*, frame), operands, e);
     }
 

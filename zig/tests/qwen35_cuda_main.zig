@@ -1,4 +1,5 @@
 //! `tf-qwen35-cuda <model> <step|window|tree|prompt|state|mrope|probe|mtp|vision> ...`: rows to compare; usage below.
+pub const qwen35_layer_trace = true;
 const std = @import("std");
 const builtin = @import("builtin");
 const cuda = @import("cuda");
@@ -42,6 +43,7 @@ const usage =
 pub fn main(init: std.process.Init) !u8 {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
+    if (args.len >= 3 and std.mem.eql(u8, args[2], "layer")) return @import("qwen35_cuda_layer.zig").run(init, a, args);
     if (args.len >= 3 and std.mem.eql(u8, args[2], "vision")) {
         const bounded = args.len > 5 and std.mem.eql(u8, args[5], "--bound");
         const first: usize = if (bounded) 8 else 5;

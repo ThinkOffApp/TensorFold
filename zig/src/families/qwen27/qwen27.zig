@@ -56,6 +56,7 @@ pub const taps = @import("taps.zig");
 pub const tap_gather = @import("tap_gather.zig");
 pub const tap_ring = @import("tap_ring.zig");
 /// Staged references: a round's stage rows copied to their planes (tf-qwen27-run --stages).
+pub const layer_planes = @import("layer_planes.zig");
 pub const stage_planes = @import("stage_planes.zig");
 pub const sn_mtp = @import("sn_mtp.zig");
 /// The 27B's Metal sources by name (the kernel contract compiles them as the engine does).

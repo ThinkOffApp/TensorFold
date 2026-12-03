@@ -19,6 +19,7 @@ const hosted = @import("cuda_host_embed.zig");
 const MtpPromptModule = @import("cuda_mtp_prompt.zig");
 pub const PromptTapMode = MtpPromptModule.Mode;
 pub const recurrent = @import("cuda_recurrent.zig");
+pub const layer_trace = @import("cuda_layer_trace.zig");
 pub const stage_fwd = @import("cuda_stage_forward.zig");
 pub const Geometry = geometry.Geometry;
 pub const Cache = caches.Cache;
@@ -298,6 +299,13 @@ pub const Engine = struct {
     pub fn finishWarm(e: *Engine, io: std.Io, started: i96) !void {
         const warm_start = profile.now(io);
         e.startup = .{ .load = warm_start - started };
+        if (layer_trace.on) {
+            if (layer_trace.skip_warmup) {
+                try e.ensureScratch(@max(e.scratch_rows, e.verify_rows));
+                if (e.int8.on) try e.int8.ensureRows(e, e.scratch_rows);
+                return;
+            }
+        }
         errdefer recurrent.shutdown(e);
         e.startup.add(try profile.withCache(e.gpa, io, e, Cache));
     }

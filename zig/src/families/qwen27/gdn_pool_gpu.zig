@@ -60,7 +60,7 @@ pub const Scalars = struct {
 
 pub const DevicePlan = struct { host: Plan, metadata: Metadata };
 /// z, a and b in their own rows, or (zba_stride > 0) views into one fused zba row.
-pub const Refs = struct { z: Ref, a: Ref, b: Ref, output: Ref, scalars: Scalars, zba_stride: u32 = 0, out_sums: ?@import("quant_gpu.zig").Sums = null };
+pub const Refs = struct { trace_layer: if (@import("layer_planes.zig").on) ?usize else void = if (@import("layer_planes.zig").on) null else {}, z: Ref, a: Ref, b: Ref, output: Ref, scalars: Scalars, zba_stride: u32 = 0, out_sums: ?@import("quant_gpu.zig").Sums = null };
 
 pub const Pool = struct {
     budget: Budget,
@@ -219,10 +219,26 @@ pub const Pool = struct {
         // one row a slot kept in place: its prepare writes the next conv window, so no commit or publication follows
         const step = step_rounds and in_place and !prompt and oneRowSegments(plan.host);
         try plan.metadata.upload(plan.host);
+        if (@import("layer_planes.zig").on) {
+            if (refs.trace_layer) |block| {
+                try traceSpan(input_encoder, block, "state.in", prepared.b.state, 1, @intCast(pool.budget.shape.state), "f32");
+                try traceSpan(input_encoder, block, "conv.in", prepared.b.history, 1, @intCast(pool.budget.shape.conv), "bf16");
+            }
+        }
         var pre = profile.begin(pool.profiler, input_encoder, .gdn_prepare);
         errdefer pre.cancel();
         if (step) prepared.prepareStep(pre.encoder, pool.kernels.pre_step) else prepared.prepare(pre.encoder);
         try pre.end();
+        if (@import("layer_planes.zig").on) {
+            if (refs.trace_layer) |block| {
+                const p = prepared.p;
+                try traceSpan(input_encoder, block, "gdn.q", prepared.b.query, p.rows, p.nk * p.dk, "bf16");
+                try traceSpan(input_encoder, block, "gdn.k", prepared.b.key, p.rows, p.nk * p.dk, "bf16");
+                try traceSpan(input_encoder, block, "gdn.v", prepared.b.value, p.rows, p.nv * p.dv, "bf16");
+                try traceSpan(input_encoder, block, "gdn.decay", prepared.b.decay, p.rows, p.nv, "f32");
+                try traceSpan(input_encoder, block, "gdn.beta", prepared.b.mixing, p.rows, p.nv, "bf16");
+            }
+        }
         var scan = profile.begin(pool.profiler, input_encoder, .gdn_scan);
         errdefer scan.cancel();
         const wide = prompt and pool.budget.shape.c.dk == 128 and pool.budget.shape.c.dv % 4 == 0;
@@ -231,6 +247,12 @@ pub const Pool = struct {
             try m.scan(layer, prepared, scan.encoder, pool.kernels.chain_wide_marks);
         } else prepared.scanChain(scan.encoder, if (wide) pool.kernels.chain_wide else pool.kernels.chain, wide);
         try scan.end();
+        if (@import("layer_planes.zig").on) {
+            if (refs.trace_layer) |block| {
+                try traceSpan(input_encoder, block, "gdn.y", prepared.b.recurrent, prepared.p.rows, prepared.p.nv * prepared.p.dv, "bf16");
+                try traceSpan(input_encoder, block, "state.out", prepared.b.next_state, 1, @intCast(pool.budget.shape.state), "f32");
+            }
+        }
         var gate = profile.begin(pool.profiler, input_encoder, .gdn_gate);
         errdefer gate.cancel();
         prepared.gate(gate.encoder);
@@ -429,4 +451,8 @@ fn inPlace(plan: Plan) bool {
 fn refSpan(r: Ref, bytes: usize) !gdn.Span {
     if (r.offset > r.buffer.length() or bytes > r.buffer.length() - r.offset) return error.BadGdnBuffer;
     return .{ .buffer = r.buffer, .offset = r.offset, .bytes = bytes };
+}
+
+fn traceSpan(e: metal.ComputeEncoder, layer: usize, name: []const u8, span: gdn.Span, rows: u32, width: u32, dtype: []const u8) !void {
+    if (@import("layer_planes.zig").on) try @import("layer_planes.zig").typed(e, layer, name, .{ .buffer = span.buffer, .offset = span.offset }, rows, width, width, dtype);
 }

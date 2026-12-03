@@ -20,6 +20,7 @@ pub const Mixer = struct {
 };
 /// Staged references (tf-qwen27-run only): the stream after each stage, the final norm and the head's rows.
 const stage_planes = @import("stage_planes.zig");
+const layer_planes = @import("layer_planes.zig");
 
 /// One exchange: `x` its index, `ref` this rank's `width` columns of the seam in the window's slot for x.
 pub const Seam = struct { x: u32, ref: Ref };
@@ -127,6 +128,8 @@ pub const Stages = struct {
             try @import("loop.zig").preMhc(&m.mhc.?, &m.kernels, m.config, index, layer, m.weights.mhc[m.config.exec_phys[index]], &s.hidden, &s.residual, &s.pending, f, s.rows, e, tap);
             return;
         }
+        if (layer_planes.on) try layer_planes.record(e, index, "input.h", s.hidden, s.rows, h, h);
+        if (s.pending) |pending| if (layer_planes.on) try layer_planes.record(e, index, "input.r", pending, s.rows, h, h);
         // The direction for the block before this one rides along with the norm that adds that block's output.
         const dir = if (s.pending != null) s.direction(index - 1) else null;
         if (dir) |d| {
@@ -153,6 +156,8 @@ pub const Stages = struct {
             lane.enc.barrier();
             return;
         }
+        if (layer_planes.on) try layer_planes.record(lane.enc, index, "pre.h", s.hidden, s.rows, @intCast(m.config.hidden), @intCast(m.config.hidden));
+        if (layer_planes.on) try layer_planes.record(lane.enc, index, "input.norm", m.frame.get(.input), s.rows, @intCast(m.config.hidden), @intCast(m.config.hidden));
         switch (layerAt(m, index).mixer) {
             .linear => |g| try s.hooks.gdn(s.hooks.ptr, lane.enc, index, g, &m.frame, s.rows),
             .attention => |a| try s.hooks.attention(s.hooks.ptr, lane.enc, index, a, &m.frame, s.rows),
@@ -184,6 +189,7 @@ pub const Stages = struct {
             e.barrier();
             out_in = f.get(.mixed);
         }
+        if (layer_planes.on) try layer_planes.record(e, index, "mixer", out_in, s.rows, out.k, out.k);
         const out_sums = if (outSums(m, s.reduce)) sums(f, .sums, s.rows) else null;
         const product = if (split_attention) s.reduce.?.next() else null;
         if (product) |sm| try m.kernels.quant(lane.enc, out, out_in, out_sums, f.get(.dims), sm.ref, s.rows) else try m.kernels.quant(lane.enc, out, out_in, out_sums, t.dims, t.at(f.get(.output), h), t.n);
@@ -194,6 +200,7 @@ pub const Stages = struct {
             if (s.reduce.?.broken()) return error.PairFailed;
             e.barrier();
         }
+        if (layer_planes.on) try layer_planes.record(e, index, "out.proj", t.at(f.get(.output), h), t.n, h, h);
         if (m.config.mhc_roles[index] != .none) {
             try @import("loop.zig").postMhcMid(&m.mhc.?, &m.kernels, m.config, layer, m.weights.mhc[m.config.exec_phys[index]], f, s.rows, e);
         } else {
@@ -202,6 +209,8 @@ pub const Stages = struct {
             std.mem.swap(Ref, &s.hidden, &s.residual);
             if (stage_planes.on) try stage_planes.record(s.model.glue, e, .{ .mixer = index }, s.hidden, s.rows);
         }
+        if (layer_planes.on) try layer_planes.record(e, index, "post.h", s.hidden, s.rows, h, h);
+        if (layer_planes.on) try layer_planes.record(e, index, "post.norm", f.get(.input), s.rows, h, h);
         if (layer.moe) |*mo| if (!m.moe.?.sorted(mo, m.kernels.prompt)) {
             // decode rows: the routed block runs the shared expert as one more slot of the experts' kernel
             try m.moe.?.block(lane.enc, m.config, mo, f, s.rows, m.kernels.prompt);
@@ -245,10 +254,13 @@ pub const Stages = struct {
             const in_sums: @import("quant_gpu.zig").Sums = .{ .ref = t.sums(f.get(.sums)), .stride = sums(f, .sums, s.rows).stride };
             try m.kernels.quant(e, layer.gu, t.at(f.get(.input), h), in_sums, t.dims, t.at(f.get(.mixed), layer.gu.n), t.n);
             e.barrier();
+            if (layer_planes.on) try layer_planes.record(e, index, "gate", t.at(f.get(.mixed), layer.gu.n), t.n, width, layer.gu.n);
+            if (layer_planes.on) try layer_planes.record(e, index, "up", t.at(up, layer.gu.n), t.n, width, layer.gu.n);
             const act = t.at(f.get(.activated), width);
             try m.kernels.mlp(e, t.at(f.get(.mixed), layer.gu.n), t.at(up, layer.gu.n), t.dims, act, t.sums(f.get(.act_sums)), width, t.n);
         }
         lane.enc.barrier();
+        if (layer_planes.on) try layer_planes.record(e, index, "act", f.get(.activated), s.rows, width, width);
         // Seam B: gate|up gives each rank its columns, so down_proj's full K needs the peer's; `.mlp` keeps it whole.
         var down_in = t.at(f.get(.activated), width);
         const acts = if (s.reduce) |r| r.next() else null;
@@ -273,6 +285,7 @@ pub const Stages = struct {
             if (s.reduce.?.broken()) return error.PairFailed;
             e.barrier();
         }
+        if (layer_planes.on) try layer_planes.record(lane.enc, index, "down", t.at(f.get(.output), h), t.n, h, h);
         if (layer.moe) |*mo| {
             // the shared expert's rows in f.output take the routed experts' weighted rows and the shared gate
             try m.moe.?.block(lane.enc, m.config, mo, f, s.rows, m.kernels.prompt);

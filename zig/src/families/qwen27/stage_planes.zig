@@ -38,6 +38,7 @@ pub const Planes = struct {
     /// Hands a finished round, whose rows start at cache position `first`, to the recorder.
     pub fn end(p: *Planes, first: u32) !void {
         try p.round.end(p.buffer.slice(u8, p.buffer.length()), first);
+        if (@import("layer_planes.zig").on) try @import("layer_planes.zig").end(first);
     }
 };
 

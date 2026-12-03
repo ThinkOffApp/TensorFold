@@ -14,7 +14,7 @@ const help =
     \\tf-qwen27-run --run --model DIR --tokens IDS.json [--max-tokens 256]
     \\  [--chunk 128] [--compare-chunk 16] [--reference GENERATED.json] [--force-length]
     \\  [--no-warmup] [--profile-steps N] [--profile-prompt] [--teacher] [--seams N] [--resume-reply]
-    \\  [--stages DIR]
+    \\  [--stages DIR] [--layer-stages L,L]
     \\IDs and reference files are JSON arrays of unsigned token IDs, already chat-rendered.
     \\Greedy only, drafts off; JSON receipt on stdout, errors on stderr.
     \\--teacher feeds every reference token and records native top2 at all positions; margin timing is diagnostic.
@@ -24,6 +24,7 @@ const help =
     \\--resume-reply: the reply fed again in one pass that keeps no row, then a turn's tail, against decoding it.
     \\--profile-prompt: GPU seconds by class over the timed prompt (split command buffers, so slower than unprofiled).
     \\--stages DIR writes the measured prompt's and decode's staged references (stream per stage, final norm, logits).
+    \\--layer-stages L,L adds selected layer scratch snapshots per prompt chunk (requires --stages and --max-tokens 0).
     \\CPU only: --help or --emit-sources EXISTING_DIR, no Metal device or model load.
 ;
 
@@ -119,6 +120,7 @@ pub fn main(init: std.process.Init) !void {
     var compare: usize = 0;
     var seam_every: usize = 0;
     var stages_dir: ?[]const u8 = null;
+    var layer_stages: ?[]const u8 = null;
     var run = false;
     var force = false;
     var warmup = true;
@@ -155,7 +157,7 @@ pub fn main(init: std.process.Init) !void {
         if (i + 1 >= args.len) return error.MissingValue;
         i += 1;
         const value = args[i];
-        if (std.mem.eql(u8, arg, "--model")) model = value else if (std.mem.eql(u8, arg, "--tokens")) file = value else if (std.mem.eql(u8, arg, "--reference")) reference = value else if (std.mem.eql(u8, arg, "--max-tokens")) count = try std.fmt.parseInt(usize, value, 10) else if (std.mem.eql(u8, arg, "--chunk")) chunk = try std.fmt.parseInt(usize, value, 10) else if (std.mem.eql(u8, arg, "--profile-steps")) profile_steps = try std.fmt.parseInt(usize, value, 10) else if (std.mem.eql(u8, arg, "--compare-chunk")) compare = try std.fmt.parseInt(usize, value, 10) else if (std.mem.eql(u8, arg, "--seams")) seam_every = try std.fmt.parseInt(usize, value, 10) else if (std.mem.eql(u8, arg, "--stages")) stages_dir = value else return error.UnknownOption;
+        if (std.mem.eql(u8, arg, "--model")) model = value else if (std.mem.eql(u8, arg, "--tokens")) file = value else if (std.mem.eql(u8, arg, "--reference")) reference = value else if (std.mem.eql(u8, arg, "--max-tokens")) count = try std.fmt.parseInt(usize, value, 10) else if (std.mem.eql(u8, arg, "--chunk")) chunk = try std.fmt.parseInt(usize, value, 10) else if (std.mem.eql(u8, arg, "--profile-steps")) profile_steps = try std.fmt.parseInt(usize, value, 10) else if (std.mem.eql(u8, arg, "--compare-chunk")) compare = try std.fmt.parseInt(usize, value, 10) else if (std.mem.eql(u8, arg, "--seams")) seam_every = try std.fmt.parseInt(usize, value, 10) else if (std.mem.eql(u8, arg, "--layer-stages")) layer_stages = value else if (std.mem.eql(u8, arg, "--stages")) stages_dir = value else return error.UnknownOption;
     }
     if (!run or model == null or file == null or chunk == 0 or chunk > 2048 or compare > 2048 or count > 65536 or (seam_every > 0 and compare == 0)) return error.BadOptions;
     const ids = try tokens(a, io, file.?);
@@ -192,6 +194,24 @@ pub fn main(init: std.process.Init) !void {
         planes = try q.stage_planes.Planes.init(m.device, &recorder.?, m.frame.capacity, @min(m.frame.capacity, q.gpu_frame.logit_rows));
         q.stage_planes.active = &planes.?;
     }
+    var layer_ids: std.ArrayList(usize) = .empty;
+    defer layer_ids.deinit(init.gpa);
+    var layer_trace: ?q.layer_planes.Trace = null;
+    defer if (layer_trace) |*t| t.deinit();
+    if (layer_stages) |list| {
+        if (stages_dir == null or count != 0) return error.LayerStagesNeedPromptOnlyStages;
+        var iter = std.mem.splitScalar(u8, list, ',');
+        while (iter.next()) |part| {
+            const layer = try std.fmt.parseInt(usize, part, 10);
+            if (layer == 0 or layer >= m.config.layers or std.mem.indexOfScalar(usize, layer_ids.items, layer) != null) return error.BadStageLayer;
+            try layer_ids.append(init.gpa, layer);
+        }
+        layer_trace = .{ .a = init.gpa, .io = io, .device = m.device, .glue = m.glue, .dir = stages_dir.?, .layers = layer_ids.items };
+        q.layer_planes.active = &layer_trace.?;
+    }
+    defer if (layer_trace != null) {
+        q.layer_planes.active = null;
+    };
     const start = std.Io.Clock.awake.now(io);
     try s.prefill(ids, chunk);
     const prompt_ns = start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
@@ -203,6 +223,7 @@ pub fn main(init: std.process.Init) !void {
     const decode_ns = decode_start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
     q.stage_planes.active = null;
     if (stages_dir) |dir| try recorder.?.write(io, dir);
+    if (layer_trace) |*t| try t.write();
     const decoded = if (compare > 0) try s.fingerprint() else digest;
     const reference_equal = if (expected) |wanted| std.mem.eql(u32, out, wanted) else false;
     if (compare > 0) {

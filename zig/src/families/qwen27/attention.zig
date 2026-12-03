@@ -440,6 +440,7 @@ pub const Attention = struct {
         if (prompt and a.prompt != null and (plan.geometry.shared_prefix or !a.units) and plan.streams == 1) {
             e.barrier();
             try a.promptRows(e, scratch, binding, plan, out, split);
+            if (@import("layer_planes.zig").on) try @import("layer_planes.zig").here(e, "attn.y", out, plan.rows, g.heads * g.dim);
             if (raw_gate) |gate| {
                 e.setPipeline(a.io[9]);
                 bind(e, .{ out, gate });

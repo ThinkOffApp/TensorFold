@@ -26,6 +26,8 @@ const params_at = E.Engine.params_at;
 const mpos_at = E.Engine.mpos_at;
 const src_at = E.Engine.src_at;
 
+const layer_trace = @import("cuda_layer_trace.zig");
+
 pub fn promptTapKeepRows(prompt: bool, total: usize, mode: E.PromptTapMode, tap_from: ?usize) c_int {
     if (!prompt) return 0;
     if (mode == .mtp_direct) return 1; // The final prompt row is fetched after the first target token.
@@ -102,21 +104,35 @@ pub fn body(e: *E.Engine, shape: anytype) !void {
             try mhc.route(e, router.attn_weight, router.attn_bias, total, t_params);
         }
         try e.norm(d.first_add, l.input_norm, total);
+        if (layer_trace.on) try layer_trace.record(e, "pre.h", e.h, total, g.hidden, false);
+        if (layer_trace.on) try layer_trace.record(e, "input.norm", e.x, total, g.hidden, false);
         if (e.learning) |k| try k.input(i, e.h, total);
         switch (l.mixer) {
             .delta => |m| {
                 const di = st.delta.?;
                 const layer: c_int = @intCast(di);
                 try e.projManyPrompt(&.{ m.qkv, m.z, m.a, m.b }, e.x, &.{ e.qkv, e.z, e.a, e.b }, total, prompt);
+                if (layer_trace.on) try layer_trace.record(e, "qkv", e.qkv, total, g.convWidth(), false);
+                if (layer_trace.on) try layer_trace.record(e, "z", e.z, total, g.v_heads * 128, false);
+                if (layer_trace.on) try layer_trace.record(e, "beta", e.b, total, g.v_heads, false);
+                if (layer_trace.on) try layer_trace.record(e, "alpha", e.a, total, g.v_heads, false);
                 if (e.learning) |k| try k.delta(i, e.qkv, e.z, e.b, e.a, total);
                 try e.runPdl(e.fns.gdn_pre, .{ 1, 2 * g.k_heads + g.v_heads, total }, .{ 32, 1, 1 }, .{ geo, e.qkv, t_segs, t_rows, t_par, layer, m.conv, e.a, e.b, m.a_log, m.dt_bias, @as(c_int, @intFromBool(g.arith == .sensenova)), e.q, e.k, e.v, e.g_, e.beta, t_params });
+                if (layer_trace.on) try layer_trace.record(e, "gdn.q", e.q, total, g.k_heads * 128, false);
+                if (layer_trace.on) try layer_trace.record(e, "gdn.k", e.k, total, g.k_heads * 128, false);
+                if (layer_trace.on) try layer_trace.record(e, "gdn.v", e.v, total, g.v_heads * 128, false);
+                if (layer_trace.on) try layer_trace.record(e, "gdn.decay", e.g_, total, g.v_heads, true);
+                if (layer_trace.on) try layer_trace.record(e, "gdn.beta", e.beta, total, g.v_heads, false);
                 // one recorded window of 2+ rows: gdn_pre logged its tails, conv_commit would only return
                 if (!(record and nseg == 1 and total > 1)) try e.run(e.fns.conv_commit, .{ (g.convWidth() + 255) / 256, nseg, 1 }, .{ 256, 1, 1 }, .{ geo, e.qkv, t_segs, t_par, layer, t_params });
                 if (prompt and nseg == 1) {
                     try @import("cuda_prompt.zig").delta(e, di, total);
                     explain.reportRecurrence(.prompt_chain, total, nseg, shape.slots);
                 } else try e.deltaScan(record, shape.slots, nseg, total, layer);
+                if (layer_trace.on) try layer_trace.record(e, "gdn.y", e.y, total, g.v_heads * 128, false);
+                if (layer_trace.on) try layer_trace.record(e, "state.out", 0, 1, g.recBytes() / 4, true);
                 try e.runPdl(e.fns.gdn_post, .{ 1, g.v_heads, total }, .{ 32, 1, 1 }, .{ geo, e.y, e.z, m.norm, g.eps, e.mix, t_params, sums });
+                if (layer_trace.on) try layer_trace.record(e, "mixer", e.mix, total, g.v_heads * 128, false);
                 try e.projAgain(m.out, e.mix, e.r, total, prompt);
             },
             .attention => |m| {
@@ -126,11 +142,18 @@ pub fn body(e: *E.Engine, shape: anytype) !void {
                     try e.projManyPrompt(&.{ m.k, m.v }, e.x, &.{ e.kraw, e.vraw }, total, prompt);
                     if (tail) try e.projAgain(m.q, e.x + t0 * g.hidden * 2, e.qraw + t0 * 2 * aw * 2, rows, prompt);
                 } else try e.projManyPrompt(&.{ m.q, m.k, m.v }, e.x, &.{ e.qraw, e.kraw, e.vraw }, total, prompt);
+                if (layer_trace.on) try layer_trace.record(e, "qraw", e.qraw, total, 2 * aw, false);
+                if (layer_trace.on) try layer_trace.record(e, "kraw", e.kraw, total, g.kv_heads * head_dim, false);
+                if (layer_trace.on) try layer_trace.record(e, "vraw", e.vraw, total, g.kv_heads * head_dim, false);
                 if (e.learning) |k| try k.attention(i, e.qraw, e.kraw, e.vraw, total);
                 const head_norm = if (g.bf16) e.fns.head_norm_shift else e.fns.head_norm;
                 try e.runPdl(head_norm, .{ total * g.q_heads, 1, 1 }, .{ 64, 1, 1 }, .{ e.qraw, m.q_norm, e.qn, @as(c_int, @intCast(g.q_heads)), @as(c_int, @intCast(2 * aw)), @as(c_int, 2 * head_dim), g.eps, t_params });
                 try e.runPdl(head_norm, .{ total * g.kv_heads, 1, 1 }, .{ 64, 1, 1 }, .{ e.kraw, m.k_norm, e.kn, @as(c_int, @intCast(g.kv_heads)), @as(c_int, @intCast(g.kv_heads * head_dim)), @as(c_int, head_dim), g.eps, t_params });
+                if (layer_trace.on) try layer_trace.record(e, "attn.qnorm", e.qn, total, aw, false);
+                if (layer_trace.on) try layer_trace.record(e, "attn.knorm", e.kn, total, g.kv_heads * head_dim, false);
                 try launchPdl(e, if (e.kv8) e.fp8.rope else e.fns.rope, sig.rope, .{ total, g.q_heads + g.kv_heads, 1 }, .{ head_dim, 1, 1 }, .{ geo, e.qn, e.kn, e.vraw, t_segs, t_rows, t_anc, @as(c_int, ai), t_params, mpos, e.rope_table });
+                if (layer_trace.on) try layer_trace.record(e, "attn.qrope", e.qn, total, aw, false);
+                if (layer_trace.on) try layer_trace.record(e, "attn.krope", 0, total, g.kv_heads * head_dim, false);
                 if (unread and last_layer) return; // the keys, values and their rotary rows are all this chunk keeps
                 if (prompt and nseg == 1 and (g.q_heads / g.kv_heads) % 2 == 0) {
                     // a prompt chunk's rows over its own cache: tensor-core tiles in place of the decode partials
@@ -157,6 +180,7 @@ pub fn body(e: *E.Engine, shape: anytype) !void {
                     }
                     try launch(e, e.fns.attn_merge, sig.attn_merge, .{ g.q_heads, total, 1 }, .{ 32, 1, 1 }, .{ geo, e.pm, e.pl, e.po, t_segs, t_rows, t_anc, t_params, e.y });
                 }
+                if (layer_trace.on) try layer_trace.record(e, "attn.y", e.y, total, aw, false);
                 // the tail's rows from their own pointers, so no device row count (0: the launch's rows are real)
                 const gp: u64 = if (tail) 0 else t_params;
                 const y0 = e.y + t0 * aw * 2;
@@ -164,16 +188,20 @@ pub fn body(e: *E.Engine, shape: anytype) !void {
                 const gate_args = .{ geo, y0, e.qraw + t0 * 2 * aw * 2, mix0, @as(c_int, @intCast(rows)), gp, sums };
                 const gate_grid = .{ (rows * aw + 255) / 256, 1, 1 };
                 try launchPdl(e, e.fns.attn_gate, sig.attn_gate, gate_grid, .{ 256, 1, 1 }, gate_args);
+                if (layer_trace.on) try layer_trace.record(e, "mixer", e.mix, total, aw, false);
                 if (e.learning) |k| try k.gated(i, e.mix, total);
                 try e.projAgain(m.o, mix0, e.r + t0 * g.hidden * 2, rows, prompt);
             },
         }
+        if (layer_trace.on) try layer_trace.record(e, "out.proj", e.r, total, g.hidden, false);
         if (d.merge) try mhc.merge(e, total, t_params);
         if (d.route) {
             const router = l.mhc orelse return error.MissingSenseNovaRouter;
             try mhc.route(e, router.ffn_weight, router.ffn_bias, total, t_params);
         }
         try e.norm(d.second_add, l.post_norm, total);
+        if (layer_trace.on) try layer_trace.record(e, "post.h", e.h, total, g.hidden, false);
+        if (layer_trace.on) try layer_trace.record(e, "post.norm", e.x, total, g.hidden, false);
         if (e.learning) |k| try k.post(i, e.h, e.x, total);
         // the tail: its rows' MLP at buffer row 0, their outputs into r at their own rows
         const x0 = e.x + t0 * g.hidden * 2;
@@ -191,11 +219,15 @@ pub fn body(e: *E.Engine, shape: anytype) !void {
                     try e.projAgain(m.gate, x0, e.gate, rows, prompt);
                     try e.projAgain(m.up, x0, e.up, rows, prompt);
                 }
+                if (layer_trace.on) try layer_trace.record(e, "gate", e.gate, rows, g.intermediate, false);
+                if (layer_trace.on) try layer_trace.record(e, "up", e.up, rows, g.intermediate, false);
                 if (e.learning) |k| try k.mlp(i, e.gate, e.up, total);
                 const n: c_longlong = @intCast(rows * g.intermediate);
                 const act_args = .{ e.gate, e.up, e.act, n, rp, @as(c_int, @intCast(g.intermediate)), sums };
                 if (!paired) try e.run(e.fns.mlp_act, .{ (rows * g.intermediate + 1023) / 1024, 1, 1 }, .{ 256, 1, 1 }, act_args);
+                if (layer_trace.on) try layer_trace.record(e, "act", e.act, rows, g.intermediate, false);
                 try e.projAgain(m.down, e.act, r0, rows, prompt);
+                if (layer_trace.on) try layer_trace.record(e, "down", r0, rows, g.hidden, false);
                 if (e.mlp) |k| try k.f(k.ctx, i, e.x, e.r, total, e.taught) else try e.pockets.add(e.stream, i, e.x, e.r, total, e.taught);
             },
             .moe => |m| try e.routedRows(m.router, m.experts, x0, r0, rows, promptMoe(prompt, rows), rp),
