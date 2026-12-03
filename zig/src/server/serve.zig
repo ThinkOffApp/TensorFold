@@ -259,6 +259,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         .cortheon_search_key = env(s, "BRAVE_SEARCH_API_KEY"),
         .saved_conversations = args.learn_conversations,
         .confidential = args.confidential,
+        .handover = args.handover,
         .identity = s.identity,
         .environ = s.environ,
         .tool_id_key = s.tool_id_key,
@@ -266,6 +267,8 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     const srv = server_mod.Server.init(gpa, io, s.engine, s.text, config, if (store.enabled()) &store else null) catch |err| {
         if (err == error.InvalidVisionMarkers)
             std.debug.print("tensorfold: --vision requires added-token markers; image and video input cannot be served safely with this tokenizer\n", .{})
+        else if (err == error.HandoverPlatform)
+            std.debug.print("tensorfold: --handover is not supported on Windows (HandoverPlatform): its bundles need POSIX links and modes\n", .{})
         else
             std.debug.print("tensorfold: the server could not start: {s}\n", .{@errorName(err)});
         return 1;

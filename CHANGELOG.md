@@ -4,6 +4,18 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 ## Unreleased
 
+- CI: cache stat-validated running-binary SHA-256 in file_identity, deduplicate test-host shards, and speed up dsv41/glm host gates (#6189)
+
+- Tests: chat templates keep earlier turns' bytes when a turn is added, apart from each template's declared history edit (Qwen3.8, LFM2, Dory, GLM and others).
+
+- Tests: drafted replies replayed from a kept state or handed back mid-reply never loop, stall or re-verify kept rows, on the MTP and DFlash2 paths.
+
+- Inkling 2 Mini EXL3 on M5 Metal: with the default fast profile, prompts over 256 rows on checkpoints with 4-bit (K=4) expert layers give the right tokens again — the 2D-tiled and SLC prefill read K=4 trellis words on 8-bit instead of 16-bit boundaries and corrupted every reply (#6113, fixes #6112).
+
+- Team Drift step 1: hand a kept prompt state to another session of the same model (#2349) (#5729). Thanks to @ThinkOffApp.
+
+- CI: the perf golden-hash check reports on the PR's own status only, instead of also marking main's commit red.
+
 - Tests: the GLM page-disk same-size rewrite test sets a later modification time explicitly, so it no longer flakes on Windows.
 
 - CUDA (GB10): `TF_CUDA_CARVEOUT_SOURCE=daemon` takes the display carveout from a display-memory daemon that lends it in 2 MiB slices, for a box whose driver refuses a DRM dumb buffer; `drm` stays the default, nothing changes with the carveout off, and a daemon that does not answer, a refused claim or a bad key file stops the load with the cause named (#2762, closes #2747). Thanks to @bertholomus.
