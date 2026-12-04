@@ -1,4 +1,4 @@
-// TEST ONLY. UNCOMPILED / UNRUN. No serving target includes this translation
+// TEST ONLY. See execution receipts for qualification status. No serving target includes this translation
 // unit.
 // nvcc -O3 -std=c++17 -arch=sm_121 -DTF_Q27_PORTABLE_REPLAY=1 \
 //   --fmad=false --ftz=false --prec-div=true --prec-sqrt=true

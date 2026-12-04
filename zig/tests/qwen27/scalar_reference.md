@@ -258,3 +258,27 @@ adoption decision; the measurements are retained in interleaved-cost-results.
 `interleaved_cost.py --samples 40 --only postnorm32` refreshes the noisy norm
 comparison without changing its numerical case. CUDA writing is isolated in
 cuda_replay and remains explicitly UNCOMPILED / UNRUN.
+
+## Device qualification and free-running Mac sensitivity
+
+After explicit release of asus1, the standalone CUDA primitive suite matched
+both inverse oracles over 16,777,216 inputs each, the exp2 candidate over
+28,535,467 arguments, and all sampled trig/log/decay-exp candidates. P/H/G
+matched the original Mac captures; B/A/R/M and the new preparation matched
+candidate Mac outputs. These are isolated operators fed captured Mac operands;
+they do not establish free-running whole-model equality. Exact compiled device
+sources and binary hashes are retained in the execution receipts.
+
+`portable_overlay.py REPO NEW_ARTIFACT_DIR FREQUENCIES.f32` generates a separate
+snapshot with eight reviewable Metal-only transformations. It does not edit the
+tracked serving source. Build only tf-qwen27-run into a separate prefix. It turns
+on the RNE inverse choice and the exp2/exp/log/trig candidates for their operator
+families throughout the full model. The same 4096-row text case (2048 chunks,
+no warmup) can then measure propagation without Mac plane feeding. Compare its
+canonical l32.block.bf16 and l35.block.bf16 with the original capture. A fresh
+native control reproduced both original block files byte for byte. The full
+candidate run changed 20,265,377/20,971,520 layer32 elements and
+20,450,366/20,971,520 layer35 elements; maximum absolute changes 8.5 and 15.25,
+with no nonfinite pairs. These are numerical drift measurements, not generation
+quality or accuracy results. The alternative separately rounded sqrt/div inverse
+cannot be enabled simultaneously with RNE; this combined run selects RNE.
