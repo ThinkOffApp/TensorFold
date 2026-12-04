@@ -282,3 +282,20 @@ candidate run changed 20,265,377/20,971,520 layer32 elements and
 with no nonfinite pairs. These are numerical drift measurements, not generation
 quality or accuracy results. The alternative separately rounded sqrt/div inverse
 cannot be enabled simultaneously with RNE; this combined run selects RNE.
+
+## Token-level candidate diagnostics
+
+`token_metrics.cpp NATIVE_LOGITS CANDIDATE_LOGITS VOCAB OUTPUT.json` compares
+all full-vocabulary BF16 rows. It uses double log-sum-exp and natural-log KL,
+reports both directions, stable first-ID ties, ordered top-two IDs, largest raw
+logit difference and every row's metrics. Its top-two results were independently
+checked against the test runner's receipts; identical-file control gives zero
+KL/difference and complete ID agreement.
+
+For teacher forcing, run both binaries with --teacher --reference pointing to
+the same fresh native continuation, --max-tokens 128 and --stages. Keep the
+full logits.bf16 and index.json logit_positions; unrelated generated hidden
+intermediates may be pruned. The Step1 full prompt has 4608 IDs and SHA256
+007008fe83529bf74d331d89f1b68c9f272cc77dd0cc96b87209ee490220d385;
+its first 4096 IDs equal the separate free-greedy prompt. These are one-prompt
+numerical/token comparisons, not a task accuracy benchmark.
