@@ -415,6 +415,7 @@ void save(std::string p, const void *x, size_t n) {
     throw p;
   f.write((const char *)x, n);
 }
+#ifndef TF_Q27_REPLAY_LIBRARY
 int main(int argc, char **argv) {
   try {
     if (argc != 7) {
@@ -560,3 +561,5 @@ int main(int argc, char **argv) {
     return 2;
   }
 }
+
+#endif // TF_Q27_REPLAY_LIBRARY
