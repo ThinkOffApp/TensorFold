@@ -299,3 +299,16 @@ intermediates may be pruned. The Step1 full prompt has 4608 IDs and SHA256
 007008fe83529bf74d331d89f1b68c9f272cc77dd0cc96b87209ee490220d385;
 its first 4096 IDs equal the separate free-greedy prompt. These are one-prompt
 numerical/token comparisons, not a task accuracy benchmark.
+
+`portable_overlay.py --family rne|exp-log|trig|exp2` isolates one family;
+default `all` retains the combined recipe. RNE changes block/GDN inverses;
+exp-log changes natural exp/log in GDN preparation/post only; exp2 changes
+attention's base-2 exponentials only. Trig includes the canonical frequency table
+whose bits equal native pow for this configuration. Unselected Metal files are
+byte-identical to the source snapshot. Run each fresh 4096-row model case with
+2048 chunks and no Mac plane feeding, comparing canonical l32.block, l35.block
+and final outputs. plane_metrics.cpp reports exact BF16 changes, maximum absolute
+difference, global RMS(diff)/RMS(native), and minimum row cosine, using double
+accumulations. These independent family effects are not additive or accuracy
+measurements. Retain the requested raw planes, input identity, manifests and
+binary hashes; unrelated generated hidden planes may be pruned.
