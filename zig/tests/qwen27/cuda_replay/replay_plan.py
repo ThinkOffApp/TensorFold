@@ -23,7 +23,7 @@ for k,h in [('q',24),('k',4)]:job('rope-'+k,'R-'+k,'rope-case','rope-poly.'+k+'.
 job('gdn','G','remaining-cases/gdn32','remaining-cases/gdn32/gdn.y.bin')
 job('mixer','M','remaining-cases/gdn32','mixer-portable-2.bf16')
 job('preparation','D','preparation-cases/pre32','preparation-portable.gdn.q.bin',extra={'.k.bf16':'preparation-portable.gdn.k.bin','.v.bf16':'preparation-portable.gdn.v.bin','.decay.f32':'preparation-portable.gdn.decay.bin','.beta.bf16':'preparation-portable.gdn.beta.bin'})
-manifest={'created_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'status':'PLAN ONLY; no compilation/execution inferred','scope':'Standalone opt-in test executable, no serving integration. No build/run before explicit Spark release.','jobs':jobs,'source_sha256':hashlib.sha256(pathlib.Path(__file__).with_name('portable_replay.cu').read_bytes()).hexdigest()};(out/'plan.json').write_text(json.dumps(manifest,indent=2));print('Prepared',len(jobs),'jobs; '+('executing explicitly supplied binary' if a.execute else 'plan only, no build or execution'))
+manifest={'created_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'status':'UNCOMPILED / UNRUN','scope':'Standalone opt-in test executable, no serving integration. No build/run before explicit Spark release.','jobs':jobs,'source_sha256':hashlib.sha256(pathlib.Path(__file__).with_name('portable_replay.cu').read_bytes()).hexdigest()};(out/'plan.json').write_text(json.dumps(manifest,indent=2));print('Prepared',len(jobs),'jobs; CUDA UNCOMPILED / UNRUN')
 if a.execute:
  if not a.binary or not a.binary.is_file():p.error('--execute requires --binary pointing to an already built test executable')
  reports=[]
