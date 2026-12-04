@@ -36,4 +36,5 @@ if a.execute:
    if not actual.exists():r.setdefault('extra',{})[suffix]={'missing':True};continue
    aa=actual.read_bytes();bb=want.read_bytes();assert len(aa)==len(bb);count=sum(aa[i:i+item]!=bb[i:i+item] for i in range(0,len(aa),item));r.setdefault('extra',{})[suffix]={'differing':count,'total':len(aa)//item}
   reports.append(r);(out/'run-results.json').write_text(json.dumps(reports,indent=2))
+ manifest['status']='EXECUTED; build provenance requires a separate compiler receipt';manifest['run_results']='run-results.json';(out/'plan.json').write_text(json.dumps(manifest,indent=2))
  if any(r['returncode'] or any(v.get('differing',0) or v.get('missing') for v in r.get('extra',{}).values()) for r in reports):raise SystemExit(1)

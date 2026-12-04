@@ -57,9 +57,14 @@ __device__ float ex2(float x) {
 }
 __device__ float ex(float x) { return ex2(mul(x, 1.4426950408889634074f)); }
 __device__ float lg(float x) {
-  float t = divrn(add(x, -1.f), add(x, 1.f)), z = mul(t, t), p = 1.f / 25.f;
+  const uint32_t c[] = {0x3f800000, 0x3eaaaaab, 0x3e4ccccd, 0x3e124925,
+                        0x3de38e39, 0x3dba2e8c, 0x3d9d89d9, 0x3d888889,
+                        0x3d70f0f1, 0x3d579436, 0x3d430c31, 0x3d321643,
+                        0x3d23d70a};
+  float t = divrn(add(x, -1.f), add(x, 1.f)), z = mul(t, t),
+        p = __uint_as_float(c[12]);
   for (int i = 11; i >= 0; i--)
-    p = fm(p, z, 1.f / float(2 * i + 1));
+    p = fm(p, z, __uint_as_float(c[i]));
   return mul(mul(2.f, t), p);
 }
 __device__ float trig(float x, int cosine) {
@@ -413,7 +418,7 @@ void save(std::string p, const void *x, size_t n) {
 int main(int argc, char **argv) {
   try {
     if (argc != 7) {
-      fprintf(stderr, "OP CASE ROWS EXPECTED OUTPUT PARAM (P:SK, H/R:heads; "
+      fprintf(stderr, "OP CASE ROWS EXPECTED OUTPUT PARAM (P:SK, R:heads; "
                       "otherwise 0)\n");
       return 2;
     }
