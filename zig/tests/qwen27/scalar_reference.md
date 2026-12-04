@@ -312,3 +312,9 @@ difference, global RMS(diff)/RMS(native), and minimum row cosine, using double
 accumulations. These independent family effects are not additive or accuracy
 measurements. Retain the requested raw planes, input identity, manifests and
 binary hashes; unrelated generated hidden planes may be pruned.
+
+`token_ties.py NATIVE_LOGITS CANDIDATE_LOGITS METRICS.json OUTPUT.json` annotates
+raw BF16 top-score ties and KL distribution summaries. Preserve the decoder's
+actual agreement count alongside unique-winner and tied cases. In this case,
+both changed top-1 selections occur at candidate exact ties including the native
+winner; this does not erase the deterministic changes or free-greedy divergence.
