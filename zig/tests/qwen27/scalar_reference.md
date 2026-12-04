@@ -229,3 +229,32 @@ warmup, the driver always selects the first timed run, retaining all raw JSON;
 attention saves the sum of its two chunk command buffers. It reports median and
 minimum, and archives the exact commands via this source definition. These are
 operator diagnostic timings, not end-to-end throughput or statistical claims.
+
+## Remaining preparation planes
+
+preparation_cases.py extracts the actual layer35 input.h/input.r and layer32
+qkv, alpha, beta, convolution history and BF16 convolution/A_log/dt_bias weights.
+The same B definition gives input.norm35 native 0 and RNE 14 changes. The
+preparation probe uses the actual vectorized prompt kernel with its two real
+2048-row history windows. Scalar convolution is four ordered FMAs, BF16 before
+sigmoid, BF16 sigmoid and activation, then four consecutive square FMAs per lane
+and ascending warp sum. Q/K normalize to BF16 before BF16 query/key scaling.
+Native host q/k/decay and all five original GPU preparation outputs match the
+capture exactly. Native exp, log and rsqrt remain open primitive definitions;
+full BF16-input exp samples, actual log arguments and actual final decay-exp
+arguments are persisted separately.
+
+preparation_probe CLI: CASE DELTANET_METAL SLOTS_METAL PREFIX MODE [timing].
+Mode0 native, mode1 RNE inverse only, mode2 RNE plus explicit exp/log candidates.
+Log is a fixed atanh-series polynomial on [1,2], with separately rounded
+(t=(x-1)/(x+1)), thirteen coefficients and explicit Horner FMAs. The shared exp
+candidate is the same exp2 polynomial and FP32 argument conversion as mixer.
+CPU/GPU exp/log primitive comparisons and full q/k/decay candidate outputs agree.
+Mode1 and mode2 each change q14/k6 BF16 values; mode2 changes 105,113 decay FP32
+values (maximum absolute 1.1920929e-7). v and beta stay byte-identical in both.
+Costs refer to the whole fused preparation kernel, not independent per-plane
+costs. Its full polynomial bundle is materially slower and needs an explicit
+adoption decision; the measurements are retained in interleaved-cost-results.
+`interleaved_cost.py --samples 40 --only postnorm32` refreshes the noisy norm
+comparison without changing its numerical case. CUDA writing is isolated in
+cuda_replay and remains explicitly UNCOMPILED / UNRUN.
