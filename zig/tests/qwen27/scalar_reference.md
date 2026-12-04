@@ -1,4 +1,4 @@
-# Local layer 32 arithmetic probes
+# Qwen27 arithmetic references and measured results
 
 Test-only Stage B tools; no serving-source changes. The projection reference uses
 explicit FP32 FMA chains, with four independent output columns in NEON lanes.
@@ -44,8 +44,8 @@ of Metal's fast rsqrt. Counts comparing totals/inverses use raw FP32 bits.
 Results and source/binary/input hashes belong in the external experiment receipt.
 Do not infer NVIDIA rsqrt bits or classify individual CUDA differences from a
 host model alone: Stage A saved counts and first indices, not CUDA norm tensors
-or reduction statistics. Device telemetry must wait for the owner to release
-asus1. No Spark builds or runs are performed by these tools.
+or reduction statistics. Later device qualification checks the explicit shared definitions against
+their specified original or candidate Mac targets.
 
 ## Measured projection association and rsqrt fingerprint
 
@@ -107,8 +107,8 @@ No candidate is adopted in serving code.
 CUDA documents `__frsqrt_rn` for nearest-even reciprocal square root, and
 `__fsqrt_rn` / `__fdiv_rn` for separately rounded square root and division:
 https://docs.nvidia.com/cuda/archive/13.1.1/cuda-math-api/cuda_math_api/group__CUDA__MATH__INTRINSIC__SINGLE.html
-Those are candidate CUDA definitions for later device validation, not a claim
-that the current `rsqrtf` kernel has been changed or tested against these dumps.
+Both definitions were validated on one GB10 with nvcc 13.0.88 as described
+below. The original serving kernels were unchanged.
 
 ## Attention head norms
 
@@ -197,7 +197,7 @@ key dimensions per lane, ascending XOR 1/2/4 reduction, FP32 decay/state and a
 final BF16 output. Each 2048-row chunk starts from its captured input state.
 It matches all 25,165,824 gdn.y BF16 values and 1,572,864 state-out FP32 values.
 The recurrence itself has no transcendental primitive; decay is an input plane.
-This does not claim that preparation of gdn.q/k/decay is modelled here.
+Preparation of gdn.q/k/decay is a separate definition below.
 
 post_norm_ref.cpp CLI: CASE RSQRT_BINADES MODE PREFIX. Mode0 normalizes each
 positive argument to [1,4), uses the measured native rsqrt table and rescales
@@ -220,7 +220,8 @@ its exp is computed on the host without an oracle; scalar/GPU output matches
 and primitive differences are zero. Optional timing removes extra statistics
 and exp writes, discards one warmup, and saves three GPU durations. Observed and
 unobserved outputs agree for each mode. Timings are local operator diagnostics.
-No CUDA kernels or serving math have been changed by these investigations.
+Standalone CUDA reference kernels implement these definitions; serving math
+was unchanged.
 
 `interleaved_cost.py ARTIFACTS REPO` takes 20 samples per current/candidate
 variant, alternating visit order each cycle. One invocation of every variant
@@ -253,15 +254,15 @@ CPU/GPU exp/log primitive comparisons and full q/k/decay candidate outputs agree
 Mode1 and mode2 each change q14/k6 BF16 values; mode2 changes 105,113 decay FP32
 values (maximum absolute 1.1920929e-7). v and beta stay byte-identical in both.
 Costs refer to the whole fused preparation kernel, not independent per-plane
-costs. Its full polynomial bundle is materially slower and needs an explicit
-adoption decision; the measurements are retained in interleaved-cost-results.
+costs. Its full polynomial bundle changes the measured median from 1.1890 to
+1.7382 ms (+46%); samples are retained in interleaved-cost-results.
 `interleaved_cost.py --samples 40 --only postnorm32` refreshes the noisy norm
-comparison without changing its numerical case. CUDA writing is isolated in
-cuda_replay and remains explicitly UNCOMPILED / UNRUN.
+comparison without changing its numerical case. The isolated CUDA replay in cuda_replay was compiled and qualified against
+the specified targets.
 
 ## Device qualification and free-running Mac sensitivity
 
-After explicit release of asus1, the standalone CUDA primitive suite matched
+On one GB10, sm_121, nvcc 13.0.88, the standalone CUDA primitive suite matched
 both inverse oracles over 16,777,216 inputs each, the exp2 candidate over
 28,535,467 arguments, and all sampled trig/log/decay-exp candidates. P/H/G
 matched the original Mac captures; B/A/R/M and the new preparation matched
@@ -313,8 +314,125 @@ accumulations. These independent family effects are not additive or accuracy
 measurements. Retain the requested raw planes, input identity, manifests and
 binary hashes; unrelated generated hidden planes may be pruned.
 
-`token_ties.py NATIVE_LOGITS CANDIDATE_LOGITS METRICS.json OUTPUT.json` annotates
-raw BF16 top-score ties and KL distribution summaries. Preserve the decoder's
-actual agreement count alongside unique-winner and tied cases. In this case,
-both changed top-1 selections occur at candidate exact ties including the native
-winner; this does not erase the deterministic changes or free-greedy divergence.
+`token_ties.py NATIVE_LOGITS CANDIDATE_LOGITS METRICS.json OUTPUT.json` reads
+exact BF16 top-score ties and KL summaries. The 128-row teacher comparison gives
+largest raw logit difference 10.71875; KL(native||candidate), natural logs,
+max 0.4313618786, median 4.864077e-7, mean 0.005630207. Four rows exceed 0.01 and
+two exceed 0.1; reverse KL max is 1.1925301589. Row 0 has the same top token,
+with probability 0.9917945 native versus 0.6229483 candidate.
+
+The deterministic decoder chooses the lowest ID at equal scores. Its top-1
+agreement is **126/128**: 124 rows have a unique common winner, and four rows
+have an exact BF16 top-score tie in one or both runs (rows 12, 26, 31 and 65).
+Both changed selections, rows 12 and 65, are candidate ties that include the
+native winner. There are zero disagreements when both winners are unique.
+This preserves the two actual decoder changes; it does not erase the free-run
+divergence. Ordered top-two ID pairs agree at 120/128 rows.
+
+The free greedy comparison uses the 4096-ID prefix and force-length 128. Its
+first changed token is index 67, native ID494 versus candidate ID12076; 67/128
+aligned IDs are equal. Teacher forcing uses the full 4608-ID prompt, so the two
+context lengths are recorded separately.
+
+## Isolated device replay counts
+
+Qualification used one GB10, sm_121 and nvcc 13.0.88 with
+`-O3 -std=c++17 -DTF_Q27_PORTABLE_REPLAY=1 --fmad=false --ftz=false
+--prec-div=true --prec-sqrt=true`. See cuda_replay/README.md for commands.
+All 30 operations with nonzero captured-input differences have zero replay
+differences: 730,202,112 BF16 and 1,769,472 FP32 elements. Nineteen use the
+original Mac target; eleven use a specified candidate Mac target. The Stage A
+column is the earlier within-layer free / Mac-fed CUDA differing count; both
+started from captured Mac layer inputs. The last column separates the candidate
+target from changes to the original Mac.
+
+| Operation | Stage A CUDA free / Mac-fed | Replay differing / total | Target; difference from original Mac |
+|---|---:|---:|---|
+| 32 alpha | 18,174 / 18,177 | 0 / 196,608 | original Mac |
+| 32 beta | 20,058 / 20,062 | 0 / 196,608 | original Mac |
+| 32 down | 14,414,665 / 7,456,966 | 0 / 20,971,520 | original Mac |
+| 32 gate | 33,688,656 / 21,765,732 | 0 / 71,303,168 | original Mac |
+| 32 gdn.decay | 79,543 / 76,009 | 0 / 196,608 | portable Mac; 105,113 FP32 changed |
+| 32 gdn.k | 3,078,102 / 1,048,443 | 0 / 8,388,608 | portable Mac; 6 BF16 changed |
+| 32 gdn.q | 2,926,144 / 442,703 | 0 / 8,388,608 | portable Mac; 14 BF16 changed |
+| 32 gdn.y | 14,480,653 / 3,384 | 0 / 25,165,824 | original Mac |
+| 32 input.norm | 128 / 128 | 0 / 20,971,520 | portable Mac; 17 BF16 changed |
+| 32 mixer | 15,622,493 / 83 | 0 / 25,165,824 | portable Mac; 13 BF16 changed |
+| 32 out.proj | 14,594,223 / 7,814,361 | 0 / 20,971,520 | original Mac |
+| 32 post.norm | 7,511,526 / 188 | 0 / 20,971,520 | portable Mac; 26 BF16 changed |
+| 32 qkv | 13,951,364 / 13,950,867 | 0 / 41,943,040 | original Mac |
+| 32 state.out | 1,572,849 / 1,069,466 | 0 / 1,572,864 | original Mac |
+| 32 up | 40,087,899 / 25,034,478 | 0 / 71,303,168 | original Mac |
+| 32 z | 6,675,636 / 6,675,411 | 0 / 25,165,824 | original Mac |
+| 35 attn.knorm | 1,956,883 / 1,106,394 | 0 / 4,194,304 | original Mac |
+| 35 attn.krope | 1,953,426 / 1,724 | 0 / 4,194,304 | portable Mac; 28 BF16 changed |
+| 35 attn.qnorm | 11,519,975 / 6,612,376 | 0 / 25,165,824 | original Mac |
+| 35 attn.qrope | 11,527,115 / 10,073 | 0 / 25,165,824 | portable Mac; 136 BF16 changed |
+| 35 attn.y | 14,803,023 / 3,357,846 | 0 / 25,165,824 | portable Mac; 1,076 BF16 changed |
+| 35 down | 15,673,972 / 7,506,400 | 0 / 20,971,520 | original Mac |
+| 35 gate | 36,899,091 / 18,827,160 | 0 / 71,303,168 | original Mac |
+| 35 input.norm | 144 / 144 | 0 / 20,971,520 | portable Mac; 14 BF16 changed |
+| 35 kraw | 1,376,941 / 1,376,898 | 0 / 4,194,304 | original Mac |
+| 35 out.proj | 15,265,702 / 9,088,113 | 0 / 20,971,520 | original Mac |
+| 35 post.norm | 11,235,624 / 137 | 0 / 20,971,520 | portable Mac; 18 BF16 changed |
+| 35 qraw | 15,167,341 / 15,166,818 | 0 / 50,331,648 | original Mac |
+| 35 up | 47,844,135 / 25,537,963 | 0 / 71,303,168 | original Mac |
+| 35 vraw | 1,525,183 / 1,525,077 | 0 / 4,194,304 | original Mac |
+
+
+The remaining Stage A planes pre.h, gdn.v, gdn.beta, post.h, act, block and the
+layer35 mixer had zero captured-input differences. Preparation v/beta outputs
+were also checked against the candidate and original. Layer32 has no RoPE.
+The FP32 decay change is 105,113/196,608 values, maximum absolute 1.1920929e-7;
+it is not a small differing-element count. This is operation-level replay on
+captured operands, not a fused whole-network equality result.
+
+## Independent family runs
+
+Each row below is a fresh full-model run using the 4096-ID prefix, 2048-row
+chunks and no Mac plane feeding. Every count is out of 20,971,520 BF16 values.
+The native control is byte-equal to all three original planes. Final RMS ratio
+is RMS(candidate-native)/RMS(native). All requested outputs are finite.
+
+| Enabled family | l32.block | l35.block | final | Final RMS ratio |
+|---|---:|---:|---:|---:|
+| All | 20,265,377 | 20,450,366 | 20,704,491 | 0.469017 |
+| rne | 20,261,775 | 20,444,105 | 20,697,280 | 0.480278 |
+| exp-log | 20,254,548 | 20,444,140 | 20,722,494 | 0.478438 |
+| trig | 20,043,136 | 20,252,572 | 20,615,029 | 0.454182 |
+| exp2 | 20,187,477 | 20,392,814 | 20,690,696 | 0.455026 |
+
+Each selected family changes only its recorded source calls; every unselected
+candidate-family Metal file is byte-identical to the source snapshot. exp-log
+changes GDN natural exp/log, including preparation and mixer; attention exp2 is
+unchanged. exp2 changes attention only. Trig includes the canonical native
+frequency bits. Each tested single family produces numerical drift; other
+subset combinations were not measured. These counts do not measure each
+family's generation quality or accuracy.
+
+## Measured Mac operator costs
+
+Entries are median/minimum milliseconds from 20 interleaved samples per
+definition, except post.norm32 uses 40. Variant order alternates each cycle,
+with one invocation per variant discarded first. The first internal timed
+sample is selected consistently and all raw samples retained. Attention sums
+its two chunk command buffers; RoPE is standalone, not fused norm/RoPE. Norm
+and mixer observers are disabled. These are operator diagnostics, not model
+throughput measurements.
+
+| Operator | Original | Candidate | Samples |
+|---|---:|---:|---:|
+| input.norm32 | 0.4051/0.3752 | 0.3963/0.3736 | 20 |
+| input.norm35 | 0.3831/0.3733 | 0.3900/0.3725 | 20 |
+| post.norm32 | 0.3959/0.3748 | 0.3927/0.3728 | 40 |
+| post.norm35 | 0.3954/0.3728 | 0.3992/0.3731 | 20 |
+| attn.y35 | 13.0042/12.5897 | 13.1314/12.5085 | 20 |
+| qrope35 | 0.9450/0.9446 | 0.9538/0.9536 | 20 |
+| krope35 | 0.1642/0.1145 | 0.1661/0.1660 | 20 |
+| mixer32 | 0.6624/0.6618 | 0.8538/0.8535 | 20 |
+| GDN preparation32 | 1.1890/1.1837 | 1.7382/1.7367 | 20 |
+
+The exp-enabled mixer candidate is +29% versus original; its RNE-only median/min
+is 0.6861/0.6853 ms. The full preparation bundle is +46%; its RNE-only value is
+1.2076/1.2050 ms. Preparation cost is one fused-kernel measurement, not additive
+per-plane costs. No CUDA producer-throughput timing is supplied.
