@@ -293,6 +293,11 @@ fn resetStream(s: *Session) !void {
 
 /// The conversation as the chat template renders it, with a generation prompt; the caller owns both slices.
 pub fn render(s: *Session, a: std.mem.Allocator) !template.Str {
+    return renderStarts(s, a, null);
+}
+
+/// `render`, and with `starts` the byte where each message's own output starts (sorted, on `a`).
+fn renderStarts(s: *Session, a: std.mem.Allocator, starts: ?*[]usize) !template.Str {
     var list: std.json.Array = .init(a);
     if (s.system.len > 0) {
         var o: std.json.ObjectMap = .empty;
@@ -309,7 +314,7 @@ pub fn render(s: *Session, a: std.mem.Allocator) !template.Str {
     var context: std.json.ObjectMap = .empty;
     try context.put(a, "enable_thinking", .{ .bool = false });
     var diag: template.Diag = .{};
-    return template.renderMarked(a, &s.compiled, .{ .array = list }, .null, .{ .object = context }, s.specials, true, &diag, null) catch |err| {
+    return template.renderMarked(a, &s.compiled, .{ .array = list }, .null, .{ .object = context }, s.specials, true, &diag, starts) catch |err| {
         if (diag.msg.len > 0) std.log.err("qwen4 chat template: {s}", .{diag.msg});
         return err;
     };
@@ -496,6 +501,65 @@ fn chatTurn(s: *Session, text: []const u8, max_new: usize, temperature: f32, pie
     try s.said.appendSlice(a, content);
     try s.said.appendSlice(a, "<|im_end|>");
     stats.context_tokens = @intCast(s.slot.state.pos + s.pending.items.len);
+}
+
+/// Prefills the part every conversation starts with (the rendered text through the system message's <|im_end|>)
+/// into an empty stream, so the first turn prefills only what follows it. Nothing to do without a system message,
+/// with a conversation already under way, or when the template does not put the system message first.
+fn primeStream(s: *Session, stats: *Stats) !void {
+    if (s.system.len == 0 or s.history.items.len > 0 or s.said.items.len > 0) return;
+    const a = s.a;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ta = arena.allocator();
+    const pool = M.objc.Pool.push();
+    defer pool.pop();
+    if (!s.e.healthy()) return error.Qwen4EngineFailed;
+    // A stand-in user message shows where the head ends: at the <|im_end|> that closes what the template writes
+    // before that message's own output (a special token, so the rest tokenizes as it would within the whole text).
+    try s.history.append(a, .{ .role = "user", .content = try a.dupe(u8, "x") });
+    defer {
+        const m = s.history.pop().?;
+        a.free(m.content);
+    }
+    var starts: []usize = &.{};
+    const rendered = try renderStarts(s, ta, &starts);
+    if (starts.len == 0) return;
+    const before = rendered.s[0..starts[starts.len - 1]];
+    const mark = "<|im_end|>";
+    const at = std.mem.lastIndexOf(u8, before, mark) orelse return;
+    const end = at + mark.len;
+    if (std.mem.trim(u8, before[end..], " \n\r\t").len != 0 or std.mem.indexOf(u8, before[0..at], s.system) == null) return;
+    var spans: std.ArrayList(template.Span) = .empty;
+    for (rendered.spans) |sp| if (sp[0] < end) try spans.append(ta, .{ sp[0], @min(sp[1], end) });
+    const ids = if (spans.items.len == 0) try s.tok.encode(ta, rendered.s[0..end]) else try s.tok.encodeMasked(ta, rendered.s[0..end], spans.items);
+    if (ids.len + 2 > s.context) return;
+    try resetStream(s);
+    s.last_prompt.clearRetainingCapacity();
+    try s.last_prompt.appendSlice(a, ids);
+    s.last_ids.clearRetainingCapacity();
+    stats.prompt_tokens = @intCast(ids.len);
+    const t1 = now();
+    prefill(s, ids) catch |err| {
+        resetStream(s) catch {};
+        return err;
+    };
+    stats.prefill_seconds = now() - t1;
+    if (stats.prefill_seconds > 0) stats.prefill_tokens_per_second = @as(f64, @floatFromInt(ids.len)) / stats.prefill_seconds;
+    try s.said.appendSlice(a, rendered.s[0..end]);
+    stats.context_tokens = @intCast(s.slot.state.pos);
+}
+
+/// Optional, after tf_qwen4_open or tf_qwen4_reset: prefills the system message (TF_QWEN4_SYSTEM) ahead of the first
+/// turn, which then prefills only the user's message. Returns 0 on success, also when there was nothing to prefill
+/// (`stats.prompt_tokens` is then 0); the replies are those of an unprimed session.
+pub export fn tf_qwen4_prime(s: *Session, stats: *Stats) c_int {
+    stats.* = .{};
+    primeStream(s, stats) catch |err| {
+        setError(stats, err);
+        return 1;
+    };
+    return 0;
 }
 
 /// Loads the model once (the caller sets TF_QWEN4_* first); null on failure with `stats.error_name` set.
