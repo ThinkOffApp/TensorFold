@@ -30,6 +30,8 @@ pub fn Engine(comptime G: type) type {
         gpu: G = undefined,
         trace: ?@import("node_trace.zig").Sink(B) = null,
         scratch: Scratch = undefined,
+        /// Scratch beyond what one single-row forward is planned for: the room deferred writebacks may hold.
+        retain_limit: usize = 0,
         plan: admission.Plan = undefined,
         slots: []Slot = undefined,
         created: usize = 0,
@@ -64,20 +66,35 @@ pub fn Engine(comptime G: type) type {
             e.model = try Model.init(a, &e.weights, p);
             e.stage = .model;
             if (G.kind == .cuda) @import("load_cache.zig").release(&e.reader.checkpoint, &e.model);
+            // Lazily mapped (iOS): the model holds no checkpoint slice, so nothing stays mapped once it is built.
+            if (e.reader.lazy) e.reader.checkpoint.unmapLazy();
             e.gpu = try loader.load(a, b, &e.c, p);
             e.stage = .gpu;
             e.scratch = try Scratch.open(b, e.plan.scratch, e.plan.scratch);
             e.stage = .scratch;
+            // The fused decode keeps each layer's writeback operands until the next layer's norm, on top of what
+            // the plan counts for a row; it may do so only in the scratch the plan holds beyond one single-row
+            // forward (none with window 1 and one stream, where every layer flushes its writeback instead).
+            var single = o;
+            single.window = 1;
+            single.streams = 1;
+            single.budget = std.math.maxInt(u64);
+            single.config_digest = null;
+            e.retain_limit = e.plan.scratch -| (try admission.Plan.make(&e.c, G.kind, 0, single, p)).scratch;
             e.slots = try a.alloc(Slot, o.streams);
             e.stage = .slots;
             for (e.slots) |*slot| {
-                var state = try State.open(a, b, &e.c, o.capacity, o.window, e.plan.state);
+                var state = try State.openWith(a, b, &e.c, o.capacity, o.window, e.plan.state, o.lean);
                 const last = b.allocate(e.plan.last_logits) catch |err| {
                     state.deinitDrained();
                     return err;
                 };
                 slot.* = .{ .state = state, .last = last };
                 e.created += 1;
+            }
+            if (std.c.getenv("TF_QWEN4_MEM_REPORT") != null) {
+                const l = e.slots[0].state.layout;
+                std.debug.print("QWEN4_MEMORY streams={d} capacity={d} window={d} rows={d} weights_mb={d:.1} scratch_mb={d:.1} state_per_stream_mb={d:.1} (kv_mb={d:.1} frame_mb={d:.2} x{d} frames) logits_mb={d:.2} device_mb={d:.1}\n", .{ o.streams, o.capacity, o.window, e.plan.rows, mib(e.plan.weights), mib(e.plan.scratch), mib(e.plan.state), mib(l.kv_bytes), mib(l.state_bytes), if (o.lean) @as(usize, 3) else o.window + 2, mib(e.plan.last_logits), mib(e.plan.device) });
             }
             return e;
         }
@@ -109,6 +126,8 @@ pub fn Engine(comptime G: type) type {
         }
         pub fn close(e: *Self) !void {
             try e.backend.drain();
+            // The expert pipe holds the GPU's gate and scratch addresses; it is idle before either is released.
+            if (comptime Placed.cacheable) if (e.atLeast(.weights)) if (e.weights.expert_cache) |ec| ec.quiesce() catch {};
             const a = e.a;
             e.drop();
             a.destroy(e);
@@ -160,10 +179,25 @@ pub fn Engine(comptime G: type) type {
                 batch.poison();
                 for (items) |item| item.state.base_valid = false;
                 e.gpu.discard();
+                // A posted expert demand still reads this forward's picks (scratch) and sets the GPU's gate: wait
+                // for the pipe, so no demand outlives the failed forward into a teardown that releases both.
+                if (comptime Placed.cacheable) if (e.weights.expert_cache) |ec| ec.quiesce() catch {};
             }
+            const timed = std.c.getenv("TF_QWEN4_TIME") != null;
+            const t0 = if (timed) nowNs() else 0;
             try e.scratch.rewind(0);
             try batch.begin();
-            var ops: @import("gpu_ops.zig").Ops(G) = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace };
+            var ops: @import("gpu_ops.zig").Ops(G) = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace, .retain_limit = e.retain_limit };
+            // NoDraw reads only each segment's last row, so the head skips the rest (a prefill window's other rows).
+            var last_rows: [64]usize = undefined;
+            if (@TypeOf(after) == NoDraw and e.trace == null and items.len <= last_rows.len) {
+                var at: usize = 0;
+                for (items, 0..) |item, i| {
+                    at += item.tokens.len;
+                    last_rows[i] = at - 1;
+                }
+                ops.head_rows = last_rows[0..items.len];
+            }
             const logits = try graph.forward(&ops, geometry, &batch, tokens);
             off = 0;
             for (items) |item| {
@@ -173,7 +207,18 @@ pub fn Engine(comptime G: type) type {
                 off += item.tokens.len;
             }
             try after.encode(&e.gpu, logits, items);
+            const t1 = if (timed) nowNs() else 0;
             try e.gpu.submit();
+            if (timed) {
+                // Diagnostic only: draining here serializes the next forward behind this one.
+                try e.backend.drain();
+                const t2 = nowNs();
+                std.debug.print("QWEN4_TIME rows={d} encode_us={d} gpu_wait_us={d}\n", .{ count, @divTrunc(t1 - t0, 1000), @divTrunc(t2 - t1, 1000) });
+            }
+            // A pipelined expert demand that fails still releases the GPU's gate, and its failure surfaces only at
+            // the pipe's next post or quiesce; the last routed layer has no later demand in this forward. Wait for
+            // the pipe so logits computed from a failed read never count (the errdefer fails the engine).
+            if (comptime Placed.cacheable) if (e.weights.expert_cache) |ec| try ec.quiesce();
             for (items) |item| (try e.own(item.state)).has_logits = true;
         }
         pub fn keep(e: *Self, slot: *Slot, count: usize) !void {
@@ -197,4 +242,12 @@ pub fn Engine(comptime G: type) type {
             pub fn encode(_: @This(), _: *G, _: Tensor, _: []const Segment) !void {}
         };
     };
+}
+fn mib(bytes: u64) f64 {
+    return @as(f64, @floatFromInt(bytes)) / (1 << 20);
+}
+fn nowNs() i128 {
+    var t: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &t);
+    return @as(i128, t.sec) * std.time.ns_per_s + t.nsec;
 }

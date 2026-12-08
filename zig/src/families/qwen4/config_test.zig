@@ -28,12 +28,13 @@ fn changed(field: []const u8, value: std.json.Value, wanted: []const u8) !void {
 }
 test "Qwen4 admission: every unsupported semantic is refused by name" {
     try changed("new_rotary_method", .{ .string = "unknown" }, "new_rotary_method");
-    try changed("model_type", .{ .string = "qwen4_exp" }, "model_type");
+    try changed("model_type", .{ .string = "qwen4_other" }, "model_type");
     try changed("intermediate_size", .{ .integer = 0 }, "intermediate_size");
     try changed("hidden_act", .{ .string = "gelu" }, "hidden_act");
     try changed("attention_bias", .{ .bool = true }, "attention_bias");
     try changed("attn_output_gate", .{ .bool = false }, "attn_output_gate");
-    try changed("num_experts", .{ .integer = 512 }, "num_experts");
+    // A routed config must be complete: experts without their top-k are refused by the first missing field.
+    try changed("num_experts", .{ .integer = 512 }, "num_experts_per_tok");
     try changed("num_key_value_heads", .{ .integer = 3 }, "num_key_value_heads");
     try changed("indexer_kv_heads", .{ .integer = 2 }, "indexer_kv_heads");
     try changed("indexer_budget", .{ .integer = 7 }, "indexer_budget");

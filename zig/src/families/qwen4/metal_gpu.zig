@@ -2,6 +2,7 @@
 const std = @import("std");
 const cfg = @import("config.zig");
 const core = @import("core");
+const warm = @import("gpu_warm.zig");
 pub fn Gpu(comptime M: type) type {
     const B = @import("metal_storage.zig").Backend(M);
     const Model = @import("model.zig").Model(B);
@@ -14,6 +15,13 @@ pub fn Gpu(comptime M: type) type {
     const Gdn = @import("metal_gdn.zig").Kernels(M);
     const Attention = @import("metal_attention.zig").Kernels(M);
     const Ple = @import("metal_ple.zig").Kernels(M);
+    const Moe = @import("metal_glue.zig").Kernels(M);
+    const Experts = @import("metal_moe.zig").Kernels(M);
+    const Fused = @import("metal_fused.zig").Kernels(M);
+    const tg32 = @import("metal_tg32.zig");
+    const Tg32 = tg32.Kernels(M);
+    const staged = @hasDecl(M, "counters") and @hasDecl(M, "CommandSession");
+    const Stages = if (staged) @import("gpu_stages.zig").Metal(M) else void;
     return struct {
         const Self = @This();
         pub const Storage = B;
@@ -28,10 +36,27 @@ pub fn Gpu(comptime M: type) type {
         gdn: ?Gdn = null,
         attention: ?Attention = null,
         lexical: ?Ple = null,
+        moe: ?Moe = null,
+        experts: ?Experts = null,
+        /// The decode fusions (metal_fused.zig); null with TF_QWEN4_FUSED=0.
+        fused: ?Fused = null,
+        /// The projections on threadgroups of one simdgroup (metal_tg32.zig): loaded with TF_QWEN4_TG32 or for
+        /// TF_QWEN4_GPU_BW_STATE's rows, used only where a TF_QWEN4_TG32 bit says so.
+        narrow: ?Tg32 = null,
         rope: ?M.Buffer = null,
         trace: ?@import("node_trace.zig").Sink(B) = null,
+        gdn_last_only: bool = false,
+        ple_last_only: bool = false,
+        /// The expert cache's host gate (pipelined demand): the GPU signals it after a route and waits on it before
+        /// the experts read their slots.
+        gate: ?M.SharedEvent = null,
+        /// Set by the command buffer of each early expert pass at its end (TF_QWEN4_EXPERT_SPLIT with a filler).
+        early: ?M.SharedEvent = null,
+        /// TF_QWEN4_EXPERT_FORECAST_SRC=1: the mixer's predicted picks, a row a layer, and the event their buffer sets.
+        ahead: ?struct { picks: M.Buffer, told: M.SharedEvent } = null,
         pub fn load(a: std.mem.Allocator, b: *B, c: *const cfg.Config, p: *cfg.Problem, rounding: core.hc_pointwise.Rounding) !Self {
-            _ = b.commands orelse return error.Qwen4CommandSessionMissing;
+            const session = b.commands orelse return error.Qwen4CommandSessionMissing;
+            if (comptime staged) if (@TypeOf(session) == *M.CommandSession) Stages.init(session, b.device);
             const g = try @import("native_admission.zig").check(c, .metal, p);
             var out: Self = .{ .backend = b, .c = c, .rounding = rounding };
             errdefer out.drop();
@@ -40,6 +65,7 @@ pub fn Gpu(comptime M: type) type {
             const projection_text = try Projection.source(a, body, @embedFile("../../../kernels/metal/core/weight_only.metal"), false);
             defer a.free(projection_text);
             out.projection = try Projection.Kernels.load(b.device, projection_text, false);
+            if (comptime staged) @import("gpu_bw_probe.zig").run(M, b.device);
             const activation_text = try Activation.source(a, body, hc_body, @embedFile("../../../kernels/metal/core/hc_activation.metal"), false);
             defer a.free(activation_text);
             out.activation = try Activation.Kernels.load(b.device, activation_text, false);
@@ -47,6 +73,7 @@ pub fn Gpu(comptime M: type) type {
             defer a.free(pointwise_text);
             out.pointwise = try Pointwise.Kernels.load(b.device, pointwise_text, false);
             out.hc = try Hc.load(a, b.device, .{ .hidden = c.hidden, .streams = c.streams });
+            if (@import("metal_fused.zig").enabled()) out.fused = try Fused.load(a, b.device, c.hidden, c.streams);
             var linear = false;
             var has_indexed = false;
             for (c.kinds[0..c.layers]) |layer_kind| {
@@ -66,11 +93,27 @@ pub fn Gpu(comptime M: type) type {
                 out.rope = try b.upload(std.mem.sliceAsBytes(table));
             }
             if (c.ple_count > 0) out.lexical = try Ple.load(a, b.device, c);
+            if (c.routed()) {
+                out.moe = try Moe.load(b.device);
+                out.experts = try Experts.load(a, b.device);
+            }
+            if (tg32.bits() != 0) out.narrow = try Tg32.load(a, b.device) else if (std.c.getenv("TF_QWEN4_GPU_BW_STATE") != null) out.narrow = Tg32.load(a, b.device) catch null;
+            if (comptime staged) @import("gpu_bw_state.zig").run(M, b.device, out.projection.?.mlx8_wide, if (out.narrow) |k| k.mlx8 else null, if (out.experts) |*k| k else null);
             return out;
         }
         fn drop(g: *Self) void {
-            inline for (.{ "lexical", "attention", "gdn", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.deinit();
+            if (comptime staged) Stages.deinit();
+            inline for (.{ "narrow", "fused", "experts", "moe", "lexical", "attention", "gdn", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.deinit();
             if (g.rope) |b| g.backend.release(b);
+            if (g.ahead) |a| {
+                a.told.deinit();
+                g.backend.release(a.picks);
+            }
+            if (g.gate) |e| {
+                warm.close();
+                if (g.early) |x| x.deinit();
+                e.deinit();
+            }
             g.* = undefined;
         }
         pub fn close(g: *Self) !void {
@@ -84,6 +127,7 @@ pub fn Gpu(comptime M: type) type {
             try g.backend.commands.?.begin();
         }
         pub fn submit(g: *Self) !void {
+            warm.end(.idle);
             try g.backend.commands.?.submit();
         }
         pub fn discard(g: *Self) void {
@@ -102,6 +146,9 @@ pub fn Gpu(comptime M: type) type {
             var p = w.params;
             p.rows = @intCast(x.rows);
             if (y.rows != x.rows or y.width != w.params.n) return error.Qwen4ProjectionShape;
+            if (tg32.bits() & 1 != 0) if (g.narrow) |*k| {
+                if (try k.project(try g.encoder(), p, try view(Tg32.View, x), raw(Tg32.View, w.weight), raw(Tg32.View, w.scales), raw(Tg32.View, w.biases), try view(Tg32.View, y))) return;
+            };
             try g.projection.?.encode(try g.encoder(), p, try view(Projection.View, x), raw(Projection.View, w.weight), raw(Projection.View, w.scales), raw(Projection.View, w.biases), try view(Projection.View, y));
         }
         pub fn hcNorm(g: *Self, n: Model.Norm, x: Tensor, sums: Tensor, y: Tensor, eps: f32) !void {
@@ -109,6 +156,51 @@ pub fn Gpu(comptime M: type) type {
             const p: @import("hc_layout.zig").Call = .{ .rows = x.rows, .eps = eps };
             try g.hc.?.encode(try g.encoder(), .sum, p, &.{ try view(Hc.View, x), try view(Hc.View, sums) });
             try g.hc.?.encode(try g.encoder(), .norm, p, &.{ try view(Hc.View, x), try view(Hc.View, sums), raw(Hc.View, n.buffer), try view(Hc.View, y) });
+        }
+        /// Whether the hyper-connection down (and inject) projections and their activations run as one dispatch.
+        pub fn fusesDownInject(g: *const Self, down: Model.Matrix, inject: ?Model.Matrix) bool {
+            if (g.fused == null or g.trace != null) return false;
+            return Fused.downInjectFits(down.params, if (inject) |i| i.params else null);
+        }
+        /// low = hc activation(down . x); with `inject`, inj = hc injection(inject . x): one dispatch.
+        pub fn hcDownInject(g: *Self, down: Model.Matrix, inject: ?Model.Matrix, x: Tensor, low: Tensor, inj: ?Tensor) !void {
+            if (x.kind != .bf16 or x.width != down.params.k or low.rows != x.rows or low.width != down.params.n) return error.Qwen4ProjectionShape;
+            if (inject) |i| if (inj == null or inj.?.rows != x.rows or inj.?.width != i.params.n) return error.Qwen4ProjectionShape;
+            const FV = Fused.View;
+            try g.fused.?.encodeDownInject(try g.encoder(), x.rows, try view(FV, x), raw(FV, down.weight), raw(FV, down.scales), raw(FV, down.biases), down.params, try view(FV, low), if (inject) |i| raw(FV, i.weight) else null, if (inject) |i| i.params else null, if (inj) |t| try view(FV, t) else null);
+        }
+        /// The branch writeback (when given) into h in place, then the stream sums and the normed rows: one dispatch.
+        pub fn hcWbNorm(g: *Self, n: Model.Norm, h: Tensor, branch: ?Tensor, injection: ?Tensor, sums: Tensor, y: Tensor, eps: f32) !void {
+            if (!n.prepared) return error.Qwen4NormNotPrepared;
+            const FV = Fused.View;
+            try g.fused.?.encodeWbNorm(try g.encoder(), h.rows, try view(FV, h), if (branch) |b| try view(FV, b) else null, if (injection) |i| try view(FV, i) else null, raw(FV, n.buffer), try view(FV, sums), try view(FV, y), eps, g.rounding == .hf);
+        }
+        pub fn fusesUpMix(g: *const Self, up: Model.Matrix) bool {
+            return g.fused != null and g.trace == null and g.fused.?.upMixFits(up.params);
+        }
+        /// mixed = hc mix(up . low, normed): one dispatch.
+        pub fn hcUpMix(g: *Self, up: Model.Matrix, low: Tensor, normed: Tensor, mixed: Tensor) !void {
+            if (low.kind != .bf16 or low.width != up.params.k or normed.rows != low.rows or mixed.rows != low.rows or mixed.width != g.c.hidden) return error.Qwen4ProjectionShape;
+            const FV = Fused.View;
+            try g.fused.?.encodeUpMix(try g.encoder(), low.rows, try view(FV, low), raw(FV, up.weight), raw(FV, up.scales), raw(FV, up.biases), up.params, try view(FV, normed), try view(FV, mixed));
+        }
+        pub fn fusesGateUp(g: *const Self, gate: Model.Matrix, up: Model.Matrix) bool {
+            return g.fused != null and g.trace == null and Fused.gateUpFits(gate.params, up.params);
+        }
+        /// act = bf16(silu(gate . x) * (up . x)): one dispatch.
+        pub fn gateUpAct(g: *Self, gate: Model.Matrix, up: Model.Matrix, x: Tensor, act: Tensor) !void {
+            if (x.kind != .bf16 or x.width != gate.params.k or act.rows != x.rows or act.width != gate.params.n) return error.Qwen4ProjectionShape;
+            const FV = Fused.View;
+            try g.fused.?.encodeGateUpAct(try g.encoder(), x.rows, try view(FV, x), gate.params, raw(FV, gate.weight), raw(FV, gate.scales), raw(FV, gate.biases), up.params, raw(FV, up.weight), raw(FV, up.scales), raw(FV, up.biases), try view(FV, act));
+        }
+        /// routerLogits for this layer's router and the next layer's into logits rows [0, rows) and [rows, 2 rows).
+        pub fn routerPair(g: *Self, router: Model.Matrix, gate: Model.Matrix, router2: Model.Matrix, gate2: Model.Matrix, x: Tensor, logits: Tensor) !void {
+            for ([_]Model.Matrix{ router, gate, router2, gate2 }) |m| if (m.params.format != .bf16) return error.Qwen4RouterFormat;
+            if (gate.params.n != 1 or gate2.params.n != 1 or router2.params.n != router.params.n) return error.Qwen4RouterFormat;
+            const experts: usize = @intCast(router.params.n);
+            if (x.kind != .bf16 or x.width != router.params.k or x.width != router2.params.k or logits.kind != .f32 or logits.rows != 2 * x.rows or logits.width != experts + 1) return error.Qwen4RoutedShape;
+            const FV = Fused.View;
+            try g.fused.?.encodeRouterPair(try g.encoder(), x.rows, x.width, experts, try view(FV, x), raw(FV, router.weight), raw(FV, gate.weight), raw(FV, router2.weight), raw(FV, gate2.weight), try view(FV, logits));
         }
         pub fn hcActivation(g: *Self, x: Tensor, y: Tensor, streams: usize, injection: bool) !void {
             try g.activation.?.encode(try g.encoder(), .{ .rows = @intCast(x.rows), .cols = @intCast(x.width), .streams = @intCast(streams), .injection = @intFromBool(injection) }, try view(Activation.View, x), try view(Activation.View, y));
@@ -119,6 +211,129 @@ pub fn Gpu(comptime M: type) type {
         pub fn writeback(g: *Self, x: Tensor, branch: Tensor, injection: Tensor, y: Tensor) !void {
             const p: core.hc_pointwise.Params = .{ .rows = @intCast(x.rows), .hidden = @intCast(g.c.hidden), .streams = @intCast(g.c.streams), .op = .branch, .round_mid = g.rounding };
             try g.pointwise.?.encode(try g.encoder(), p, .{ try view(Pointwise.View, x), try view(Pointwise.View, branch), try view(Pointwise.View, injection), try view(Pointwise.View, y) });
+        }
+        /// The host's copy of a tensor: submits and drains the queued work, then opens a new command buffer.
+        pub fn read(g: *Self, t: Tensor, out: []u8) !void {
+            const n = try t.bytes();
+            if (out.len != n) return error.Qwen4ReadShape;
+            try g.submit();
+            try g.backend.drain();
+            @memcpy(out, t.buffer.contents()[t.offset..][0..n]);
+            try g.begin();
+        }
+        /// The work so far ends by setting the gate to `reached` and is submitted; a new command buffer opens.
+        /// Returns the gate for the host side.
+        pub fn gateSignal(g: *Self, reached: u64) !M.SharedEvent {
+            const s = g.backend.commands orelse return error.Qwen4CommandSessionMissing;
+            if (g.gate == null) {
+                g.gate = try g.backend.device.sharedEvent();
+                g.early = try g.backend.device.sharedEvent();
+                warm.open(M, g.backend.device, @import("expert_gate.zig").Gate.of(M.SharedEvent, g.early.?));
+            }
+            const ev = g.gate.?;
+            if (s.encoding) |e| {
+                e.end();
+                s.encoding = null;
+            }
+            (s.active orelse return error.MetalCommandMissing).signal(ev, reached);
+            warm.end(.idle);
+            try s.submit();
+            try s.begin();
+            @import("gpu_stages.zig").cut(.route);
+            return ev;
+        }
+        /// Ends the command buffer after a layer's early expert pass (TF_QWEN4_EXPERT_SPLIT) and begins the next.
+        /// With a keep-warm filler the buffer's end sets the early event to `reached`, which the filler waits for.
+        pub fn earlyCut(g: *Self, reached: u64) !void {
+            const s = g.backend.commands orelse return error.Qwen4CommandSessionMissing;
+            if (warm.filling()) if (g.early) |ev| {
+                if (s.encoding) |e| {
+                    e.end();
+                    s.encoding = null;
+                }
+                (s.active orelse return error.MetalCommandMissing).signal(ev, reached);
+            };
+            try g.submit();
+            @import("expert_lat.zig").early();
+            try g.begin();
+            @import("gpu_stages.zig").cut(.early);
+        }
+        /// Where `layer`'s read-ahead prediction goes (`width` ids or logits, the same for every layer): a buffer of
+        /// its own, because the kernels behind the gate reuse scratch and the host reads it after the gate is set.
+        pub fn aheadPicks(g: *Self, layer: usize, width: usize) !Tensor {
+            if (g.ahead == null) {
+                const picks = try g.backend.allocate(g.c.layers * width * 4);
+                errdefer g.backend.release(picks);
+                g.ahead = .{ .picks = picks, .told = try g.backend.device.sharedEvent() };
+            }
+            return .{ .buffer = g.ahead.?.picks, .offset = layer * width * 4, .rows = 1, .width = width, .kind = .f32 };
+        }
+        /// The work so far made a prediction: its event is set to `reached` there. `own` ends the command buffer with
+        /// it and begins the next; else the buffer goes on (TF_QWEN4_EXPERT_AHEAD_JOIN).
+        pub fn aheadCut(g: *Self, reached: u64, own: bool) !void {
+            const s = g.backend.commands orelse return error.Qwen4CommandSessionMissing;
+            const ev = (g.ahead orelse return error.Qwen4GateMissing).told;
+            if (s.encoding) |e| {
+                e.end();
+                s.encoding = null;
+            }
+            (s.active orelse return error.MetalCommandMissing).signal(ev, reached);
+            if (!own) return;
+            try g.submit();
+            @import("expert_lat.zig").ahead();
+            try g.begin();
+            @import("gpu_stages.zig").cut(.ahead);
+        }
+        /// See the command session's `sideBySide`.
+        pub fn side(g: *Self, on: bool) void {
+            if (g.backend.commands) |s| s.sideBySide(on);
+        }
+        /// The work encoded after this waits until the host sets the gate to `resume_at`.
+        pub fn gateWait(g: *Self, resume_at: u64) !void {
+            const s = g.backend.commands orelse return error.Qwen4CommandSessionMissing;
+            if (s.encoding) |e| {
+                e.end();
+                s.encoding = null;
+            }
+            (s.active orelse return error.MetalCommandMissing).waitFor(g.gate orelse return error.Qwen4GateMissing, resume_at);
+            @import("gpu_stages.zig").cut(.gate);
+        }
+        /// Submits and drains the queued work, then opens a new command buffer.
+        pub fn sync(g: *Self) !void {
+            try g.submit();
+            try g.backend.drain();
+            try g.begin();
+        }
+        pub fn moeCombine(g: *Self, ys: Tensor, weights: Tensor, out: Tensor, slots: usize) !void {
+            try g.moe.?.encode(try g.encoder(), out.rows, out.width, slots, try view(Moe.View, ys), try view(Moe.View, weights), try view(Moe.View, out));
+        }
+        /// fp32 router logits [rows, experts + 1], the shared gate's logit last (bf16 router and gate rows).
+        pub fn routerLogits(g: *Self, router: Model.Matrix, gate: Model.Matrix, x: Tensor, logits: Tensor) !void {
+            if (router.params.format != .bf16 or gate.params.format != .bf16 or gate.params.n != 1) return error.Qwen4RouterFormat;
+            const experts: usize = @intCast(router.params.n);
+            if (x.kind != .bf16 or x.width != router.params.k or logits.kind != .f32 or logits.rows != x.rows or logits.width != experts + 1) return error.Qwen4RoutedShape;
+            try g.moe.?.encodeRouter(try g.encoder(), x.rows, x.width, experts, try view(Moe.View, x), raw(Moe.View, router.weight), raw(Moe.View, gate.weight), try view(Moe.View, logits));
+        }
+        /// Picks [rows, topk + 1] (slot topk holds the sentinel id `experts`) and their weights, CUDA route semantics.
+        pub fn moeRoute(g: *Self, logits: Tensor, pick: Tensor, weight: Tensor, experts: usize, topk: usize) !void {
+            if (logits.width != experts + 1 or pick.rows != logits.rows or pick.width != topk + 1 or weight.rows != logits.rows or weight.width != topk + 1) return error.Qwen4RoutedShape;
+            try g.experts.?.encodeRoute(try g.encoder(), .{ .buffer = logits.buffer, .offset = logits.offset }, .{ .buffer = pick.buffer, .offset = pick.offset }, .{ .buffer = weight.buffer, .offset = weight.offset }, logits.rows, .{ .experts = @intCast(experts), .topk = @intCast(topk), .ld = @intCast(experts + 1), .has_shared_gate = 1 });
+        }
+        /// out[slot] = pool[ids[slot]] . x[slot / repeat]; an unmapped id writes zeros. The map starts at `map_offset`.
+        pub fn moeExperts(g: *Self, pool: Model.Pool, slot_map: M.Buffer, map_offset: usize, x: Tensor, ids: Tensor, out: Tensor, repeat: usize) !void {
+            return g.moeExpertsKeep(pool, slot_map, map_offset, x, ids, out, repeat, false);
+        }
+        /// The same; with `keep` an unmapped id leaves its rows of `out` as they are (the expert split's late pass).
+        pub fn moeExpertsKeep(g: *Self, pool: Model.Pool, slot_map: M.Buffer, map_offset: usize, x: Tensor, ids: Tensor, out: Tensor, repeat: usize, keep: bool) !void {
+            const slots = out.rows;
+            if (x.kind != .bf16 or out.kind != .bf16 or x.width != pool.k or out.width != pool.n or repeat == 0 or x.rows * repeat < slots or try ids.bytes() < slots * 4) return error.Qwen4RoutedShape;
+            const args: @import("metal_moe.zig").ExpertsArgs = .{ .slots = @intCast(slots), .n = @intCast(pool.n), .k = @intCast(pool.k), .group = 64, .repeat = @intCast(repeat), .use_map = 1, .use_gs_buf = 1, .keep = @intFromBool(keep), .w_stride_bytes = pool.w_stride, .s_stride_bytes = pool.s_stride };
+            try g.experts.?.encodeExperts(try g.encoder(), .{ .buffer = x.buffer, .offset = x.offset }, .{ .buffer = pool.weight, .offset = pool.w_offset }, .{ .buffer = pool.scales, .offset = pool.s_offset }, .{ .buffer = pool.globals }, .{ .buffer = ids.buffer, .offset = ids.offset }, .{ .buffer = slot_map, .offset = map_offset }, .{ .buffer = out.buffer, .offset = out.offset }, args);
+        }
+        /// out = bf16(fma chain over the topk expert slots, then the shared expert already in `out`).
+        pub fn moeCombineShared(g: *Self, ys: Tensor, weight: Tensor, out: Tensor, topk: usize) !void {
+            if (ys.rows != out.rows * (topk + 1) or ys.width != out.width or weight.rows != out.rows or weight.width != topk + 1) return error.Qwen4RoutedShape;
+            try g.experts.?.encodeCombine(try g.encoder(), .{ .buffer = ys.buffer, .offset = ys.offset }, .{ .buffer = weight.buffer, .offset = weight.offset }, .{ .buffer = out.buffer, .offset = out.offset }, out.rows, .{ .hidden = @intCast(out.width), .topk = @intCast(topk), .shared_in_out = 1 });
         }
         pub fn swiglu(g: *Self, gate: Tensor, up: Tensor, y: Tensor) !void {
             try g.hc.?.encode(try g.encoder(), .act, .{ .rows = gate.rows, .width = gate.width }, &.{ try view(Hc.View, gate), try view(Hc.View, up), try view(Hc.View, y) });
@@ -133,7 +348,7 @@ pub fn Gpu(comptime M: type) type {
         }
         pub fn delta(g: *Self, w: Model.Linear, state: anytype, layer: usize, x: Tensor, y: Tensor, _: Tensor) !void {
             const l = state.layout.layers[layer];
-            const p: @import("cuda_gdn.zig").Params = .{ .rows = x.rows, .keys = g.c.key_heads, .values = g.c.value_heads, .eps = g.c.eps, .gate = if (g.c.gate == .silu) .silu else .sigmoid, .row_stride = state.layout.state_bytes, .weight_flags = @import("cuda_gdn.zig").weightFlags(w.conv_bf16, w.norm.mid_bf16) };
+            const p: @import("cuda_gdn.zig").Params = .{ .rows = x.rows, .keys = g.c.key_heads, .values = g.c.value_heads, .eps = g.c.eps, .gate = if (g.c.gate == .silu) .silu else .sigmoid, .row_stride = state.layout.state_bytes, .weight_flags = @import("cuda_gdn.zig").weightFlags(w.conv_bf16, w.norm.mid_bf16), .last_only = g.gdn_last_only and g.trace == null and x.rows > 1, .collapse = state.lean };
             try g.gdn.?.encode(try g.encoder(), p, .{
                 try view(Gdn.View, x),                               stateView(Gdn.View, try state.current(l.conv)), stateView(Gdn.View, try state.current(l.recurrent)),
                 raw(Gdn.View, w.conv),                               raw(Gdn.View, w.alog),                          raw(Gdn.View, w.dt),
@@ -198,11 +413,11 @@ pub fn Gpu(comptime M: type) type {
         }
         pub fn ple(g: *Self, _: *Scratch, w: Model.Ple, state: anytype, layer: usize, projections: Tensor, h: Tensor, gated: Tensor, normed: Tensor, cin: Tensor) !void {
             const l = state.layout.layers[layer];
-            try g.lexical.?.encode(g.backend.commands.?, h.rows, .{
+            try g.lexical.?.encodeLastOnly(g.backend.commands.?, h.rows, .{
                 try view(Ple.View, projections),               try view(Ple.View, h),      raw(Ple.View, w.key_norm.buffer), raw(Ple.View, w.query_norm.buffer), raw(Ple.View, w.conv_norm.buffer),
                 try view(Ple.View, gated),                     try view(Ple.View, normed), try view(Ple.View, cin),          raw(Ple.View, w.conv),              stateView(Ple.View, try state.current(l.ple)),
                 stateView(Ple.View, try state.rowSpan(l.ple)),
-            }, state.layout.state_bytes);
+            }, if (state.lean) 0 else state.layout.state_bytes, g.ple_last_only and g.trace == null and h.rows > 1);
         }
     };
 }

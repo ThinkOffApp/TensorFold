@@ -43,7 +43,10 @@ pub fn Kernels(comptime metal: type) type {
             if (p.rows > 16 or p.weight_flags & 3 != 3 or p.keys != self.keys or p.values != self.values or p.gate != self.gate) return error.Qwen4GdnShape;
             const sizes = try gdn.sizes(p);
             if (encoder.deviceId() != self.device.id) return error.Qwen4GdnContext;
-            const needs = [_]usize{ sizes.projection, sizes.conv_state, sizes.state, sizes.conv_weight, sizes.scalar, sizes.scalar, sizes.norm, sizes.output, try gdn.extent(p, sizes.conv_state), sizes.snapshots };
+            // Collapse (lean state): every row's snapshot index is 0, so only the last row may write one.
+            var kept = p;
+            if (p.collapse) kept.rows = 1;
+            const needs = [_]usize{ sizes.projection, sizes.conv_state, sizes.state, sizes.conv_weight, sizes.scalar, sizes.scalar, sizes.norm, sizes.output, try gdn.extent(kept, sizes.conv_state), try gdn.extent(kept, sizes.state) };
             var ranges: [10]wo.Range = undefined;
             for (views, needs, 0..) |view, need, i| {
                 if (view.buffer.deviceId() != self.device.id) return error.Qwen4GdnContext;
@@ -59,7 +62,7 @@ pub fn Kernels(comptime metal: type) type {
                 const y = ranges[j];
                 if (i == 9 and j == 8 and p.row_stride != 0) {
                     // Conv and recurrent outputs share complete frames, but their actual per-row writes are disjoint.
-                    for (0..p.rows) |sr| for (0..p.rows) |cr| {
+                    for (0..kept.rows) |sr| for (0..kept.rows) |cr| {
                         const sa = x.address + sr * p.row_stride;
                         const ca = y.address + cr * p.row_stride;
                         if (if (sa <= ca) ca - sa < sizes.state else sa - ca < sizes.conv_state) return error.Qwen4GdnAlias;
@@ -82,7 +85,12 @@ pub fn Kernels(comptime metal: type) type {
             encoder.setBytes(std.mem.asBytes(&stride), 14);
             const norm_round: u32 = if (p.weight_flags & 4 == 0) 1 else 0;
             encoder.setBytes(std.mem.asBytes(&norm_round), 15);
-            const conv_round: u32 = @intFromBool(p.weight_flags & 8 != 0);
+            const last_only = p.last_only and blk: {
+                const raw = std.c.getenv("TF_QWEN4_GDN_LAST_ONLY");
+                break :blk if (raw) |ptr| !std.mem.eql(u8, std.mem.span(ptr), "0") else true;
+            };
+            if (p.collapse and p.rows > 1 and !last_only) return error.Qwen4GdnLeanRows;
+            const conv_round: u32 = @as(u32, @intFromBool(p.weight_flags & 8 != 0)) | (@as(u32, @intFromBool(last_only)) << 1) | (@as(u32, @intFromBool(p.collapse)) << 2);
             encoder.setBytes(std.mem.asBytes(&conv_round), 16);
             encoder.dispatchGroups(metal.Size.of(p.values, 1, 1), metal.Size.of(1024, 1, 1));
             encoder.barrier();

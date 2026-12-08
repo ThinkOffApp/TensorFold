@@ -19,6 +19,8 @@ pub const metal_gpu = @import("metal_gpu.zig");
 pub const cuda_gpu = @import("cuda_gpu.zig");
 pub const reader = @import("reader.zig");
 pub const node_gate = @import("node_gate.zig");
+pub const node_trace = @import("node_trace.zig");
+pub const node_capture = @import("node_capture.zig");
 pub const device_gate = @import("device_gate.zig");
 pub const device_fixture = @import("device_fixture.zig");
 pub const device_weights = @import("device_weights.zig");
@@ -61,6 +63,7 @@ test {
     _ = @import("graph_test.zig");
     _ = @import("reader_test.zig");
     _ = @import("device_weights_test.zig");
+    _ = @import("expert_cache.zig");
     _ = @import("state_layout_test.zig");
     _ = @import("state_test.zig");
     _ = @import("batch_state_test.zig");

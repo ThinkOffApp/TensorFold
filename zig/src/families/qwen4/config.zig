@@ -56,6 +56,15 @@ pub const Config = struct {
     ple_eos: u32 = 0,
     tie_embeddings: bool,
     quant: q.Config,
+    /// Routed feed-forward (qwen4_moe): 0 experts means every layer is dense.
+    experts: usize = 0,
+    top_k: usize = 0,
+    moe_intermediate: usize = 0,
+    shared_intermediate: usize = 0,
+
+    pub fn routed(c: *const Config) bool {
+        return c.experts != 0;
+    }
 
     pub fn deinit(c: *Config) void {
         c.doc.deinit();
@@ -82,10 +91,12 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, p: *Problem) !Config {
     const root = try f.object(doc.value, "config.json", p);
     const text = if (root.get("text_config")) |v| try f.object(v, "text_config", p) else root;
     const tag = root.get("model_type") orelse return p.reject("model_type");
-    if (!f.word(tag, "qwen4") and !f.word(tag, "qwen4_text")) return p.reject("model_type");
+    const moe_tag = f.word(tag, "qwen4_moe") or f.word(tag, "qwen4_exp") or f.word(tag, "qwen4_moe_text") or f.word(tag, "qwen4_exp_text");
+    if (!f.word(tag, "qwen4") and !f.word(tag, "qwen4_text") and !moe_tag) return p.reject("model_type");
     if (root.get("text_config") != null) {
         const t = text.get("model_type") orelse return p.reject("text_config.model_type");
-        if (!f.word(t, "qwen4_text")) return p.reject("text_config.model_type");
+        const ok = if (moe_tag) f.word(t, "qwen4_moe_text") or f.word(t, "qwen4_exp_text") else f.word(t, "qwen4_text");
+        if (!ok) return p.reject("text_config.model_type");
     }
     // Official Qwen4 checkpoints carry a vision tower; text serving never reads it, like the reference text model.
     const wrapped = root.get("text_config") != null;
@@ -100,7 +111,7 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, p: *Problem) !Config {
         "quantization",         "quantization_config", "eos_token_id",
         "bos_token_id",         "pad_token_id",        "tie_word_embeddings",
         "image_token_id",       "video_token_id",      "vision_start_token_id",
-        "vision_end_token_id",
+        "vision_end_token_id",  "language_model_only",
     }, p);
     try f.known(text, &.{
         "model_type",                      "architectures",       "torch_dtype",           "dtype",                              "transformers_version",    "_name_or_path",         "_commit_hash",
@@ -113,14 +124,28 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, p: *Problem) !Config {
         "bos_token_id",                    "pad_token_id",        "tie_word_embeddings",   "initializer_range",                  "num_experts",             "num_experts_per_tok",   "moe_intermediate_size",
         "shared_expert_intermediate_size", "decoder_sparse_step", "mlp_only_layers",       "mlp_layer_types",                    "mtp_num_hidden_layers",   "mtp",                   "quantization",
         "quantization_config",             "vision_config",       "norm_weight_mode",
+        // Routed checkpoints: training-only router knobs, and MTP's own embedding switch (MTP stays unread).
+        "router_aux_loss_coef",            "output_router_logits", "norm_topk_prob",       "partial_rotary_factor",
+        "mtp_use_dedicated_embeddings",
     }, p);
 
-    for ([_][]const u8{ "num_experts", "num_experts_per_tok", "moe_intermediate_size", "shared_expert_intermediate_size", "decoder_sparse_step", "mlp_only_layers", "rope_scaling" }) |name| {
+    for ([_][]const u8{ "decoder_sparse_step", "mlp_only_layers", "rope_scaling" }) |name| {
         if (text.get(name)) |v| if (v != .null) return p.reject(name);
     }
+    const routed_cfg = if (text.get("num_experts")) |v| v != .null else false;
+    if (!routed_cfg) for ([_][]const u8{ "num_experts_per_tok", "moe_intermediate_size", "shared_expert_intermediate_size" }) |name| {
+        if (text.get(name)) |v| if (v != .null) return p.reject(name);
+    };
+    // The routing follows the live CUDA path: top-k over all experts, softmax over the picks (renormalized).
+    if (text.get("norm_topk_prob")) |v| if (v != .null and !(v == .bool and v.bool)) return p.reject("norm_topk_prob");
     // MTP layers only draft; the reference text model ignores `mtp.*`, so plain decoding leaves them unread.
     const mtp_layers = try f.natural(text, "mtp_num_hidden_layers", 0, p);
-    if (text.get("mtp")) |v| if (v != .null) return p.reject("mtp");
+    // A described draft block is accepted only when it agrees with mtp_num_hidden_layers; its other fields stay unread.
+    if (text.get("mtp")) |v| if (v != .null) {
+        if (v != .object) return p.reject("mtp");
+        const n = v.object.get("num_hidden_layers") orelse return p.reject("mtp");
+        if (n != .integer or n.integer != @as(i64, @intCast(mtp_layers))) return p.reject("mtp");
+    };
     try f.fixed(text, "hidden_act", .{ .string = "silu" }, p);
     try f.fixed(text, "attention_bias", .{ .bool = false }, p);
     try f.fixed(text, "attn_output_gate", .{ .bool = true }, p);
@@ -165,7 +190,7 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, p: *Problem) !Config {
         .hidden = h,
         .vocab = try f.int(text, "vocab_size", p),
         .layers = try f.int(text, "num_hidden_layers", p),
-        .intermediate = try f.int(text, "intermediate_size", p),
+        .intermediate = if (routed_cfg and (text.get("intermediate_size") orelse std.json.Value.null) == .null) 0 else try f.int(text, "intermediate_size", p),
         .context = try f.int(text, "max_position_embeddings", p),
         .heads = nh,
         .kv_heads = nkv,
@@ -200,6 +225,17 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, p: *Problem) !Config {
         .tie_embeddings = tied,
         .quant = try q.parse(root, text, p),
     };
+    if (routed_cfg) {
+        c.experts = try f.int(text, "num_experts", p);
+        c.top_k = try f.int(text, "num_experts_per_tok", p);
+        c.moe_intermediate = try f.int(text, "moe_intermediate_size", p);
+        c.shared_intermediate = try f.int(text, "shared_expert_intermediate_size", p);
+        if (c.experts == 0 or c.experts > 1024) return p.reject("num_experts");
+        if (c.top_k == 0 or c.top_k > 16 or c.top_k > c.experts) return p.reject("num_experts_per_tok");
+        if (c.moe_intermediate == 0 or c.moe_intermediate > std.math.maxInt(i32) / h) return p.reject("moe_intermediate_size");
+        if (c.shared_intermediate > std.math.maxInt(i32) / h) return p.reject("shared_expert_intermediate_size");
+    }
+    if (text.get("partial_rotary_factor")) |v| if (v != .null and try f.number(v, "partial_rotary_factor", p) != part) return p.reject("partial_rotary_factor");
     if (c.layers > max_layers) return p.reject("num_hidden_layers");
     if (nh % nkv != 0) return p.reject("num_key_value_heads");
     if (c.value_heads % c.key_heads != 0) return p.reject("linear_num_value_heads");

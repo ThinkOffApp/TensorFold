@@ -35,9 +35,24 @@ pub fn walk(c: *const cfg.Config, ns: Namespace, sink: anytype, p: *cfg.Problem)
         const layer = try std.fmt.bufPrint(&lb, "{s}layers.{d}", .{ pre, i });
         for ([_][]const u8{ "attn_hyper_connection", "mlp_hyper_connection" }) |part|
             try w.hc(try std.fmt.bufPrint(&b, "{s}.{s}", .{ layer, part }), true);
-        try w.proj(layer, "mlp.gate_proj", c.intermediate, c.hidden);
-        try w.proj(layer, "mlp.up_proj", c.intermediate, c.hidden);
-        try w.proj(layer, "mlp.down_proj", c.hidden, c.intermediate);
+        if (c.routed()) {
+            // The router, the shared expert with its scalar gate, and every routed expert as its own matrix.
+            try w.proj(layer, "mlp.gate", c.experts, c.hidden);
+            try w.proj(layer, "mlp.shared_expert_gate", 1, c.hidden);
+            try w.proj(layer, "mlp.shared_expert.gate_proj", c.shared_intermediate, c.hidden);
+            try w.proj(layer, "mlp.shared_expert.up_proj", c.shared_intermediate, c.hidden);
+            try w.proj(layer, "mlp.shared_expert.down_proj", c.hidden, c.shared_intermediate);
+            for (0..c.experts) |e| {
+                var eb: [64]u8 = undefined;
+                for ([_][]const u8{ "gate_proj", "up_proj" }) |part|
+                    try w.proj(layer, try std.fmt.bufPrint(&eb, "mlp.experts.{d}.{s}", .{ e, part }), c.moe_intermediate, c.hidden);
+                try w.proj(layer, try std.fmt.bufPrint(&eb, "mlp.experts.{d}.down_proj", .{e}), c.hidden, c.moe_intermediate);
+            }
+        } else {
+            try w.proj(layer, "mlp.gate_proj", c.intermediate, c.hidden);
+            try w.proj(layer, "mlp.up_proj", c.intermediate, c.hidden);
+            try w.proj(layer, "mlp.down_proj", c.hidden, c.intermediate);
+        }
         switch (c.kinds[i]) {
             .linear_attention => {
                 try w.proj(layer, "linear_attn.in_proj_qkv", c.convWidth(), c.hidden);
@@ -138,7 +153,10 @@ pub fn headers(name: []const u8, w: Want, map: st.Header, p: *cfg.Problem) !void
     const n = w.shape.dims[0];
     const k = w.shape.dims[1];
     const weight = try std.fmt.bufPrint(&b, "{s}.weight", .{name});
-    const e = map.get(weight) orelse return p.reject(weight);
+    const e = map.get(weight) orelse {
+        if (w.role == .embedding and try shardedTable(name, w, map, p) > 0) return;
+        return p.reject(weight);
+    };
     switch (w.recipe.format) {
         .bf16 => if (!same(e, .bf16, &.{ n, k })) return p.reject(weight),
         .mlx4, .mlx8 => {
@@ -162,6 +180,35 @@ pub fn headers(name: []const u8, w: Want, map: st.Header, p: *cfg.Problem) !void
             try scalar(map, try std.fmt.bufPrint(&b, "{s}.weight_scale_2", .{name}), p);
         },
     }
+}
+/// How many `name.shard_{s}.weight` row blocks a lookup table is stored as (0: one `name.weight`).
+pub fn shardCount(name: []const u8, map: st.Header) usize {
+    var b: [320]u8 = undefined;
+    var s: usize = 0;
+    while (map.contains(std.fmt.bufPrint(&b, "{s}.shard_{d}.weight", .{ name, s }) catch return s)) s += 1;
+    return s;
+}
+/// A lookup table split into row blocks: shard s holds the next rows in order, every shard has the table's width,
+/// the rows add up to the table's, and an FP8 table keeps one `name.weight_scale` for all shards. Returns the count.
+fn shardedTable(name: []const u8, w: Want, map: st.Header, p: *cfg.Problem) !usize {
+    const count = shardCount(name, map);
+    if (count == 0) return 0;
+    const dtype: st.DType = switch (w.recipe.format) {
+        .bf16 => .bf16,
+        .fp8 => .f8_e4m3,
+        else => return p.reject(name),
+    };
+    var b: [320]u8 = undefined;
+    var rows: usize = 0;
+    for (0..count) |s| {
+        const key = try std.fmt.bufPrint(&b, "{s}.shard_{d}.weight", .{ name, s });
+        const e = map.get(key).?;
+        if (e.rank != 2 or e.shape[0] == 0 or !same(e, dtype, &.{ e.shape[0], w.shape.dims[1] })) return p.reject(key);
+        rows = try std.math.add(usize, rows, e.shape[0]);
+    }
+    if (rows != w.shape.dims[0]) return p.reject(name);
+    if (w.recipe.format == .fp8) try scalar(map, try std.fmt.bufPrint(&b, "{s}.weight_scale", .{name}), p);
+    return count;
 }
 fn scalar(map: st.Header, name: []const u8, p: *cfg.Problem) !void {
     const e = map.get(name) orelse return p.reject(name);
@@ -202,6 +249,14 @@ const HeaderSink = struct {
         if (w.role != .matrix and w.role != .embedding) return s.mark(name);
         s.stats.matrices += 1;
         var keybuf: [320]u8 = undefined;
+        if (w.role == .embedding and !s.map.contains(try std.fmt.bufPrint(&keybuf, "{s}.weight", .{name}))) {
+            // headers() proved the shards; the table's name stands for all of them.
+            for (0..shardCount(name, s.map)) |i| try s.mark(try std.fmt.bufPrint(&keybuf, "{s}.shard_{d}.weight", .{ name, i }));
+            if (w.recipe.format == .fp8) try s.mark(try std.fmt.bufPrint(&keybuf, "{s}.weight_scale", .{name}));
+            const at = s.map.getIndex(try std.fmt.bufPrint(&keybuf, "{s}.shard_0.weight", .{name})).?;
+            const stored = s.map.keys()[at];
+            return s.projections.put(s.a, stored[0 .. stored.len - ".shard_0.weight".len], {});
+        }
         const index = s.map.getIndex(try std.fmt.bufPrint(&keybuf, "{s}.weight", .{name})).?;
         const stored = s.map.keys()[index];
         try s.projections.put(s.a, stored[0 .. stored.len - 7], {});

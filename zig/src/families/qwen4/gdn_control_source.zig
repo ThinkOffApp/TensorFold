@@ -52,7 +52,7 @@ pub fn metal(a: std.mem.Allocator, text: []const u8, control: Control) ![]u8 {
     }
     var out = text;
     const repeat = if (control == .repeat) "TF_REPEAT" else "0";
-    const tail_marker = "CSO[size_t(r) * (STATE_STRIDE ? STATE_STRIDE / 2 : (TAPS - 1) * C) + q * C + c] = ";
+    const tail_marker = "CSO[size_t((CONV_ROUND & 4u) ? 0 : r) * (STATE_STRIDE ? STATE_STRIDE / 2 : (TAPS - 1) * C) + q * C + c] = ";
     const ts = std.mem.indexOf(u8, out, tail_marker) orelse return error.HybridGeometrySourceChanged;
     const te = (std.mem.indexOfScalarPos(u8, out, ts, ';') orelse return error.HybridGeometrySourceChanged) + 1;
     const tail_expr = out[ts + tail_marker.len .. te - 1];
