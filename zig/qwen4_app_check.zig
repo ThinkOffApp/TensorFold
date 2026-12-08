@@ -1,0 +1,98 @@
+//! macOS twin of the iOS test app.
+//!   qwen4-app-check MODEL_DIR [N]              tf_qwen4_greedy on prompt [9419]: prints the token ids (compare with
+//!                                              the server's greedy reference) and the timing.
+//!   qwen4-app-check MODEL_DIR chat [REF.json]  the chat session: a 2-turn conversation streamed as text, then with
+//!                                              REF (zig/tests/qwen4/reference/qwen4_35b_resident_q8_greedy.json)
+//!                                              every "chat" sequence greedily after a reset, its ids against the
+//!                                              server's.
+//!   qwen4-app-check MODEL_DIR ask TEXT [N]     one chat turn on TEXT, up to N (default 256) new tokens: the reply,
+//!                                              its ids and the timing (a second prompt for cache diagnostics).
+const std = @import("std");
+const app = @import("app");
+
+pub fn main(init: std.process.Init) !void {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len < 2) return error.Usage;
+    const dir: [:0]const u8 = args[1];
+    if (args.len > 2 and std.mem.eql(u8, args[2], "chat")) return chat(init, dir, if (args.len > 3) args[3] else null);
+    if (args.len > 3 and std.mem.eql(u8, args[2], "ask")) {
+        var open_stats: app.Stats = .{};
+        const s = app.tf_qwen4_open(dir, 4096, &open_stats) orelse return error.Open;
+        defer app.tf_qwen4_close(s);
+        try turn(s, args[3], if (args.len > 4) try std.fmt.parseInt(usize, args[4], 10) else 256);
+        std.debug.print("ids=[", .{});
+        for (s.last_ids.items, 0..) |t, i| std.debug.print("{s}{d}", .{ if (i == 0) "" else ", ", t });
+        return std.debug.print("]\n", .{});
+    }
+    const n = if (args.len > 2) try std.fmt.parseInt(usize, args[2], 10) else 32;
+    const out = try init.gpa.alloc(u32, n);
+    defer init.gpa.free(out);
+    var stats: app.Stats = .{};
+    const prompt = [_]u32{9419};
+    const rc = app.tf_qwen4_greedy(dir, &prompt, prompt.len, out.ptr, n, 4096, &stats);
+    std.debug.print("rc={d} error={s} load_s={d:.2} prefill_s={d:.3} decode_tok_s={d:.2} generated={d}\nids=[", .{ rc, std.mem.sliceTo(&stats.error_name, 0), stats.load_seconds, stats.prefill_seconds, stats.decode_tokens_per_second, stats.generated });
+    for (out[0..stats.generated], 0..) |t, i| std.debug.print("{s}{d}", .{ if (i == 0) "" else ", ", t });
+    std.debug.print("]\n", .{});
+}
+
+fn show(_: ?*anyopaque, bytes: [*]const u8, len: usize) callconv(.c) c_int {
+    std.debug.print("{s}", .{bytes[0..len]});
+    return 0;
+}
+
+fn turn(s: *app.Session, text: []const u8, max_new: usize) !void {
+    var stats: app.Stats = .{};
+    std.debug.print("\n>>> {s}\n<<< ", .{text});
+    const rc = app.tf_qwen4_chat(s, text.ptr, text.len, max_new, 0, show, null, &stats);
+    std.debug.print("\n[rc={d} error={s} prompt_tokens={d} prefill_s={d:.2} ({d:.1} tok/s) generated={d} decode={d:.2} tok/s context={d}]\n", .{ rc, std.mem.sliceTo(&stats.error_name, 0), stats.prompt_tokens, stats.prefill_seconds, stats.prefill_tokens_per_second, stats.generated, stats.decode_tokens_per_second, stats.context_tokens });
+    if (rc != 0) return error.Turn;
+}
+
+fn chat(init: std.process.Init, dir: [:0]const u8, reference: ?[]const u8) !void {
+    var stats: app.Stats = .{};
+    const s = app.tf_qwen4_open(dir, 4096, &stats) orelse {
+        std.debug.print("open failed: {s}\n", .{std.mem.sliceTo(&stats.error_name, 0)});
+        return error.Open;
+    };
+    defer app.tf_qwen4_close(s);
+    std.debug.print("loaded in {d:.2} s\n", .{stats.load_seconds});
+    // Each incremental turn's stream (earlier prompts, fed replies, this prompt) must be the ids a full render of the
+    // conversation tokenizes to: what the server would prefill for the same messages.
+    const a = init.arena.allocator();
+    var stream: std.ArrayList(u32) = .empty;
+    for ([_][]const u8{ "Say hello in five words.", "Now say the same in Finnish.", "Thanks! One more word?" }, [_]usize{ 64, 24, 64 }) |text, max| {
+        try turn(s, text, max);
+        try stream.appendSlice(a, s.last_prompt.items);
+        const reply = s.history.pop().?;
+        const full = try app.encodeFrom(s, a, try app.render(s, a), 0);
+        s.history.appendAssumeCapacity(reply);
+        const same = std.mem.eql(u32, full, stream.items);
+        std.debug.print("STREAM {s}: {d} ids fed, full render {d} ids\n", .{ if (same) "== full render" else "!= full render", stream.items.len, full.len });
+        if (!same) return error.StreamMismatch;
+        try stream.appendSlice(a, s.last_ids.items[0 .. s.last_ids.items.len - 1]);
+    }
+    const path = reference orelse return;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, path, a, .limited(16 << 20));
+    const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
+    var all = true;
+    for (doc.object.get("sequences").?.array.items) |seq| {
+        const text = seq.object.get("chat") orelse continue;
+        const want = seq.object.get("ids").?.array.items;
+        const max: usize = @intCast(seq.object.get("max_tokens").?.integer);
+        if (app.tf_qwen4_reset(s) != 0) return error.Reset;
+        try turn(s, text.string, max);
+        const got = s.last_ids.items;
+        var diverge: ?usize = null;
+        for (want, 0..) |w, i| {
+            if (i >= got.len or got[i] != @as(u32, @intCast(w.integer))) {
+                diverge = i;
+                break;
+            }
+        }
+        if (diverge == null and got.len != want.len) diverge = want.len;
+        all = all and diverge == null;
+        std.debug.print("REF {s}: prompt {d} tokens, {d}/{d} ids {s}", .{ seq.object.get("name").?.string, s.last_prompt.items.len, got.len, want.len, if (diverge == null) "MATCH\n" else "DIFFER" });
+        if (diverge) |d| std.debug.print(" at {d}\n", .{d});
+    }
+    std.debug.print("\nREFERENCE {s}\n", .{if (all) "ALL MATCH" else "MISMATCH"});
+}

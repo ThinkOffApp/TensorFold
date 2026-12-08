@@ -1,0 +1,33 @@
+# xcodegen spec for the minimal Qwen4 test app (generate with: xcodegen generate). The engine is zig-out/ios/libtfqwen4.a
+# from `zig build qwen4-app-lib -Dios-zig-lib=DIR` (see tools/ios/build_app.sh).
+# Signing: no development team is set here, and the bundle id below is a placeholder. tools/ios/build_app.sh takes the
+# team from your provisioning profile and the bundle id from TFQWEN4_BUNDLE_ID. In Xcode, pick your team under
+# Signing & Capabilities; with xcodebuild, pass DEVELOPMENT_TEAM=<your team id> PRODUCT_BUNDLE_IDENTIFIER=<your id>.
+name: TFQwen4Test
+options:
+  bundleIdPrefix: org.example
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  TFQwen4Test:
+    type: application
+    platform: iOS
+    sources:
+      - TFQwen4Test
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.example.tfqwen4test
+        PRODUCT_NAME: TFQwen4Test
+        INFOPLIST_FILE: TFQwen4Test/Info.plist
+        CODE_SIGN_ENTITLEMENTS: TFQwen4Test/TFQwen4Test.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: TFQwen4Test/TFQwen4Test-Bridging-Header.h
+        HEADER_SEARCH_PATHS: $(SRCROOT)/../../../zig-out/ios
+        LIBRARY_SEARCH_PATHS: $(SRCROOT)/../../../zig-out/ios
+        OTHER_LDFLAGS: -ltfqwen4
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.0"
+        ENABLE_BITCODE: NO
+        DEAD_CODE_STRIPPING: YES
+    dependencies:
+      - sdk: Metal.framework
+      - sdk: Foundation.framework
