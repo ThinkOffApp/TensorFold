@@ -1,117 +1,210 @@
-# iPhone engine: Qwen4-35B-A3B NVFP4
+<p align="center">
+  <img src="../assets/tensorfold-logo.png" alt="TensorFold logo" width="112">
+</p>
 
-This branch carries the Metal engine changes we use to run Qwen4-35B-A3B in its NVFP4 checkpoint (44 GB on the
-phone) on an iPhone.
+<h1 align="center">TensorFold on iPhone: Qwen4-35B-A3B NVFP4</h1>
 
-It is our working code, cut as a few commits on top of upstream TensorFold commit `df7412d48` (4 Dec 2026). It is
-not a port to today's upstream `main`. The same work is being sent upstream as a series of small pull requests;
-until those land, this branch is the place to build it from.
+<p align="center">
+  <strong>46.9 GB (43.7 GiB) MoE model running fully offline on an 8 GB iPhone 16 Pro Max in ~4.3 GiB peak RAM</strong>
+</p>
 
-Everything here builds on a Mac. The iOS target is a static library with a small C interface, plus a SwiftUI test
-app that links it.
+<p align="center">
+  <a href="https://x.com/i/status/2130257525756821724">Watch the Offline Demo Video</a> ·
+  <a href="#measured-numbers">Measured Numbers</a> ·
+  <a href="#quick-start-build-from-source">Build from Source</a> ·
+  <a href="#the-measured-configuration">Measured Switches</a> ·
+  <a href="#verifying-on-macos">Verify on Mac</a>
+</p>
 
-## What is in it
+---
 
-- Shared core: lazy per-tensor checkpoint maps, changes to the flash reader (`zig/src/core/fsr`), and faster
-  kernels for the weight-only Metal projections.
-- Qwen4: routed experts on Metal, a bounded cache of expert weights streamed from the checkpoint, an 8 bit resident
-  profile for the large shared matrices, and the diagnostics switches we used while measuring.
-- `libtfqwen4.a` for aarch64 iOS, with the header `tools/ios/tfqwen4.h`.
-- A test app: `tools/ios/TFQwen4Test`.
-- A macOS twin of the app entry, `qwen4-app-check`, for checking the engine on a Mac.
+> [!NOTE]
+> **Phone Preview Branch.** This branch carries our working Metal + iOS engine changes cut cleanly on top of upstream TensorFold commit `df7412d48` (4 Dec 2026). It is not yet merged into upstream `main`; the same work is being ported upstream as a series of small pull requests. Until those land, this branch is the place to build and measure it.
 
-## Requirements
+## Demo Video
 
-- macOS with Xcode and the iOS SDK
-- Zig 0.17.0 (the version in `.zig-version`)
-- `xcodegen` for the test app
-- The model folder, as downloaded, with its `config.json`. On Hugging Face it is `RadixArk/Qwen4-35B-A3B-NVFP4`.
-- An iPhone with 8 GB of memory and room for the checkpoint. Everything here was measured on an iPhone 16 Pro Max;
-  no other phone has been tried.
-- An Apple developer account whose provisioning profile grants the increased memory limit entitlement (see below).
-  As far as we know a free Apple ID cannot get that entitlement; we have not tried one.
+A spoken conversation about quantum gravity and consciousness, fully offline in airplane mode. The video is real time, not sped up; two long answer parts were cut for length.
 
-## Building the iOS library
+- **[Watch the offline iPhone demo video on X](https://x.com/i/status/2130257525756821724)**
 
-Zig 0.17's `std.Io.Threaded` does not compile for iOS as shipped. `tools/ios/zig_lib_ios.sh` makes a copy of the
-Zig lib directory with a one-line fix, and the library step takes that copy as an option:
+> **Note on the app shown in the video:** The video shows our upcoming voice-enabled iOS app (planned for TestFlight, not yet public). This `phone-preview` branch provides the **iOS Metal engine (`libtfqwen4.a`)** and the **SwiftUI test app (`tools/ios/TFQwen4Test`)** used to verify and benchmark it.
+
+---
+
+## How It Works
+
+![TensorFold on iPhone: Flash-Streamed MoE Architecture](img/iphone-architecture.png)
+
+A 46.9 GB (43.7 GiB) checkpoint cannot fit in an 8 GB phone's RAM. Instead, TensorFold streams routed experts on demand from iPhone flash storage while keeping hot experts and shared weights inside a tight memory ceiling:
+
+1. **Lazy per-tensor checkpoint maps:** opens the NVFP4 checkpoint (`RadixArk/Qwen4-35B-A3B-NVFP4`) without pre-loading unused tensors.
+2. **Bounded flash-streamed expert cache (`1536 MB`):** reads only the active routed experts needed by each token from flash (`zig/src/core/fsr`), reading ahead at most 2 predicted next-layer experts (`TF_QWEN4_EXPERT_FORECAST=2`).
+3. **8-bit resident shared matrices (`TF_QWEN4_RESIDENT_Q8=1`):** keeps the large dense shared matrices resident in memory at 8-bit instead of 16-bit so total peak app memory stays around `4.3 GiB`.
+4. **A18 Pro Metal kernels:** 32-thread threadgroups for 8-bit and 4-bit expert projections (`TF_QWEN4_TG32=3`), one-thread-per-column serial 4-bit routed experts without threadgroup memory (`TF_QWEN4_MOE_SERIAL=3`, `T=1`), split expert execution (`TF_QWEN4_EXPERT_SPLIT=1`), and GPU warm-keep (`TF_QWEN4_GPU_WARM=1`).
+
+---
+
+## Measured Numbers
+
+![Measured Footprint and Throughput on iPhone 16 Pro Max](img/iphone-metrics.png)
+
+Measured on an **iPhone 16 Pro Max** on **8 Dec 2026** using the switches in [The measured configuration](#the-measured-configuration):
+
+| Metric | Measured Result | Notes |
+| --- | --- | --- |
+| **Model** | `RadixArk/Qwen4-35B-A3B-NVFP4` | Full 40 layers, 256 experts/layer (46.9 GB / 43.7 GiB on disk) |
+| **Short answers (cool phone)** | **5.9 - 6.0 tok/s** | ~110-token replies starting cool |
+| **Long spoken conversation** | **4.2 - 5.8 tok/s** | Sustained real-world spoken chat |
+| **Peak app memory** | **~4.3 GiB** | Inside 8 GB iPhone RAM (`1536 MB` expert cache) |
+| **Reply verification** | **Reference-identical (short benchmarks)** | Short benchmark replies identical to the engine's own reference for this 8-bit profile |
+
+> [!IMPORTANT]
+> **Measured scope & caveats:**
+> - **Device:** Measured on an **iPhone 16 Pro Max** only; no other iPhone model has been tested yet.
+> - **8-bit shared weights:** `TF_QWEN4_RESIDENT_Q8=1` stores the large shared matrices at 8-bit to fit in 8 GB RAM. No formal quality benchmark of that step has been run yet.
+> - **Entitlement:** Running with a `1536 MB` expert cache (~4.3 GiB peak) requires Apple's `com.apple.developer.kernel.increased-memory-limit` entitlement, which requires a paid Apple Developer account.
+
+---
+
+## What Is Included in This Branch
+
+| Component | Path | Purpose |
+| --- | --- | --- |
+| **Shared core** | `zig/src/core/fsr`, Metal kernels | Lazy per-tensor maps, flash reader arena/cache, faster weight-only Metal kernels |
+| **Qwen4 phone engine** | `zig/src/families/qwen4/` | Metal routed experts, bounded expert cache, 8-bit resident profile, diagnostic switches |
+| **iOS static library** | `zig-out/ios/libtfqwen4.a`, `tools/ios/tfqwen4.h` | `aarch64-ios` static archive with a small C interface |
+| **iOS SwiftUI test app** | `tools/ios/TFQwen4Test` | Minimal chat + greedy check + cache-size picker app linking `libtfqwen4.a` |
+| **macOS reference twin** | `qwen4-app-check` | Runs the exact same C entry point on macOS to verify reference replies |
+
+---
+
+## Quick Start: Build from Source
+
+### Prerequisites
+
+- **macOS** with **Xcode** and the iOS SDK installed
+- **Zig 0.17.0** (matching `.zig-version`)
+- **`xcodegen`** (`brew install xcodegen`) for generating the Xcode project
+- **Checkpoint:** Download [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) (46.9 GB / 43.7 GiB; keep `config.json` and all weight shards together in one folder)
+- **Device & Signing:** An 8 GB iPhone with about 47 GB free storage (tested on iPhone 16 Pro Max) and an Apple Developer provisioning profile granting `com.apple.developer.kernel.increased-memory-limit` (as far as we know, a free Apple ID cannot obtain this entitlement; we have not tried one)
+
+### Step 1: Build the iOS Static Library (`libtfqwen4.a`)
+
+Zig 0.17's `std.Io.Threaded` does not compile for iOS as shipped. `tools/ios/zig_lib_ios.sh` creates a patched copy of the Zig standard library directory with a one-line fix, which you pass to `zig build`:
 
 ```sh
 ZIG=/path/to/zig-0.17.0/zig
 LIB=$("$ZIG" env | sed -n 's/.*\.lib_dir = "\(.*\)".*/\1/p')
 tools/ios/zig_lib_ios.sh "$LIB" /tmp/zig-lib-ios
 
-"$ZIG" build qwen4-app-lib -Dios-zig-lib=/tmp/zig-lib-ios             # zig-out/ios/libtfqwen4.a, tfqwen4.h
+"$ZIG" build qwen4-app-lib -Dios-zig-lib=/tmp/zig-lib-ios
+# Output: zig-out/ios/libtfqwen4.a and tools/ios/tfqwen4.h
 ```
 
-## Building the test app
+### Step 2: Build and Sign the Test App (`TFQwen4Test`)
 
-The script builds the library, generates the Xcode project, builds the app for a device and signs it. It never
-installs anything.
+The build script compiles the library, generates the Xcode project, builds for `iphoneos`, and signs the `.app` bundle (it never installs anything automatically):
 
 ```sh
-TFQWEN4_BUNDLE_ID=your.bundle.id tools/ios/build_app.sh OUT_DIR [PROFILE]
+ZIG=/path/to/zig-0.17.0/zig \
+TFQWEN4_BUNDLE_ID=your.bundle.id \
+  tools/ios/build_app.sh /tmp/tfqwen4-out [PATH_TO_PROFILE.mobileprovision]
 ```
 
-No signing identity is stored in this repository:
+**Signing notes (zero credentials are stored in this repository):**
 
-- The bundle id comes from `TFQWEN4_BUNDLE_ID`. The default is the placeholder `org.example.tfqwen4test`.
-- The team comes from your provisioning profile. Pass the profile file as the second argument, or let the script
-  pick an installed development profile that matches the bundle id (or a wildcard one).
-- The project files set no `DEVELOPMENT_TEAM`. If you build in Xcode instead, choose your team under Signing and
-  Capabilities.
-- `ZIG` points the script at your Zig 0.17.0 binary.
+- `TFQWEN4_BUNDLE_ID` sets your bundle identifier (defaults to `org.example.tfqwen4test`).
+- Your signing team is read from your provisioning profile. Pass the `.mobileprovision` file as the second argument, or let the script match an installed development profile.
+- The Xcode project sets no `DEVELOPMENT_TEAM`. If you open it in Xcode directly, select your team under **Signing & Capabilities**.
+- `com.apple.developer.kernel.increased-memory-limit` is signed in automatically when your provisioning profile grants it (the script prints a notice if it does not).
 
-To build without signing, run the same steps by hand and stop before `codesign`:
+<details>
+<summary>Optional: Build unsigned (no provisioning profile needed)</summary>
 
 ```sh
 (cd tools/ios/TFQwen4Test && xcodegen generate --quiet)
-xcodebuild -project tools/ios/TFQwen4Test/TFQwen4Test.xcodeproj -scheme TFQwen4Test -configuration Release \
-  -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath OUT_DIR/dd CODE_SIGNING_ALLOWED=NO build
+xcodebuild \
+  -project tools/ios/TFQwen4Test/TFQwen4Test.xcodeproj \
+  -scheme TFQwen4Test \
+  -configuration Release \
+  -sdk iphoneos \
+  -destination 'generic/platform=iOS' \
+  -derivedDataPath /tmp/tfqwen4-out/dd \
+  CODE_SIGNING_ALLOWED=NO \
+  build
 ```
 
-The app needs the `com.apple.developer.kernel.increased-memory-limit` entitlement to run the configuration
-below. The script signs it in only when your provisioning profile grants it, and prints a line when it does not.
+</details>
 
-Copy the model folder into the app's Documents folder with Finder or the Files app. The app enables file sharing.
+### Step 3: Copy the Model to the iPhone
 
-## The measured configuration
+1. Install the signed `TFQwen4Test.app` onto your iPhone via Xcode (**Window -> Devices and Simulators**) or `xcrun devicectl`.
+2. Copy your downloaded `Qwen4-35B-A3B-NVFP4` folder (containing `config.json` and the `.safetensors` shards) into the app's **Documents** folder using **Finder** or the iOS **Files** app (file sharing is enabled). The test app discovers the model folder in **Documents** automatically.
+3. Open **TFQwen4Test**, pick `1.5 GB` in the **Expert cache (next launch)** menu (default is `256 MB`), then close and reopen the app.
 
-The engine reads its switches from the process environment when the model loads. The test app sets the basic
-ones itself without overwriting what is already set, so the others can be passed in the launch environment.
-The app takes its expert cache size from its menu, or from the launch argument `-expertCacheMB N`, and caps it
-to what the memory limit leaves.
+---
 
-Qwen4-35B-A3B NVFP4:
+## The Measured Configuration
 
+The engine reads its tuning switches from the process environment at model load time. The test app sets the baseline flags automatically without overriding values already present in the launch environment. Expert cache size can be set from the **Expert cache (next launch)** menu or via `-expertCacheMB N` (automatically capped to available memory).
+
+```sh
+TF_QWEN4_ROUTED=1 \
+TF_QWEN4_RESIDENT_Q8=1 \
+TF_QWEN4_GPU_WARM=1 \
+TF_QWEN4_GPU_WARM_GAP_US=1000 \
+TF_QWEN4_EXPERT_SPLIT=1 \
+TF_QWEN4_EXPERT_FORECAST_SRC=1 \
+TF_QWEN4_EXPERT_FORECAST=2 \
+TF_QWEN4_TG32=3 \
+TF_QWEN4_MOE_SERIAL=3 \
+TF_QWEN4_MOE_SERIAL_T=1 \
+TF_QWEN4_EXPERT_CACHE_MB=1536
 ```
-TF_QWEN4_ROUTED=1 TF_QWEN4_RESIDENT_Q8=1 TF_QWEN4_GPU_WARM=1 TF_QWEN4_GPU_WARM_GAP_US=1000
-TF_QWEN4_EXPERT_SPLIT=1 TF_QWEN4_EXPERT_FORECAST_SRC=1 TF_QWEN4_EXPERT_FORECAST=2 TF_QWEN4_TG32=3
-TF_QWEN4_MOE_SERIAL=3 TF_QWEN4_MOE_SERIAL_T=1 TF_QWEN4_EXPERT_CACHE_MB=1536
-```
 
-## Numbers
+<details>
+<summary>What each switch controls</summary>
 
-Measured on an iPhone 16 Pro Max on 8 Dec 2026 with the switches above:
+| Switch | Value | Role |
+| --- | --- | --- |
+| `TF_QWEN4_ROUTED` | `1` | Enables Metal routed MoE execution with flash-streamed experts |
+| `TF_QWEN4_RESIDENT_Q8` | `1` | Stores large shared dense matrices at 8-bit in RAM |
+| `TF_QWEN4_EXPERT_CACHE_MB` | `1536` | Bounded in-RAM expert cache size (MiB) |
+| `TF_QWEN4_EXPERT_SPLIT` | `1` | Computes experts already in memory before waiting for the ones still being read |
+| `TF_QWEN4_EXPERT_FORECAST_SRC` | `1` | Picks the next layer's own mixer and router as the prediction source |
+| `TF_QWEN4_EXPERT_FORECAST` | `2` | Reads ahead at most 2 predicted next-layer experts |
+| `TF_QWEN4_TG32` | `3` | Threadgroups of 32 threads instead of 128, for 8-bit projections (bit 1) and routed experts' 4-bit projections (bit 2) |
+| `TF_QWEN4_MOE_SERIAL` / `_T` | `3` / `1` | One thread per column in the expert projections, with no threadgroup memory |
+| `TF_QWEN4_GPU_WARM` / `_GAP_US` | `1` / `1000` | Keeps GPU clocks active across flash-read waits |
 
-| Model | Checkpoint on the phone | Expert cache | Decode speed |
-| --- | --- | --- | --- |
-| Qwen4-35B-A3B NVFP4 | 44 GB | 1536 MB | 5.9 to 6.0 tok/s |
+</details>
 
-On every run the reply was checked to be identical to the engine's own reference.
+---
 
-These are short answers (about 110 tokens) on a phone that started cool. In a long spoken conversation we saw 4.2
-to 5.8 tok/s. Peak memory of the app in these runs was about 4.3 GiB.
+## Verifying on macOS
 
-The `RESIDENT_Q8` profile stores the large shared matrices at 8 bit. No quality benchmark of that step has been
-run.
-
-## Checking on a Mac
+You can run the exact same engine entry point on an Apple Silicon Mac and check every reply against the committed reference file:
 
 ```sh
 "$ZIG" build qwen4-app-check -Doptimize=ReleaseFast
-TF_QWEN4_ROUTED=1 TF_QWEN4_RESIDENT_Q8=1 TF_QWEN4_EXPERT_CACHE_MB=1024 \
-  zig-out/bin/qwen4-app-check MODEL_DIR chat zig/tests/qwen4/reference/qwen4_35b_resident_q8_greedy.json
+
+TF_QWEN4_ROUTED=1 \
+TF_QWEN4_RESIDENT_Q8=1 \
+TF_QWEN4_EXPERT_CACHE_MB=1024 \
+  zig-out/bin/qwen4-app-check MODEL_DIR chat \
+  zig/tests/qwen4/reference/qwen4_35b_resident_q8_greedy.json
 ```
 
-The check prints `REFERENCE ALL MATCH` when every reply in the reference file is reproduced.
+When every reply matches the reference token-for-token, `qwen4-app-check` prints:
+
+```text
+REFERENCE ALL MATCH
+```
+
+---
+
+## Credits
+
+- **TensorFold** by Ash Hart ([`ashhart/TensorFold`](https://github.com/ashhart/TensorFold))
+- **Qwen4-35B-A3B** by Qwen
+- **NVFP4 Checkpoint** by RadixArk ([`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4))
