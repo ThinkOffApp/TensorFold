@@ -403,16 +403,77 @@ fn completeUtf8(bytes: []const u8) usize {
     return bytes.len;
 }
 
+const PrefillSnap = struct {
+    unique: u64 = 0,
+    misses: u64 = 0,
+    bytes: u64 = 0,
+    ns_drain: u64 = 0,
+    ns_demand: u64 = 0,
+    ns_join: u64 = 0,
+    ns_read: u64 = 0,
+    wasted: u64 = 0,
+    gpu_s: f64 = 0,
+    wall_s: f64 = 0,
+
+    fn capture(e: *E, commands: *const M.CommandSession) PrefillSnap {
+        var out: PrefillSnap = .{ .gpu_s = commands.gpu_seconds, .wall_s = now() };
+        if (e.weights.expert_cache) |ec| {
+            const ar = &ec.arena;
+            out.unique = ar.unique_demand_keys;
+            out.misses = ar.demand_misses;
+            out.bytes = ar.io.bytes + ar.ahead_io.bytes;
+            out.ns_drain = ec.ns_drain;
+            out.ns_demand = ec.ns_demand;
+            out.ns_join = ar.ns_join;
+            out.ns_read = ar.ns_read;
+            out.wasted = ar.clock.ahead_wasted;
+        }
+        return out;
+    }
+
+    fn printDelta(a: PrefillSnap, b: PrefillSnap, tag: []const u8, idx: usize, rows: usize) void {
+        const read_mb = @as(f64, @floatFromInt(b.bytes -| a.bytes)) / (1024.0 * 1024.0);
+        const per_tok = if (rows > 0) read_mb / @as(f64, @floatFromInt(rows)) else 0;
+        std.debug.print("{s} idx={d} rows={d} unique={d} misses={d} read_mb={d:.1} mb_per_tok={d:.1} wall_ms={d:.1} gpu_ms={d:.1} drain_ms={d:.1} demand_ms={d:.1} join_ms={d:.1} read_ms={d:.1} forecast_wasted={d}\n", .{
+            tag,
+            idx,
+            rows,
+            b.unique -| a.unique,
+            b.misses -| a.misses,
+            read_mb,
+            per_tok,
+            (b.wall_s - a.wall_s) * 1e3,
+            (b.gpu_s - a.gpu_s) * 1e3,
+            @as(f64, @floatFromInt(b.ns_drain -| a.ns_drain)) / 1e6,
+            @as(f64, @floatFromInt(b.ns_demand -| a.ns_demand)) / 1e6,
+            @as(f64, @floatFromInt(b.ns_join -| a.ns_join)) / 1e6,
+            @as(f64, @floatFromInt(b.ns_read -| a.ns_read)) / 1e6,
+            b.wasted -| a.wasted,
+        });
+    }
+};
+
+fn prefillStatsEnabled() bool {
+    const raw = std.c.getenv("TF_QWEN4_PREFILL_STATS") orelse return false;
+    return !std.mem.eql(u8, std.mem.span(raw), "0");
+}
+
 fn prefill(s: *Session, ids: []const u32) !void {
     var p: F.Problem = .{};
+    const log_stats = prefillStatsEnabled();
+    const t_all = if (log_stats) PrefillSnap.capture(s.e, &s.commands) else PrefillSnap{};
     var at: usize = 0;
-    while (at < ids.len) {
+    var win: usize = 0;
+    while (at < ids.len) : (win += 1) {
         const end = @min(ids.len, at + 16);
+        const t0 = if (log_stats) PrefillSnap.capture(s.e, &s.commands) else PrefillSnap{};
         try s.e.forward(&.{.{ .state = &s.slot.state, .tokens = ids[at..end] }}, E.NoDraw{}, &p);
         try s.e.keep(s.slot, end - at);
         try s.b.drain();
+        if (log_stats) PrefillSnap.printDelta(t0, PrefillSnap.capture(s.e, &s.commands), "QWEN4_PREFILL_WIN", win, end - at);
         at = end;
     }
+    if (log_stats) PrefillSnap.printDelta(t_all, PrefillSnap.capture(s.e, &s.commands), "QWEN4_PREFILL_TOTAL", win, ids.len);
 }
 
 fn chatTurn(s: *Session, text: []const u8, max_new: usize, temperature: f32, piece: ?Piece, user: ?*anyopaque, stats: *Stats) !void {
