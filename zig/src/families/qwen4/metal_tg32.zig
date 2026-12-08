@@ -20,6 +20,16 @@ pub fn bits() u32 {
     return S.value.?;
 }
 
+/// TF_QWEN4_TG32_MULTIROW=1 restores dispatching the 1-row GEMV on multi-row prefill (for A/B comparison).
+/// Default off: rows > 1 fall through to the tiled 4-row prefill GEMM (tf_wo_mlx8_gemm_wide_4r).
+fn allowMultiRow() bool {
+    const S = struct {
+        var value: ?bool = null;
+    };
+    if (S.value == null) S.value = if (std.c.getenv("TF_QWEN4_TG32_MULTIROW")) |raw| !std.mem.eql(u8, std.mem.span(raw), "0") else false;
+    return S.value.?;
+}
+
 pub fn source(a: std.mem.Allocator) ![]u8 {
     const template = @embedFile("../../../kernels/metal/qwen4/tg32.metal");
     const marker = "// TF_WEIGHT_ONLY_HEADER";
@@ -60,6 +70,7 @@ pub fn Kernels(comptime metal: type) type {
         /// when the kernel does not take it (the caller then encodes the maintained kernel). The buffers are
         /// checked as the maintained encoder checks them.
         pub fn project(k: *const Self, enc: metal.ComputeEncoder, p: wo.Params, x: View, w: View, s: View, b: View, out: View) !bool {
+            if (p.rows != 1 and !allowMultiRow()) return false;
             if (p.format != .mlx8 or p.group != 64 or p.scale_kind != .bf16 or @rem(p.k, 64) != 0 or @rem(p.n, 4) != 0) return false;
             if (enc.deviceId() != k.device.id) return error.WeightOnlyContext;
             const views = [_]View{ x, w, s, b, out };
