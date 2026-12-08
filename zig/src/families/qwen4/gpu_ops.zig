@@ -512,6 +512,7 @@ pub fn Ops(comptime G: type) type {
             const next: ?Model.Routed = if (comptime cached) blk: {
                 const ec = pools.cache orelse break :blk null;
                 if (!ec.forecasting() or layer + 1 >= o.model.layers.len) break :blk null;
+                if (rows > 1 and !@import("expert_forecast.zig").prefillFromEnv()) break :blk null;
                 const nr = o.model.layers[layer + 1].routed orelse break :blk null;
                 break :blk if (nr.pools != null and nr.pools.?.cache == pools.cache) nr else null;
             } else null;

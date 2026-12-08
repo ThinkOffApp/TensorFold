@@ -45,6 +45,16 @@ pub fn hostTopK() bool {
     return flag("TF_QWEN4_EXPERT_AHEAD_HOSTK");
 }
 
+/// TF_QWEN4_EXPERT_FORECAST_PREFILL=1 restores next-layer read-ahead during multi-row prefill (for A/B comparison).
+/// Default off: multi-row prefill skips speculative read-ahead so it does not compete with demand misses or evict slots.
+pub fn prefillFromEnv() bool {
+    const S = struct {
+        var value: ?bool = null;
+    };
+    if (S.value == null) S.value = flag("TF_QWEN4_EXPERT_FORECAST_PREFILL");
+    return S.value.?;
+}
+
 /// Where the pipe finds the mixer's prediction: `at` holds the picks once `gate` has reached the layer's ticket, or
 /// (`experts` not 0) the router's fp32 logits of that many experts, which `fetch` routes.
 pub const Told = struct {
