@@ -186,6 +186,9 @@ pub const Session = struct {
     said: std.ArrayList(u8) = .empty,
     /// Ids that belong to the conversation but are not in the stream yet (the reply's last token, its <|im_end|>).
     pending: std.ArrayList(u32) = .empty,
+    /// `said` ends where the next user message's content starts (tf_qwen4_prime), not on <|im_end|>; `open` is the
+    /// byte in `said` of the special token that opens that message.
+    open: ?usize = null,
     /// The last turn's prompt ids (fed this turn) and generated ids (the stop token included when sampled).
     last_prompt: std.ArrayList(u32) = .empty,
     last_ids: std.ArrayList(u32) = .empty,
@@ -284,6 +287,7 @@ fn clearConversation(s: *Session) void {
     s.history.clearRetainingCapacity();
     s.said.clearRetainingCapacity();
     s.pending.clearRetainingCapacity();
+    s.open = null;
 }
 
 fn resetStream(s: *Session) !void {
@@ -326,6 +330,14 @@ pub fn encodeFrom(s: *Session, a: std.mem.Allocator, r: template.Str, start: usi
     for (r.spans) |sp| if (sp[1] > start) try spans.append(a, .{ @max(start, sp[0]) - start, sp[1] - start });
     if (spans.items.len == 0) return s.tok.encode(a, text);
     return s.tok.encodeMasked(a, text, spans.items);
+}
+
+/// The ids of `r.s[start..end]` on its own, request spans clipped to it.
+fn encodeRange(s: *Session, a: std.mem.Allocator, r: template.Str, start: usize, end: usize) ![]u32 {
+    var spans: std.ArrayList(template.Span) = .empty;
+    for (r.spans) |sp| if (sp[1] > start and sp[0] < end) try spans.append(a, .{ @max(start, sp[0]) - start, @min(end, sp[1]) - start });
+    if (spans.items.len == 0) return s.tok.encode(a, r.s[start..end]);
+    return s.tok.encodeMasked(a, r.s[start..end], spans.items);
 }
 
 fn bf16(h: u16) f32 {
@@ -421,7 +433,16 @@ fn chatTurn(s: *Session, text: []const u8, max_new: usize, temperature: f32, pie
     // Only the new part when the kept conversation is an exact prefix ending on <|im_end|> (a special token, so the
     // tokenizer splits there and the suffix tokenizes as it would within the whole text); else start the stream over.
     var ids: std.ArrayList(u32) = .empty;
-    const incremental = s.said.items.len > 0 and std.mem.startsWith(u8, rendered.s, s.said.items) and std.mem.endsWith(u8, s.said.items, "<|im_end|>");
+    var incremental = s.said.items.len > 0 and std.mem.startsWith(u8, rendered.s, s.said.items) and (s.open != null or std.mem.endsWith(u8, s.said.items, "<|im_end|>"));
+    // A primed stream stops inside the user message, where no special token separates what was fed from the rest:
+    // it is only kept when the two parts tokenize to what the whole does from the special token before them.
+    if (incremental) if (s.open) |from| {
+        const whole = try encodeFrom(s, ta, rendered, from);
+        const fed = try encodeRange(s, ta, rendered, from, s.said.items.len);
+        const rest = try encodeFrom(s, ta, rendered, s.said.items.len);
+        incremental = whole.len == fed.len + rest.len and std.mem.eql(u32, whole[0..fed.len], fed) and std.mem.eql(u32, whole[fed.len..], rest);
+    };
+    s.open = null;
     if (incremental) {
         try ids.appendSlice(ta, s.pending.items);
         try ids.appendSlice(ta, try encodeFrom(s, ta, rendered, s.said.items.len));
@@ -503,11 +524,12 @@ fn chatTurn(s: *Session, text: []const u8, max_new: usize, temperature: f32, pie
     stats.context_tokens = @intCast(s.slot.state.pos + s.pending.items.len);
 }
 
-/// Prefills the part every conversation starts with (the rendered text through the system message's <|im_end|>)
-/// into an empty stream, so the first turn prefills only what follows it. Nothing to do without a system message,
-/// with a conversation already under way, or when the template does not put the system message first.
+/// Prefills what is known of the conversation before the next user message is: the system message when the
+/// conversation is new, the last reply's closing ids when it is under way, and the template's opening of the user
+/// message. The next turn then prefills only that message and what follows it. Nothing to do when the template does
+/// not render a stand-in message as expected.
 fn primeStream(s: *Session, stats: *Stats) !void {
-    if (s.system.len == 0 or s.history.items.len > 0 or s.said.items.len > 0) return;
+    if (s.open != null) return;
     const a = s.a;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -515,44 +537,57 @@ fn primeStream(s: *Session, stats: *Stats) !void {
     const pool = M.objc.Pool.push();
     defer pool.pop();
     if (!s.e.healthy()) return error.Qwen4EngineFailed;
-    // A stand-in user message shows where the head ends: at the <|im_end|> that closes what the template writes
-    // before that message's own output (a special token, so the rest tokenizes as it would within the whole text).
-    try s.history.append(a, .{ .role = "user", .content = try a.dupe(u8, "x") });
+    const fresh = s.said.items.len == 0;
+    if (fresh and s.history.items.len > 0) return;
+    const stand_in = "x";
+    try s.history.append(a, .{ .role = "user", .content = try a.dupe(u8, stand_in) });
     defer {
         const m = s.history.pop().?;
         a.free(m.content);
     }
     var starts: []usize = &.{};
     const rendered = try renderStarts(s, ta, &starts);
-    if (starts.len == 0) return;
-    const before = rendered.s[0..starts[starts.len - 1]];
-    const mark = "<|im_end|>";
-    const at = std.mem.lastIndexOf(u8, before, mark) orelse return;
-    const end = at + mark.len;
-    if (std.mem.trim(u8, before[end..], " \n\r\t").len != 0 or std.mem.indexOf(u8, before[0..at], s.system) == null) return;
-    var spans: std.ArrayList(template.Span) = .empty;
-    for (rendered.spans) |sp| if (sp[0] < end) try spans.append(ta, .{ sp[0], @min(sp[1], end) });
-    const ids = if (spans.items.len == 0) try s.tok.encode(ta, rendered.s[0..end]) else try s.tok.encodeMasked(ta, rendered.s[0..end], spans.items);
-    if (ids.len + 2 > s.context) return;
-    try resetStream(s);
+    if (starts.len == 0 or rendered.spans.len == 0) return;
+    // The stand-in is the last request text in the render; the user message opens at the last special token before it.
+    const content = rendered.spans[rendered.spans.len - 1];
+    const begin = starts[starts.len - 1];
+    if (content[0] < begin or !std.mem.eql(u8, rendered.s[content[0]..content[1]], stand_in)) return;
+    const end = content[0];
+    const mark = "<|im_start|>";
+    const from = std.mem.lastIndexOf(u8, rendered.s[0..end], mark) orelse return;
+    if (from < begin) return;
+    var ids: std.ArrayList(u32) = .empty;
+    if (fresh) {
+        try ids.appendSlice(ta, try encodeRange(s, ta, rendered, 0, end));
+    } else {
+        if (!std.mem.startsWith(u8, rendered.s, s.said.items) or !std.mem.endsWith(u8, s.said.items, "<|im_end|>") or s.said.items.len > from) return;
+        try ids.appendSlice(ta, s.pending.items);
+        try ids.appendSlice(ta, try encodeRange(s, ta, rendered, s.said.items.len, end));
+    }
+    if (ids.items.len == 0) return;
+    if (fresh) try resetStream(s);
+    if (s.slot.state.pos + ids.items.len + 2 > s.context) return;
     s.last_prompt.clearRetainingCapacity();
-    try s.last_prompt.appendSlice(a, ids);
-    s.last_ids.clearRetainingCapacity();
-    stats.prompt_tokens = @intCast(ids.len);
+    try s.last_prompt.appendSlice(a, ids.items);
+    s.said.clearRetainingCapacity();
+    s.pending.clearRetainingCapacity();
+    stats.prompt_tokens = @intCast(ids.items.len);
     const t1 = now();
-    prefill(s, ids) catch |err| {
+    prefill(s, ids.items) catch |err| {
         resetStream(s) catch {};
         return err;
     };
     stats.prefill_seconds = now() - t1;
-    if (stats.prefill_seconds > 0) stats.prefill_tokens_per_second = @as(f64, @floatFromInt(ids.len)) / stats.prefill_seconds;
+    if (stats.prefill_seconds > 0) stats.prefill_tokens_per_second = @as(f64, @floatFromInt(ids.items.len)) / stats.prefill_seconds;
     try s.said.appendSlice(a, rendered.s[0..end]);
+    s.open = from;
     stats.context_tokens = @intCast(s.slot.state.pos);
 }
 
-/// Optional, after tf_qwen4_open or tf_qwen4_reset: prefills the system message (TF_QWEN4_SYSTEM) ahead of the first
-/// turn, which then prefills only the user's message. Returns 0 on success, also when there was nothing to prefill
-/// (`stats.prompt_tokens` is then 0); the replies are those of an unprimed session.
+/// Optional, after tf_qwen4_open, tf_qwen4_reset or a turn: prefills what the next turn starts with whatever the
+/// user says (the system message TF_QWEN4_SYSTEM of a new conversation, the closing ids of the last reply, the
+/// opening of the user message), so that turn prefills only the user's message. Returns 0 on success, also when
+/// there was nothing to prefill (`stats.prompt_tokens` is then 0); the stream is the one an unprimed session feeds.
 pub export fn tf_qwen4_prime(s: *Session, stats: *Stats) c_int {
     stats.* = .{};
     primeStream(s, stats) catch |err| {

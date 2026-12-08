@@ -7,8 +7,8 @@
 //!                                              server's.
 //!   qwen4-app-check MODEL_DIR ask TEXT [N]     one chat turn on TEXT, up to N (default 256) new tokens: the reply,
 //!                                              its ids and the timing (a second prompt for cache diagnostics).
-//! TF_QWEN4_CHECK_PRIME=1: tf_qwen4_prime after every open and reset (with TF_QWEN4_SYSTEM: the system message is
-//! prefilled ahead of the first turn; the replies and their ids must be those of a run without it).
+//! TF_QWEN4_CHECK_PRIME=1: tf_qwen4_prime after every open, reset and chat turn (what the next turn starts with is
+//! prefilled ahead of it; the replies and their ids must be those of a run without it).
 const std = @import("std");
 const app = @import("app");
 
@@ -21,7 +21,7 @@ pub fn main(init: std.process.Init) !void {
         var open_stats: app.Stats = .{};
         const s = app.tf_qwen4_open(dir, 4096, &open_stats) orelse return error.Open;
         defer app.tf_qwen4_close(s);
-        try prime(s);
+        _ = try prime(s);
         try turn(s, args[3], if (args.len > 4) try std.fmt.parseInt(usize, args[4], 10) else 256);
         std.debug.print("ids=[", .{});
         for (s.last_ids.items, 0..) |t, i| std.debug.print("{s}{d}", .{ if (i == 0) "" else ", ", t });
@@ -43,13 +43,15 @@ fn show(_: ?*anyopaque, bytes: [*]const u8, len: usize) callconv(.c) c_int {
     return 0;
 }
 
-/// With TF_QWEN4_CHECK_PRIME: the system message prefilled ahead of the next turn.
-fn prime(s: *app.Session) !void {
-    if (std.c.getenv("TF_QWEN4_CHECK_PRIME") == null) return;
+/// With TF_QWEN4_CHECK_PRIME: what the next turn starts with, prefilled ahead of it; true when ids were fed
+/// (`s.last_prompt` then holds them).
+fn prime(s: *app.Session) !bool {
+    if (std.c.getenv("TF_QWEN4_CHECK_PRIME") == null) return false;
     var stats: app.Stats = .{};
     const rc = app.tf_qwen4_prime(s, &stats);
     std.debug.print("[prime rc={d} error={s} prompt_tokens={d} prefill_s={d:.2} ({d:.1} tok/s) context={d}]\n", .{ rc, std.mem.sliceTo(&stats.error_name, 0), stats.prompt_tokens, stats.prefill_seconds, stats.prefill_tokens_per_second, stats.context_tokens });
     if (rc != 0) return error.Prime;
+    return stats.prompt_tokens > 0;
 }
 
 fn turn(s: *app.Session, text: []const u8, max_new: usize) !void {
@@ -72,8 +74,7 @@ fn chat(init: std.process.Init, dir: [:0]const u8, reference: ?[]const u8) !void
     // conversation tokenizes to: what the server would prefill for the same messages.
     const a = init.arena.allocator();
     var stream: std.ArrayList(u32) = .empty;
-    try prime(s);
-    if (std.c.getenv("TF_QWEN4_CHECK_PRIME") != null and s.said.items.len > 0) try stream.appendSlice(a, s.last_prompt.items);
+    if (try prime(s)) try stream.appendSlice(a, s.last_prompt.items);
     for ([_][]const u8{ "Say hello in five words.", "Now say the same in Finnish.", "Thanks! One more word?" }, [_]usize{ 64, 24, 64 }) |text, max| {
         try turn(s, text, max);
         try stream.appendSlice(a, s.last_prompt.items);
@@ -84,6 +85,7 @@ fn chat(init: std.process.Init, dir: [:0]const u8, reference: ?[]const u8) !void
         std.debug.print("STREAM {s}: {d} ids fed, full render {d} ids\n", .{ if (same) "== full render" else "!= full render", stream.items.len, full.len });
         if (!same) return error.StreamMismatch;
         try stream.appendSlice(a, s.last_ids.items[0 .. s.last_ids.items.len - 1]);
+        if (try prime(s)) try stream.appendSlice(a, s.last_prompt.items);
     }
     const path = reference orelse return;
     const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, path, a, .limited(16 << 20));
@@ -94,7 +96,7 @@ fn chat(init: std.process.Init, dir: [:0]const u8, reference: ?[]const u8) !void
         const want = seq.object.get("ids").?.array.items;
         const max: usize = @intCast(seq.object.get("max_tokens").?.integer);
         if (app.tf_qwen4_reset(s) != 0) return error.Reset;
-        try prime(s);
+        _ = try prime(s);
         try turn(s, text.string, max);
         const got = s.last_ids.items;
         var diverge: ?usize = null;

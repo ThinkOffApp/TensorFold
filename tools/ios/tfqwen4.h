@@ -32,9 +32,10 @@ TFQwen4Session *tf_qwen4_open(const char *model_dir, size_t context, TFQwen4Stat
 // user message is dropped and the next turn re-prefills the conversation (error "ContextFull": start a new chat).
 int tf_qwen4_chat(TFQwen4Session *session, const char *text, size_t text_len, size_t max_new, float temperature,
                   TFQwen4Piece piece, void *user, TFQwen4Stats *stats);
-// Optional, after tf_qwen4_open or tf_qwen4_reset: prefills the system message (TF_QWEN4_SYSTEM) ahead of the first
-// turn, which then prefills only the user's message. Returns 0 on success, also when there was nothing to prefill
-// (stats->prompt_tokens is then 0). Same thread rule as the other session calls.
+// Optional, after tf_qwen4_open, tf_qwen4_reset or a turn: prefills what the next turn starts with whatever the user
+// says (the system message TF_QWEN4_SYSTEM of a new conversation, the closing ids of the last reply, the opening of
+// the user message), so that turn prefills only the user's message. Returns 0 on success, also when there was
+// nothing to prefill (stats->prompt_tokens is then 0). Same thread rule as the other session calls.
 int tf_qwen4_prime(TFQwen4Session *session, TFQwen4Stats *stats);
 // Forgets the conversation; the model stays loaded. Returns 0 on success.
 int tf_qwen4_reset(TFQwen4Session *session);
