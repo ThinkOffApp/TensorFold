@@ -9,6 +9,11 @@
 
 # TensorFold
 
+> **Phone preview branch.** This branch of the ThinkOffApp fork adds the iPhone engine for Qwen4-35B-A3B NVFP4 on
+> top of upstream TensorFold commit `df7412d48`. It is a preview for people who want to try the
+> phone work now: it is not part of upstream TensorFold and has not been reviewed or accepted there. What changed,
+> how to build it and what was measured: [docs/ios-phone.md](docs/ios-phone.md).
+
 TensorFold serves language models from a Zig binary on Apple Silicon and NVIDIA GPUs.
 The engine reads checkpoints, tokenizes requests and runs Metal or CUDA kernels directly.
 Serving needs no Python or MLX installation.
