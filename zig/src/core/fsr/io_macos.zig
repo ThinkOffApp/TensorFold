@@ -5,8 +5,14 @@ const reader = @import("reader.zig");
 const platform = @import("sys");
 
 pub fn readMany(files: anytype, requests: []const reader.Request, stats: *reader.Stats) !void {
-    if (comptime builtin.os.tag != .macos) return error.FsrNeedsMacOS;
+    if (comptime !builtin.os.tag.isDarwin()) return error.FsrNeedsMacOS;
     return group(Darwin, files, requests, stats);
+}
+
+/// readMany with up to `max` reads in flight at once (a deeper queue for whole-expert reads).
+pub fn readManyWide(comptime max: usize, files: anytype, requests: []const reader.Request, stats: *reader.Stats) !void {
+    if (comptime !builtin.os.tag.isDarwin()) return error.FsrNeedsMacOS;
+    return groupOf(Darwin, max, files, requests, stats);
 }
 
 pub const Darwin = struct {
@@ -39,13 +45,17 @@ pub const Darwin = struct {
 };
 
 pub fn group(comptime Aio: type, files: anytype, requests: []const reader.Request, stats: *reader.Stats) !void {
-    if (requests.len > reader.width) return error.InvalidExpertComponents;
+    return groupOf(Aio, reader.width, files, requests, stats);
+}
+
+pub fn groupOf(comptime Aio: type, comptime max: usize, files: anytype, requests: []const reader.Request, stats: *reader.Stats) !void {
+    if (requests.len > max) return error.InvalidExpertComponents;
     for (requests) |request| {
         if (request.span.file >= files.len) return error.NoFile;
         if (request.span.length != request.destination.len or request.span.offset > std.math.maxInt(i64))
             return error.InvalidTensorSpan;
     }
-    var controls: [reader.width]Aio.Control = undefined;
+    var controls: [max]Aio.Control = undefined;
     var queued: usize = 0;
     for (requests, 0..) |request, i| {
         const c = &controls[i];

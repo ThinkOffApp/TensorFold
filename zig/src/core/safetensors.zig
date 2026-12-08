@@ -85,9 +85,13 @@ pub const ParseOptions = struct {
 /// `parseHeaderPrefixes` with the unsupported layouts' refusal a choice; every entry kept is checked the same way.
 pub fn parseHeaderOptions(arena: std.mem.Allocator, json: []const u8, data_len: usize, options: ParseOptions) !Header {
     if (json.len > max_header_bytes) return error.BadSafetensors;
-    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});
+    // The JSON tree is scratch: a large checkpoint's header tree is several times the index kept from it.
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), json, .{});
     if (parsed != .object) return error.BadSafetensors;
     var out: Header = .empty;
+    try out.ensureTotalCapacity(arena, parsed.object.count());
     var it = parsed.object.iterator();
     while (it.next()) |kv| {
         if (std.mem.eql(u8, kv.key_ptr.*, "__metadata__")) continue;
@@ -118,7 +122,7 @@ pub fn parseHeaderOptions(arena: std.mem.Allocator, json: []const u8, data_len: 
         e.begin = uint(offs[0]) orelse return error.BadSafetensors;
         e.end = uint(offs[1]) orelse return error.BadSafetensors;
         if (e.end < e.begin or e.end - e.begin != n or e.end > data_len) return error.BadSafetensors;
-        try out.put(arena, kv.key_ptr.*, e);
+        try out.put(arena, try arena.dupe(u8, kv.key_ptr.*), e);
     }
     const ranges = try arena.dupe(Entry, out.values());
     defer arena.free(ranges);
@@ -215,6 +219,27 @@ pub const File = struct {
     data: usize,
     names: Header,
     arena: std.heap.ArenaAllocator,
+    /// Set by `openLazy`: no whole-file mapping (`map.memory` is empty); each tensor's pages are mapped on its first
+    /// `get` and stay mapped until close.
+    lazy: ?*Lazy = null,
+
+    /// A lazily opened file's tensor mappings, by header name. Not thread-safe (as Checkpoint.used is not).
+    pub const Lazy = struct {
+        views: std.StringHashMapUnmanaged([]align(std.heap.page_size_min) u8) = .empty,
+
+        fn view(l: *Lazy, gpa: std.mem.Allocator, fd: Io.File.Handle, key: []const u8, at: usize, len: usize) ![]const u8 {
+            if (len == 0) return &.{};
+            const page = std.heap.pageSize();
+            const lo = std.mem.alignBackward(usize, at, page);
+            if (l.views.get(key)) |m| return m[at - lo ..][0..len];
+            const m = try std.posix.mmap(null, std.mem.alignForward(usize, at + len, page) - lo, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, lo);
+            errdefer std.posix.munmap(m);
+            try l.views.put(gpa, key, m);
+            return m[at - lo ..][0..len];
+        }
+    };
+
+    const no_map: [0]u8 align(std.heap.page_size_min) = .{};
 
     pub fn open(gpa: std.mem.Allocator, io: Io, path: []const u8) !File {
         return openPrefix(gpa, io, path, null);
@@ -238,6 +263,36 @@ pub const File = struct {
         return .{ .path = own, .file = file, .map = map, .data = 8 + header_len, .names = names, .arena = arena };
     }
 
+    /// The file with every name indexed and nothing mapped: for address spaces smaller than the checkpoint (iOS
+    /// without the extended virtual addressing entitlement). `get` maps one tensor's pages at a time.
+    pub fn openLazy(gpa: std.mem.Allocator, io: Io, path: []const u8) !File {
+        var file = try Io.Dir.cwd().openFile(io, path, .{});
+        errdefer file.close(io);
+        const len = std.math.cast(usize, try file.length(io)) orelse return error.BadSafetensors;
+        if (len < 8) return error.BadSafetensors;
+        var prefix: [8]u8 = undefined;
+        if (try file.readPositionalAll(io, &prefix, 0) != prefix.len) return error.BadSafetensors;
+        const header_len = try headerSize(std.mem.readInt(u64, &prefix, .little), len);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const text = try arena.allocator().alloc(u8, header_len);
+        if (try file.readPositionalAll(io, text, 8) != text.len) return error.BadSafetensors;
+        const names = try parseHeaderPrefixes(arena.allocator(), text, len - 8 - header_len, &.{});
+        const own = try arena.allocator().dupeSentinel(u8, path, 0);
+        const lazy = try arena.allocator().create(Lazy);
+        lazy.* = .{};
+        const map: Io.File.MemoryMap = .{ .file = file, .offset = 0, .memory = @constCast(&no_map), .section = null };
+        return .{ .path = own, .file = file, .map = map, .data = 8 + header_len, .names = names, .arena = arena, .lazy = lazy };
+    }
+
+    /// Bytes [from, from + dest.len) of tensor `name`, read (not mapped); false when this file does not hold it.
+    pub fn readAt(self: *const File, io: Io, name: []const u8, from: usize, dest: []u8) !bool {
+        const e = self.names.get(name) orelse return false;
+        if (from > e.end - e.begin or dest.len > e.end - e.begin - from) return error.ShortRead;
+        if (try self.file.readPositionalAll(io, dest, self.data + e.begin + from) != dest.len) return error.ShortRead;
+        return true;
+    }
+
     pub fn close(self: *File, io: Io) void {
         self.finish(io, false);
     }
@@ -247,8 +302,19 @@ pub const File = struct {
         self.finish(io, true);
     }
 
+    /// Unmap every tensor `get` mapped (lazy files only); later `get`s map again. Only once no returned slice is used.
+    pub fn unmapViews(self: *const File) void {
+        const l = self.lazy orelse return;
+        var it = l.views.valueIterator();
+        while (it.next()) |m| std.posix.munmap(m.*);
+        l.views.clearRetainingCapacity();
+    }
+
     fn finish(self: *File, io: Io, copied: bool) void {
-        self.map.destroy(io);
+        if (self.lazy) |l| {
+            self.unmapViews();
+            l.views.deinit(self.arena.child_allocator);
+        } else self.map.destroy(io);
         if (copied) @import("checkpoint_file_cache.zig").release(self.file.handle);
         self.file.close(io);
         self.arena.deinit();
@@ -287,7 +353,11 @@ pub const File = struct {
 
     pub fn get(self: *const File, name: []const u8) ?Tensor {
         const e = self.names.get(name) orelse return null;
-        return .{ .dtype = e.dtype, .rank = e.rank, .shape = e.shape, .bytes = self.map.memory[self.data + e.begin .. self.data + e.end] };
+        const bytes = if (self.lazy) |l| l.view(self.arena.child_allocator, self.file.handle, self.names.getKey(name).?, self.data + e.begin, e.end - e.begin) catch |err| {
+            std.log.err("{s}: mapping {s} failed: {t}", .{ self.path, name, err });
+            return null;
+        } else self.map.memory[self.data + e.begin .. self.data + e.end];
+        return .{ .dtype = e.dtype, .rank = e.rank, .shape = e.shape, .bytes = bytes };
     }
 };
 

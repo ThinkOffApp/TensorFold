@@ -101,6 +101,33 @@ pub const Checkpoint = struct {
         return ck;
     }
 
+    /// `openModel` with no file mapped whole: each tensor's pages are mapped on its first `get` (File.openLazy), for
+    /// an address space smaller than the checkpoint (iOS without the extended virtual addressing entitlement).
+    pub fn openModelLazy(gpa: std.mem.Allocator, io: Io, dir: []const u8) !Checkpoint {
+        try @import("save_guard").check(io, dir);
+        const paths = try shardFiles(gpa, io, dir);
+        defer freeShardFiles(gpa, paths);
+        var ck: Checkpoint = .{ .gpa = gpa, .io = io };
+        errdefer ck.close();
+        try ck.files.ensureTotalCapacityPrecise(gpa, paths.len);
+        for (paths) |p| ck.files.appendAssumeCapacity(try st.File.openLazy(gpa, io, p));
+        try @import("checkpoint_bindings.zig").validate(gpa, io, dir, paths, ck.files.items, &.{});
+        return ck;
+    }
+
+    /// Unmap every tensor lazily opened files mapped (openModelLazy); later `get`s map again. Only once no slice
+    /// `get` returned is in use.
+    pub fn unmapLazy(self: *Checkpoint) void {
+        for (self.files.items) |*f| f.unmapViews();
+    }
+
+    /// Bytes [from, from + dest.len) of the header tensor `name` (the full name), read from its file, not mapped.
+    pub fn readAt(self: *const Checkpoint, name: []const u8, from: usize, dest: []u8) !void {
+        for (self.files.items) |*f| if (try f.readAt(self.io, name, from, dest)) return;
+        std.log.err("checkpoint has no tensor {s}", .{name});
+        return error.MissingTensor;
+    }
+
     /// One more file (an MTP head beside the model's files).
     pub fn add(self: *Checkpoint, dir: []const u8, name: []const u8) !void {
         if (!index_format.plainName(name)) return error.BadIndex;

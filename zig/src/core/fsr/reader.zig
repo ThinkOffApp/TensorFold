@@ -39,8 +39,18 @@ pub fn batch(source: anytype, jobs: anytype, experts: anytype, strides: [9]usize
     return batchOf(9, source, jobs, experts, strides, slabs, sizes, stats);
 }
 
+/// How many requests one flush may hold: `width`, or the source's own `batch_width` when it declares one.
+fn batchWidth(comptime Source: type) usize {
+    const T = switch (@typeInfo(Source)) {
+        .pointer => |p| p.child,
+        else => Source,
+    };
+    return if (@hasDecl(T, "batch_width")) T.batch_width else width;
+}
+
 pub fn batchOf(comptime components: usize, source: anytype, jobs: anytype, experts: []const [components]Span, strides: [components]usize, slabs: [components][]u8, sizes: []u64, stats: *Stats) !void {
     if (components == 0) @compileError("an expert needs at least one stored component");
+    const W = comptime batchWidth(@TypeOf(source));
     if (jobs.len == 0) return;
     @memset(sizes, unchecked);
     for (jobs) |job| for (experts[job.ticket.key]) |span| {
@@ -52,7 +62,7 @@ pub fn batchOf(comptime components: usize, source: anytype, jobs: anytype, exper
         try validate(span, sizes[span.file], span.length);
         stats.logical_bytes += span.length;
     };
-    var requests: [width]Request = undefined;
+    var requests: [W]Request = undefined;
     var count: usize = 0;
     for (0..components) |part| {
         var current: ?Request = null;
@@ -82,13 +92,13 @@ pub fn batchOf(comptime components: usize, source: anytype, jobs: anytype, exper
     };
 }
 
-fn enqueue(source: anytype, requests: *[width]Request, count: *usize, run: Request, stats: *Stats) !void {
+fn enqueue(source: anytype, requests: anytype, count: *usize, run: Request, stats: *Stats) !void {
     var at: usize = 0;
     while (at < run.span.length) {
         const n = @min(max_read_bytes, run.span.length - at);
         requests[count.*] = .{ .span = .{ .file = run.span.file, .offset = run.span.offset + at, .length = n }, .destination = run.destination[at..][0..n] };
         count.* += 1;
-        if (count.* == width) {
+        if (count.* == requests.len) {
             try flush(source, requests, stats);
             count.* = 0;
         }

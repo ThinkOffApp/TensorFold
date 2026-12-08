@@ -28,6 +28,13 @@ pub fn Adapter(comptime wo: type, comptime mtl: type) type {
             device: mtl.Device,
             pipes: [names.len]mtl.Pipeline = undefined,
             count: usize = 0,
+            bf16_wide: ?mtl.Pipeline = null,
+            bf16_deepk: ?mtl.Pipeline = null,
+            bf16_wide_4r: ?mtl.Pipeline = null,
+            bf16_deepk_4r: ?mtl.Pipeline = null,
+            mlx8_wide: ?mtl.Pipeline = null,
+            mlx8_deepk: ?mtl.Pipeline = null,
+            mlx8_wide_4r: ?mtl.Pipeline = null,
             pub fn load(device: mtl.Device, text: []const u8, controls: bool) !Kernels {
                 const lib = try mtl.Library.fromSource(device, text, mtl.CompileOptions.mlx());
                 defer lib.deinit();
@@ -39,10 +46,38 @@ pub fn Adapter(comptime wo: type, comptime mtl: type) type {
                     out.count += 1;
                     if (pipe.maxThreads() < 128 or pipe.simdWidth() != 32) return error.WeightOnlyThreads;
                 }
+                if (mtl.Pipeline.init(device, lib, "tf_wo_bf16_gemv_wide", false)) |p| {
+                    if (p.maxThreads() >= 128 and p.simdWidth() == 32) out.bf16_wide = p else p.deinit();
+                } else |_| {}
+                if (mtl.Pipeline.init(device, lib, "tf_wo_bf16_gemv_deepk", false)) |p| {
+                    if (p.maxThreads() >= 256 and p.simdWidth() == 32) out.bf16_deepk = p else p.deinit();
+                } else |_| {}
+                if (mtl.Pipeline.init(device, lib, "tf_wo_bf16_gemm_wide_4r", false)) |p| {
+                    if (p.maxThreads() >= 128 and p.simdWidth() == 32) out.bf16_wide_4r = p else p.deinit();
+                } else |_| {}
+                if (mtl.Pipeline.init(device, lib, "tf_wo_bf16_gemm_deepk_4r", false)) |p| {
+                    if (p.maxThreads() >= 256 and p.simdWidth() == 32) out.bf16_deepk_4r = p else p.deinit();
+                } else |_| {}
+                if (mtl.Pipeline.init(device, lib, "tf_wo_mlx8_gemv_wide", false)) |p| {
+                    if (p.maxThreads() >= 128 and p.simdWidth() == 32) out.mlx8_wide = p else p.deinit();
+                } else |_| {}
+                if (mtl.Pipeline.init(device, lib, "tf_wo_mlx8_gemv_deepk", false)) |p| {
+                    if (p.maxThreads() >= 256 and p.simdWidth() == 32) out.mlx8_deepk = p else p.deinit();
+                } else |_| {}
+                if (mtl.Pipeline.init(device, lib, "tf_wo_mlx8_gemm_wide_4r", false)) |p| {
+                    if (p.maxThreads() >= 128 and p.simdWidth() == 32) out.mlx8_wide_4r = p else p.deinit();
+                } else |_| {}
                 return out;
             }
             /// The owner must drain its command buffers before releasing these pipelines.
             pub fn deinit(k: *Kernels) void {
+                if (k.mlx8_wide_4r) |p| p.deinit();
+                if (k.mlx8_deepk) |p| p.deinit();
+                if (k.mlx8_wide) |p| p.deinit();
+                if (k.bf16_deepk_4r) |p| p.deinit();
+                if (k.bf16_wide_4r) |p| p.deinit();
+                if (k.bf16_deepk) |p| p.deinit();
+                if (k.bf16_wide) |p| p.deinit();
                 for (k.pipes[0..k.count]) |pipe| pipe.deinit();
                 k.* = undefined;
             }
@@ -55,6 +90,109 @@ pub fn Adapter(comptime wo: type, comptime mtl: type) type {
                 const views = [_]View{ x, w, s, b, out };
                 const ranges = [_]wo.Range{ try x.range(k.device), try w.range(k.device), try s.range(k.device), try b.range(k.device), try out.range(k.device) };
                 try wo.buffers(p, ranges[0], ranges[1], ranges[2], ranges[3], ranges[4]);
+                const fast_ok = control == .production and p.format == .bf16 and p.group == 64 and
+                    @rem(p.k, 64) == 0 and ranges[1].address % 2 == 0 and blk: {
+                    const raw = std.c.getenv("TF_WO_BF16_FAST");
+                    break :blk if (raw) |ptr| !std.mem.eql(u8, std.mem.span(ptr), "0") else true;
+                };
+                if (fast_ok) {
+                    const n_u: usize = @intCast(p.n);
+                    const k_u: usize = @intCast(p.k);
+                    const rows_u: usize = @intCast(p.rows);
+                    const use_tiled = rows_u > 1 and blk: {
+                        const raw = std.c.getenv("TF_WO_BF16_TILED");
+                        break :blk if (raw) |ptr| !std.mem.eql(u8, std.mem.span(ptr), "0") else true;
+                    };
+                    if (k_u >= 1024 and k_u <= 16384 and n_u <= 512) {
+                        if (use_tiled and n_u >= 64) {
+                            if (k.bf16_deepk_4r) |pipe| {
+                                enc.setPipeline(pipe);
+                                for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
+                                enc.setBytes(std.mem.asBytes(&p), 5);
+                                enc.setBytes(std.mem.asBytes(&repetition), 6);
+                                enc.dispatchGroups(mtl.Size.of(n_u, (rows_u + 3) / 4, 1), mtl.Size.of(256, 1, 1));
+                                enc.barrier();
+                                return;
+                            }
+                        }
+                        if (k.bf16_deepk) |pipe| {
+                            enc.setPipeline(pipe);
+                            for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
+                            enc.setBytes(std.mem.asBytes(&p), 5);
+                            enc.setBytes(std.mem.asBytes(&repetition), 6);
+                            enc.dispatchGroups(mtl.Size.of(n_u, rows_u, 1), mtl.Size.of(256, 1, 1));
+                            enc.barrier();
+                            return;
+                        }
+                    }
+                    if (use_tiled) {
+                        if (k.bf16_wide_4r) |pipe| {
+                            enc.setPipeline(pipe);
+                            for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
+                            enc.setBytes(std.mem.asBytes(&p), 5);
+                            enc.setBytes(std.mem.asBytes(&repetition), 6);
+                            enc.dispatchGroups(mtl.Size.of((n_u + 15) / 16, (rows_u + 3) / 4, 1), mtl.Size.of(128, 1, 1));
+                            enc.barrier();
+                            return;
+                        }
+                    }
+                    if (k.bf16_wide) |pipe| {
+                        enc.setPipeline(pipe);
+                        for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
+                        enc.setBytes(std.mem.asBytes(&p), 5);
+                        enc.setBytes(std.mem.asBytes(&repetition), 6);
+                        enc.dispatchGroups(mtl.Size.of((n_u + 15) / 16, rows_u, 1), mtl.Size.of(128, 1, 1));
+                        enc.barrier();
+                        return;
+                    }
+                }
+                // mlx8 (8-bit affine, BF16 scale/bias per 64): bit-exact multi-row tiled GEMM for prefill (rows > 1)
+                // and multi-column GEMV for decode (rows == 1).
+                if (control == .production and p.format == .mlx8 and p.group == 64 and p.scale_kind == .bf16 and
+                    @rem(p.k, 64) == 0 and ranges[2].address % 2 == 0 and ranges[3].address % 2 == 0)
+                {
+                    const fast = if (std.c.getenv("TF_WO_MLX8_FAST")) |ptr| !std.mem.eql(u8, std.mem.span(ptr), "0") else true;
+                    if (fast) {
+                        const n_u: usize = @intCast(p.n);
+                        const k_u: usize = @intCast(p.k);
+                        const rows_u: usize = @intCast(p.rows);
+                        const use_tiled = rows_u > 1 and blk: {
+                            const raw = std.c.getenv("TF_WO_MLX8_TILED");
+                            break :blk if (raw) |ptr| !std.mem.eql(u8, std.mem.span(ptr), "0") else true;
+                        };
+                        if (rows_u == 1 and k_u >= 1024 and k_u <= 16384 and n_u <= 512) {
+                            if (k.mlx8_deepk) |pipe| {
+                                enc.setPipeline(pipe);
+                                for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
+                                enc.setBytes(std.mem.asBytes(&p), 5);
+                                enc.setBytes(std.mem.asBytes(&repetition), 6);
+                                enc.dispatchGroups(mtl.Size.of(n_u, rows_u, 1), mtl.Size.of(256, 1, 1));
+                                enc.barrier();
+                                return;
+                            }
+                        }
+                        if (use_tiled) {
+                            if (k.mlx8_wide_4r) |pipe| {
+                                enc.setPipeline(pipe);
+                                for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
+                                enc.setBytes(std.mem.asBytes(&p), 5);
+                                enc.setBytes(std.mem.asBytes(&repetition), 6);
+                                enc.dispatchGroups(mtl.Size.of((n_u + 15) / 16, (rows_u + 3) / 4, 1), mtl.Size.of(128, 1, 1));
+                                enc.barrier();
+                                return;
+                            }
+                        }
+                        if (k.mlx8_wide) |pipe| {
+                            enc.setPipeline(pipe);
+                            for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
+                            enc.setBytes(std.mem.asBytes(&p), 5);
+                            enc.setBytes(std.mem.asBytes(&repetition), 6);
+                            enc.dispatchGroups(mtl.Size.of((n_u + 15) / 16, rows_u, 1), mtl.Size.of(128, 1, 1));
+                            enc.barrier();
+                            return;
+                        }
+                    }
+                }
                 enc.setPipeline(k.pipes[@backingInt(control)]);
                 for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
                 enc.setBytes(std.mem.asBytes(&p), 5);

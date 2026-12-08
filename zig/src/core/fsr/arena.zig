@@ -7,6 +7,12 @@ pub const components = 9;
 pub const worker_stack_bytes = 16 << 20;
 pub const Expert = [components]reader.Span;
 
+fn nowNs() u64 {
+    var t: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &t);
+    return @as(u64, @intCast(t.sec)) * std.time.ns_per_s + @as(u64, @intCast(t.nsec));
+}
+
 pub fn Arena(comptime Reader: type) type {
     return ArenaOf(Reader, components);
 }
@@ -19,6 +25,7 @@ pub fn ArenaOf(comptime Reader: type, comptime component_count: usize) type {
         pub const Job = struct { ticket: cache.Ticket, failure: ?anyerror = null };
         a: std.mem.Allocator,
         source: Reader,
+        ahead_source: Reader, // the worker's: a reader that queues behind demand when the source offers one
         experts: []const Self.Expert,
         strides: [component_count]usize,
         slabs: [component_count][]u8,
@@ -32,7 +39,15 @@ pub fn ArenaOf(comptime Reader: type, comptime component_count: usize) type {
         stopped: bool = true,
         next: std.atomic.Value(usize) = .init(0), // the worker's next read
         finished: std.atomic.Value(usize) = .init(0), // the reads it has finished
+        /// One read-ahead thread for the arena's life, started by the first forecast: `active` from a forecast until
+        /// the owner has joined it, `busy` (under `mu`) while the thread is inside that forecast's reads.
         worker: ?std.Thread = null,
+        active: bool = false,
+        mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+        wake: std.c.pthread_cond_t = .{},
+        idle: std.c.pthread_cond_t = .{},
+        busy: bool = false,
+        quit: bool = false,
         file_sizes: []u64,
         ahead_sizes: []u64, // the worker's own, as it can read beside demand
         io: reader.Stats = .{},
@@ -43,6 +58,8 @@ pub fn ArenaOf(comptime Reader: type, comptime component_count: usize) type {
         unique_demand_keys: u64 = 0,
         worker_joins: u64 = 0,
         cancelled_forecasts: u64 = 0,
+        ns_join: u64 = 0, // demand waiting for the read-ahead worker
+        ns_read: u64 = 0, // demand's own reads
 
         /// Slabs belong to the GPU owner. No separate selected-expert weight table or staging copy is made.
         pub fn init(a: std.mem.Allocator, source: Reader, experts: []const Self.Expert, strides: [component_count]usize, slabs: [component_count][]u8) !Self {
@@ -78,11 +95,20 @@ pub fn ArenaOf(comptime Reader: type, comptime component_count: usize) type {
             const jobs = try a.alloc(Job, capacity);
             errdefer a.free(jobs);
             const ahead = try a.alloc(Job, capacity);
-            return .{ .a = a, .source = source, .experts = experts, .strides = strides, .slabs = slabs, .clock = clock, .jobs = jobs, .ahead = ahead, .file_sizes = sizes, .ahead_sizes = ahead_sizes };
+            const ahead_source = if (comptime hasDecl("forAhead")) source.forAhead() else source;
+            return .{ .a = a, .source = source, .ahead_source = ahead_source, .experts = experts, .strides = strides, .slabs = slabs, .clock = clock, .jobs = jobs, .ahead = ahead, .file_sizes = sizes, .ahead_sizes = ahead_sizes };
         }
 
         pub fn deinit(s: *Self) void {
             s.join() catch {};
+            if (s.worker) |worker| {
+                _ = std.c.pthread_mutex_lock(&s.mu);
+                s.quit = true;
+                _ = std.c.pthread_mutex_unlock(&s.mu);
+                _ = std.c.pthread_cond_signal(&s.wake);
+                worker.join();
+                s.worker = null;
+            }
             s.clock.release();
             s.clock.deinit();
             s.a.free(s.jobs);
@@ -91,15 +117,44 @@ pub fn ArenaOf(comptime Reader: type, comptime component_count: usize) type {
             s.a.free(s.ahead_sizes);
         }
 
+        fn hasDecl(comptime name: []const u8) bool {
+            return switch (@typeInfo(Reader)) {
+                .@"struct", .@"union", .@"enum", .@"opaque" => @hasDecl(Reader, name),
+                else => false,
+            };
+        }
+        /// Reads the worker takes at once (the reader's `ahead_batch`, else 1).
+        const ahead_batch: usize = if (hasDecl("ahead_batch")) Reader.ahead_batch else 1;
+
+        /// The thread: sleeps until a forecast (`busy`), makes its reads, reports idle; ends at `quit`. A reader may
+        /// declare `aheadStarted` (the thread's entry), `aheadIssued` (the owner, before it wakes the thread) and
+        /// `aheadTook` (the thread, with reads of that forecast in hand); a reader without them pays nothing.
+        fn work(s: *Self) void {
+            if (comptime hasDecl("aheadStarted")) s.ahead_source.aheadStarted();
+            _ = std.c.pthread_mutex_lock(&s.mu);
+            while (true) {
+                while (!s.busy and !s.quit) _ = std.c.pthread_cond_wait(&s.wake, &s.mu);
+                if (s.quit) break;
+                _ = std.c.pthread_mutex_unlock(&s.mu);
+                s.readAhead();
+                _ = std.c.pthread_mutex_lock(&s.mu);
+                s.busy = false;
+                _ = std.c.pthread_cond_broadcast(&s.idle);
+            }
+            _ = std.c.pthread_mutex_unlock(&s.mu);
+        }
+
         fn readAhead(s: *Self) void {
             while (true) {
-                const i = s.next.fetchAdd(1, .acq_rel);
+                const i = s.next.fetchAdd(ahead_batch, .acq_rel);
                 if (i >= s.ahead_count) return;
-                const job = &s.ahead[i];
-                reader.batchOf(component_count, s.source, @as(*[1]Job, @ptrCast(job)), s.experts, s.strides, s.slabs, s.ahead_sizes, &s.ahead_io) catch |err| {
-                    job.failure = err;
+                if (comptime hasDecl("aheadTook")) s.ahead_source.aheadTook();
+                const end = @min(i + ahead_batch, s.ahead_count);
+                const jobs = s.ahead[i..end];
+                reader.batchOf(component_count, s.ahead_source, jobs, s.experts, s.strides, s.slabs, s.ahead_sizes, &s.ahead_io) catch |err| {
+                    for (jobs) |*job| job.failure = err;
                 };
-                s.finished.store(i + 1, .release);
+                s.finished.store(end, .release);
             }
         }
 
@@ -128,23 +183,40 @@ pub fn ArenaOf(comptime Reader: type, comptime component_count: usize) type {
             if (failure) |err| return err;
         }
 
-        /// The key of the read a stopped worker is still inside.
-        fn aheadKey(s: *const Self) ?usize {
-            if (s.worker == null or !s.stopped) return null;
+        /// The keys of the reads a stopped worker is still inside.
+        fn aheadKeys(s: *const Self) []const Job {
+            if (!s.active or !s.stopped) return &.{};
             const at = s.finished.load(.acquire);
-            return if (at < s.ahead_taken) s.ahead[at].ticket.key else null;
+            return if (at < s.ahead_taken) s.ahead[at..s.ahead_taken] else &.{};
+        }
+
+        /// Of `keys`, the forecast's reads no demand has settled yet: finished, being read, and queued behind those.
+        pub fn aheadState(s: *const Self, keys: []const usize) [3]u32 {
+            var out: [3]u32 = @splat(0);
+            if (!s.active) return out;
+            const done = s.finished.load(.acquire);
+            const end = if (s.stopped) s.ahead_taken else s.ahead_count;
+            const taken = @min(s.next.load(.acquire), end);
+            if (s.ahead_settled >= end) return out;
+            for (s.ahead[s.ahead_settled..end], s.ahead_settled..) |job, i| {
+                if (std.mem.indexOfScalar(usize, keys, job.ticket.key) == null) continue;
+                out[if (i < done) 0 else if (i < taken) 1 else 2] += 1;
+            }
+            return out;
         }
 
         pub fn readingAhead(s: *const Self) bool {
-            return s.aheadKey() != null;
+            return s.aheadKeys().len != 0;
         }
 
         /// Stops any forecast and waits for the read it has under way; every reservation is settled on return.
         pub fn join(s: *Self) !void {
             try s.stopAhead();
-            if (s.worker) |worker| {
-                worker.join();
-                s.worker = null;
+            if (s.active) {
+                _ = std.c.pthread_mutex_lock(&s.mu);
+                while (s.busy) _ = std.c.pthread_cond_wait(&s.idle, &s.mu);
+                _ = std.c.pthread_mutex_unlock(&s.mu);
+                s.active = false;
                 s.worker_joins += 1;
                 s.io.calls += s.ahead_io.calls;
                 s.io.bytes += s.ahead_io.bytes;
@@ -189,8 +261,13 @@ pub fn ArenaOf(comptime Reader: type, comptime component_count: usize) type {
             // a read this union needs is waited for; any other runs on beside demand's own
             try s.stopAhead();
             try s.settleAhead();
-            const running = s.aheadKey();
-            if (running == null or std.mem.indexOfScalar(usize, keys, running.?) != null) try s.join();
+            const running = s.aheadKeys();
+            const needed = for (running) |job| {
+                if (std.mem.indexOfScalar(usize, keys, job.ticket.key) != null) break true;
+            } else false;
+            const t0 = nowNs();
+            if (running.len == 0 or needed) try s.join();
+            s.ns_join += nowNs() - t0;
             s.clock.release();
             if (keys.len == 0) return error.NoExperts;
             try s.clock.protect(keys);
@@ -204,7 +281,9 @@ pub fn ArenaOf(comptime Reader: type, comptime component_count: usize) type {
                 return err;
             };
             s.demand_misses += s.job_count;
+            const t1 = nowNs();
             s.execute();
+            s.ns_read += nowNs() - t1;
             try s.finishDemand();
             for (s.clock.current[0..s.clock.current_count]) |key| if (try s.clock.resident(key) == null) return error.ExpertNotReady;
         }
@@ -232,12 +311,18 @@ pub fn ArenaOf(comptime Reader: type, comptime component_count: usize) type {
             s.next.store(0, .release);
             s.finished.store(0, .release);
             s.stopped = false;
-            s.worker = std.Thread.spawn(.{ .stack_size = worker_stack_bytes }, readAhead, .{s}) catch |err| {
+            if (s.worker == null) s.worker = std.Thread.spawn(.{ .stack_size = worker_stack_bytes }, work, .{s}) catch |err| {
                 for (s.ahead[0..count]) |job| try s.clock.giveBack(job.ticket);
                 s.stopped = true;
                 s.ahead_count = 0;
                 return err;
             };
+            if (comptime hasDecl("aheadIssued")) s.ahead_source.aheadIssued();
+            _ = std.c.pthread_mutex_lock(&s.mu);
+            s.busy = true;
+            _ = std.c.pthread_mutex_unlock(&s.mu);
+            _ = std.c.pthread_cond_signal(&s.wake);
+            s.active = true;
         }
     };
 }
