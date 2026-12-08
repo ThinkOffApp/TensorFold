@@ -367,6 +367,41 @@ pub fn Cache(comptime B: type) type {
             if (s.every != 0 and s.demands % s.every == 0) s.report("run");
         }
 
+        /// Whole-prompt layer-major prefill demand: `unique_ids` holds the deduplicated expert ids for `layer`
+        /// across all `rows` prompt tokens (at most `s.experts <= s.plan.slots`), made resident in one pass.
+        pub fn demandUnique(s: *Self, layer: usize, unique_ids: []const u32, rows: usize) !void {
+            if (unique_ids.len > s.keys.len) return error.Qwen4ExpertCacheUnion;
+            lat.forward(rows);
+            if (s.fail_layer == layer) return error.ShortRead;
+            const base = layer * keysPerLayer(s.experts);
+            for (unique_ids, 0..) |id, i| {
+                if (id >= s.experts) return error.InvalidExpert;
+                s.keys[i] = base + id;
+            }
+            const n = unique_ids.len;
+            if (s.arena.clock.heat) |*h| {
+                if (layer < h.here) {
+                    for (s.heat) |*x| x.* = @intCast(@as(u64, x.*) * 9 / 10);
+                    if (s.odds) |*o| o.age();
+                }
+                h.here = layer;
+            }
+            if (lat.on) lat.routed(layer, rows, s.arena.aheadState(s.keys[0..n]));
+            try s.arena.demand(s.keys[0..n]);
+            s.arena.clock.passed(base, keysPerLayer(s.experts));
+            if (s.odds) |*o| o.settle(layer, s.keys[0..n]);
+            const clock = &s.arena.clock;
+            for (clock.current[0..clock.current_count]) |key| {
+                const at = clock.map[key];
+                if (at < 0) return error.ExpertNotReady;
+                for (s.globals, 0..) |g, p| g[@intCast(at)] = s.host_globals[key * projections.len + p];
+                if (s.heat.len != 0) s.heat[key] +|= heat_one;
+            }
+            clock.epoch +%= 1;
+            s.demands += 1;
+            if (s.every != 0 and s.demands % s.every == 0) s.report("run");
+        }
+
         /// One routed layer's demand for the pipe: `picks` (rows x stride ids, then as many predicted rows when
         /// `predicted`) are read once the GPU sets the gate to `reached`; the demand thread then sets `reached + 1`.
         pub const Job = struct { layer: usize, picks: [*]const u32, rows: usize, stride: usize, topk: usize, predicted: bool, reached: u64, gate: Gate, told: ?ahead.Told = null };

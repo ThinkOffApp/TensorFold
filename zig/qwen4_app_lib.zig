@@ -462,6 +462,10 @@ fn prefill(s: *Session, ids: []const u32) !void {
     var p: F.Problem = .{};
     const log_stats = prefillStatsEnabled();
     const t_all = if (log_stats) PrefillSnap.capture(s.e, &s.commands) else PrefillSnap{};
+    if (try s.e.prefillLayerMajor(s.slot, ids, &p)) {
+        if (log_stats) PrefillSnap.printDelta(t_all, PrefillSnap.capture(s.e, &s.commands), "QWEN4_PREFILL_TOTAL", 1, ids.len);
+        return;
+    }
     var at: usize = 0;
     var win: usize = 0;
     while (at < ids.len) : (win += 1) {

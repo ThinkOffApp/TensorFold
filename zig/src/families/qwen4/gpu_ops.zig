@@ -45,7 +45,7 @@ pub fn Ops(comptime G: type) type {
             return o.gpu.fused != null and o.trace == null;
         }
         /// Encodes a deferred writeback on its own (anything but the next norm reads the residual).
-        fn flushWriteback(o: *Self) !void {
+        pub fn flushWriteback(o: *Self) !void {
             const p = o.pending_wb orelse return;
             o.pending_wb = null;
             stages.at(.mixer);
@@ -638,6 +638,12 @@ pub fn Ops(comptime G: type) type {
         /// Pooled gate/up, SwiGLU, pooled down, the shared expert into `out`, then the combine (shared last).
         fn routedExperts(o: *Self, pools: Model.Pools, shared: Model.Dense, x: Tensor, pick: Tensor, weight: Tensor, out: Tensor, rows: usize, n: usize) !void {
             _ = rows;
+            try o.routedOnly(pools, x, pick, weight, out, n, shared);
+        }
+        /// Layer-major prefill: experts for `layer` are already resident in `pools`; run MoE + shared + combine.
+        pub fn routedLoaded(o: *Self, pools: Model.Pools, shared: Model.Dense, x: Tensor, pick: Tensor, weight: Tensor, out: Tensor, n: usize) !void {
+            o.enter();
+            defer o.leave(.routed);
             try o.routedOnly(pools, x, pick, weight, out, n, shared);
         }
         /// Whether one row's shared expert runs beside its routed pass (TF_QWEN4_SIDE bit 4; the fused gate/up/SwiGLU).
