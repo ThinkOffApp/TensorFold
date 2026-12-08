@@ -55,6 +55,8 @@ Measured on an **iPhone 16 Pro Max** on **8 Dec 2026** using the switches in [Th
 | **Model** | `RadixArk/Qwen4-35B-A3B-NVFP4` | Full 40 layers, 256 experts/layer (46.9 GB / 43.7 GiB on disk) |
 | **Short answers (cool phone)** | **5.9 - 6.0 tok/s** | ~110-token replies starting cool |
 | **Long spoken conversation** | **4.2 - 5.8 tok/s** | Sustained real-world spoken chat |
+| **Reading a 163-token prompt (prefill)** | **11.9 tok/s** (13.7 s) | 6.7 tok/s (24.3 s) with `TF_QWEN4_PREFILL_LAYER_MAJOR=0` in the same build on the same day. Flash read while reading the prompt: 8.3 GB against 24.1 GB |
+| **Reading a 19-token prompt (prefill)** | **5.8 tok/s** | Too short for the whole-prompt pass to help: nearly every expert it needs is a first read |
 | **Peak app memory** | **~4.3 GiB** | Inside 8 GB iPhone RAM (`1536 MB` expert cache) |
 | **Reply verification** | **Reference-identical (short benchmarks)** | Short benchmark replies identical to the engine's own reference for this 8-bit profile |
 
@@ -63,6 +65,18 @@ Measured on an **iPhone 16 Pro Max** on **8 Dec 2026** using the switches in [Th
 > - **Device:** Measured on an **iPhone 16 Pro Max** only; no other iPhone model has been tested yet.
 > - **8-bit shared weights:** `TF_QWEN4_RESIDENT_Q8=1` stores the large shared matrices at 8-bit to fit in 8 GB RAM. No formal quality benchmark of that step has been run yet.
 > - **Entitlement:** Running with a `1536 MB` expert cache (~4.3 GiB peak) requires Apple's `com.apple.developer.kernel.increased-memory-limit` entitlement, which requires a paid Apple Developer account.
+> - **Prompt reading numbers:** the two prefill rows were measured with this prompt-reading code in a build of our working tree. This branch's commit was checked on a Mac with the phone's switches (`REFERENCE ALL MATCH`, and the same reply with the whole-prompt pass on and off) and compiled for iOS; it has not been run on the phone as this exact commit.
+
+### Reading long prompts
+
+With routed experts and an expert cache that holds at least one layer's 256 experts, a prompt longer than one 16-token window is read layer by layer instead of window by window: each layer runs once over the whole prompt (in blocks of at most 512 tokens), so the experts a layer needs are asked of the flash cache once, deduplicated, instead of once per window. The reply is the same token for token; only the order of the work changes. On the 163-token prompt above that cut the flash read from 147.7 MB to 51.0 MB per prompt token. After the pass, the experts the last prompt token routed to are warmed in every layer so the first reply token finds them in memory.
+
+| Switch | Default | Role |
+| --- | --- | --- |
+| `TF_QWEN4_PREFILL_LAYER_MAJOR` | on | `0` goes back to reading the prompt one 16-token window at a time (for comparison) |
+| `TF_QWEN4_PREFILL_WARM_ROWS` | `1` | How many trailing prompt tokens have their experts warmed after the pass (`0` turns it off) |
+| `TF_QWEN4_EXPERT_FORECAST_PREFILL` | off | `1` restores next-layer read-ahead during multi-token prompt reading (for comparison) |
+| `TF_QWEN4_PREFILL_STATS` | off | `1` prints per-window and whole-prompt counters: unique experts, misses, MB read, wall, GPU and read time |
 
 ---
 
