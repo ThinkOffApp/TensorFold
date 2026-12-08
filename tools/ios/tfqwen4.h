@@ -1,5 +1,6 @@
 // C entry of libtfqwen4.a (zig/qwen4_app_lib.zig). Set TF_QWEN4_ROUTED=1, TF_QWEN4_RESIDENT_Q8=1 and
-// TF_QWEN4_EXPERT_CACHE_MB in the environment (setenv) before the first call.
+// TF_QWEN4_EXPERT_CACHE_MB in the environment (setenv) before the first call. Optional: TF_QWEN4_SYSTEM, a system
+// message that heads every chat conversation (unset: none).
 #pragma once
 #include <stddef.h>
 #include <stdint.h>

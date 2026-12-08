@@ -179,6 +179,8 @@ pub const Session = struct {
     eos: []const u32,
     im_end: u32,
     context: usize,
+    /// TF_QWEN4_SYSTEM at open: a system message that heads every conversation (empty: none, as the references).
+    system: []const u8 = "",
     history: std.ArrayList(Message) = .empty,
     /// The rendered conversation the stream (plus `pending`) stands for; empty: nothing kept.
     said: std.ArrayList(u8) = .empty,
@@ -245,6 +247,7 @@ fn openSession(dir: []const u8, context: usize, stats: *Stats) !*Session {
     }
     try globals.put(ja, "thinking_mode", .{ .string = "chat" });
     s.specials = .{ .object = globals };
+    if (std.c.getenv("TF_QWEN4_SYSTEM")) |v| s.system = try ja.dupe(u8, std.mem.span(v));
     const vocab_n = s.tok.id_to_token.tokens.items.len;
     const model_config = readJsonValue(ja, io, dir, "config.json");
     const generation = readJsonValue(ja, io, dir, "generation_config.json");
@@ -291,6 +294,12 @@ fn resetStream(s: *Session) !void {
 /// The conversation as the chat template renders it, with a generation prompt; the caller owns both slices.
 pub fn render(s: *Session, a: std.mem.Allocator) !template.Str {
     var list: std.json.Array = .init(a);
+    if (s.system.len > 0) {
+        var o: std.json.ObjectMap = .empty;
+        try o.put(a, "role", .{ .string = "system" });
+        try o.put(a, "content", .{ .string = s.system });
+        try list.append(.{ .object = o });
+    }
     for (s.history.items) |m| {
         var o: std.json.ObjectMap = .empty;
         try o.put(a, "role", .{ .string = m.role });
