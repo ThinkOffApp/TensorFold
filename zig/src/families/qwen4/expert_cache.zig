@@ -394,12 +394,37 @@ pub fn Cache(comptime B: type) type {
             for (clock.current[0..clock.current_count]) |key| {
                 const at = clock.map[key];
                 if (at < 0) return error.ExpertNotReady;
-                for (s.globals, 0..) |g, p| g[@intCast(at)] = s.host_globals[key * projections.len + p];
+                if (s.split == null or s.split.?.dress(@intCast(at), key)) for (s.globals, 0..) |g, p| {
+                    g[@intCast(at)] = s.host_globals[key * projections.len + p];
+                };
                 if (s.heat.len != 0) s.heat[key] +|= heat_one;
             }
             clock.epoch +%= 1;
             s.demands += 1;
             if (s.every != 0 and s.demands % s.every == 0) s.report("run");
+        }
+
+        /// Post-prefill cache warm-up: releases the last prefill layer's leases (caller has drained the GPU) and
+        /// reads ahead `keys` (global expert keys across layers) via the arena's read-ahead worker so the first
+        /// decode tokens hit early layers instead of starting cold.
+        pub fn warmKeys(s: *Self, keys: []const usize) !void {
+            if (keys.len == 0) return;
+            try s.quiesce();
+            try s.arena.join();
+            s.arena.clock.release();
+            const n = @min(keys.len, s.keys.len);
+            try s.arena.forecast(keys[0..n]);
+            try s.arena.finishAhead();
+            const clock = &s.arena.clock;
+            for (keys[0..n]) |key| {
+                const at = clock.map[key];
+                if (at < 0) continue;
+                if (s.split == null or s.split.?.dress(@intCast(at), key)) for (s.globals, 0..) |g, p| {
+                    g[@intCast(at)] = s.host_globals[key * projections.len + p];
+                };
+                if (s.heat.len != 0) s.heat[key] +|= heat_one;
+            }
+            clock.epoch +%= 1;
         }
 
         /// One routed layer's demand for the pipe: `picks` (rows x stride ids, then as many predicted rows when

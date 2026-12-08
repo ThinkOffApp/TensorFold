@@ -13,6 +13,12 @@ pub fn enabled() bool {
     return !std.mem.eql(u8, std.mem.span(raw), "0");
 }
 
+/// How many trailing prompt rows' routed experts per layer to warm at the end of prefill (0 = off, default 1).
+pub fn warmRows() usize {
+    const raw = std.c.getenv("TF_QWEN4_PREFILL_WARM_ROWS") orelse return 1;
+    return std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 1;
+}
+
 pub fn canUse(e: anytype, slot: anytype, len: usize) bool {
     const G = @TypeOf(e.gpu);
     if (!enabled()) return false;
@@ -108,6 +114,11 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
     defer e.a.free(unique_ids);
     const seen = try e.a.alloc(bool, c.experts);
     defer e.a.free(seen);
+    const warm_k = if (compute_logits) @min(n, warmRows()) else 0;
+    const warm_cap = if (warm_k > 0) @min(ec.capacity(), geometry.layers.len * warm_k * c.top_k) else 0;
+    const warm_keys = try e.a.alloc(usize, warm_cap);
+    defer e.a.free(warm_keys);
+    var warm_len: usize = 0;
 
     // Embed all N tokens into h_all on host, matching ops.embed exactly.
     {
@@ -222,6 +233,22 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
         try ec.demandUnique(i, unique_ids[0..u], n);
         ec.ns_demand += @TypeOf(ec.*).now() - td;
 
+        if (warm_k > 0 and warm_len < warm_keys.len) {
+            const per_layer = c.experts + 1;
+            const base = i * per_layer;
+            @memset(seen, false);
+            var r_idx: usize = n - warm_k;
+            while (r_idx < n) : (r_idx += 1) {
+                for (picks_host[r_idx * slots ..][0..c.top_k]) |id| {
+                    if (id < c.experts and !seen[id] and warm_len < warm_keys.len) {
+                        seen[id] = true;
+                        warm_keys[warm_len] = base + id;
+                        warm_len += 1;
+                    }
+                }
+            }
+        }
+
         // Pass 2: Routed MoE + shared expert + writeback across all chunks (100% cache hit).
         off = 0;
         while (off < n) : (off += chunk) {
@@ -248,6 +275,7 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
     try e.backend.drain();
     drained = true;
     try ec.quiesce();
+    if (warm_len > 0) try ec.warmKeys(warm_keys[0..warm_len]);
 
     state.pos = start_pos + n;
     state.base_pos = start_pos + n;

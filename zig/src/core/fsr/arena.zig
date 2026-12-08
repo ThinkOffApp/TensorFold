@@ -212,6 +212,11 @@ pub fn ArenaOf(comptime Reader: type, comptime component_count: usize) type {
         /// Stops any forecast and waits for the read it has under way; every reservation is settled on return.
         pub fn join(s: *Self) !void {
             try s.stopAhead();
+            return s.finishAhead();
+        }
+
+        /// Waits for an active forecast to finish all queued reads without cancelling them, then settles every slot.
+        pub fn finishAhead(s: *Self) !void {
             if (s.active) {
                 _ = std.c.pthread_mutex_lock(&s.mu);
                 while (s.busy) _ = std.c.pthread_cond_wait(&s.idle, &s.mu);
