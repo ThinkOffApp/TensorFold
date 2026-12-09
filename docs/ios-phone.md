@@ -64,6 +64,7 @@ Measured on an **iPhone 16 Pro Max** on **8 Dec 2026** using the switches in [Th
 > **Measured scope & caveats:**
 > - **Device:** Measured on an **iPhone 16 Pro Max** only; no other iPhone model has been tested yet.
 > - **8-bit shared weights:** `TF_QWEN4_RESIDENT_Q8=1` stores the large shared matrices at 8-bit to fit in 8 GB RAM. No formal quality benchmark of that step has been run yet.
+> - **Weights file (optional):** with `TF_QWEN4_RESIDENT_Q8_FILE=1` a later model load took 4.5 s instead of 13 s on the iPhone 16 Pro Max (9 Dec 2026; the first load writes the file and took 14.5 s), the short benchmark reply was identical and decode speed was unchanged (6.0 - 6.1 tok/s). iOS then counts about 2.05 GiB against the app instead of 4.3 GiB, because mapped file pages are not the app's own. The phone still needs that memory: a `3072 MB` expert cache ran the phone out of memory and `2560 MB` was slower than `1536 MB`, so the file does not make a larger cache usable.
 > - **Entitlement:** Running with a `1536 MB` expert cache (~4.3 GiB peak) requires Apple's `com.apple.developer.kernel.increased-memory-limit` entitlement, which requires a paid Apple Developer account.
 > - **Prompt reading numbers:** the two prefill rows were measured with this prompt-reading code in a build of our working tree. This branch's commit was checked on a Mac with the phone's switches (`REFERENCE ALL MATCH`, and the same reply with the whole-prompt pass on and off) and compiled for iOS; it has not been run on the phone as this exact commit.
 
@@ -183,6 +184,9 @@ TF_QWEN4_EXPERT_CACHE_MB=1536
 | --- | --- | --- |
 | `TF_QWEN4_ROUTED` | `1` | Enables Metal routed MoE execution with flash-streamed experts |
 | `TF_QWEN4_RESIDENT_Q8` | `1` | Stores large shared dense matrices at 8-bit in RAM |
+| `TF_QWEN4_RESIDENT_Q8_FILE` | unset, or `1` | Optional. `1` keeps the 8-bit matrices in `tf-resident-q8.bin` beside the checkpoint (2.3 GB, written on the first load) and maps them from it on later loads. Any other value is the file's path |
+| `TF_QWEN4_RESIDENT_Q8_MAP` | unset, or `0` | With the file: `0` only loads the matrices from it into the app's own memory instead of mapping it |
+| `TF_QWEN4_EXPERT_AHEAD_BATCH` | `4` | Experts per read-ahead batch (1 to 4) |
 | `TF_QWEN4_EXPERT_CACHE_MB` | `1536` | Bounded in-RAM expert cache size (MiB) |
 | `TF_QWEN4_EXPERT_SPLIT` | `1` | Computes experts already in memory before waiting for the ones still being read |
 | `TF_QWEN4_EXPERT_FORECAST_SRC` | `1` | Picks the next layer's own mixer and router as the prediction source |
