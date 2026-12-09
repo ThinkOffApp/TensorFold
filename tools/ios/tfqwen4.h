@@ -15,6 +15,10 @@ typedef struct {
     // 1 when TF_QWEN4_TOOL_MARGIN opened this reply with <tool_call> although another token scored higher: the
     // app should ask the user before it runs a call that changes something.
     uint32_t forced_call;
+    // TF_QWEN4_MTP=1 (else 0): forwards of the main model in this reply's decode, how many of them also read a
+    // drafted next token, and how many drafted tokens were the model's own pick (each saved a forward). The
+    // reply's tokens are the same with and without it.
+    uint32_t passes, drafted, accepted;
 } TFQwen4Stats;
 // Greedy decode of `max_new` tokens after `prompt`; returns 0 on success, else stats->error_name names the error.
 // Loads the model on every call (the exactness check against the server's greedy reference).

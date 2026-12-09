@@ -9,6 +9,7 @@ const F = @import("qwen4").family;
 const G = F.metal_gpu.Gpu(M);
 const B = G.Storage;
 const E = F.engine.Engine(G);
+const Draft = F.mtp_gpu.Draft(G);
 
 // On iOS this library is compiled against a std with the Zig 0.17 iOS Io.Threaded fix (zig/build/qwen4_app.zig).
 
@@ -26,6 +27,11 @@ pub const Stats = extern struct {
     prefill_tokens_per_second: f64 = 0,
     // 1 when TF_QWEN4_TOOL_MARGIN opened this reply with <tool_call> although another token scored higher
     forced_call: u32 = 0,
+    // TF_QWEN4_MTP (else 0): main-model forwards of the reply's decode, those of them that read a drafted second
+    // token, and drafted tokens that were the model's own pick (each saved a forward)
+    passes: u32 = 0,
+    drafted: u32 = 0,
+    accepted: u32 = 0,
 };
 
 const Loader = struct {
@@ -212,6 +218,13 @@ pub const Session = struct {
     /// TF_QWEN4_MTP_MEASURE at open: the MTP head guesses the token after each decoded one and counts how often
     /// the main model then picks it (mtp_measure.zig). Null: the head is never read. The reply is the same either way.
     mtp: ?*F.mtp_measure.Measure = null,
+    /// TF_QWEN4_MTP at open: the MTP head on the device drafts one token ahead and a forward reads two tokens
+    /// (mtp_gpu.zig). Null: no head, a forward a token. The reply's tokens are the same either way.
+    draft: ?*Draft = null,
+    /// TF_QWEN4_MTP_CHECK with it (diagnostic, three forwards a step): every two-row forward is rolled back and
+    /// its rows are read again one a forward, and both rows' logits are compared bit for bit. The reply is decoded
+    /// from the one-row forwards. Pairs checked, and those whose first / second row was identical, over the session.
+    draft_check: ?[3]u64 = null,
 };
 
 fn setError(stats: *Stats, err: anyerror) void {
@@ -233,6 +246,8 @@ fn openSession(dir: []const u8, context: usize, stats: *Stats) !*Session {
     const s = try a.create(Session);
     errdefer a.destroy(s);
     s.* = .{ .a = a, .threaded = .init_single_threaded, .device = undefined, .queue = undefined, .commands = undefined, .b = undefined, .e = undefined, .slot = undefined, .tok = undefined, .compiled = undefined, .arena = .init(a), .specials = .null, .eos = &.{}, .im_end = 0, .context = context, .rng = @bitCast(@as(i64, @intFromFloat(now() * 1e6)) | 1) };
+    // TF_QWEN4_SEED: a fixed seed for the sampler (a repeatable sampled run); unset: seeded by the clock, as above.
+    if (std.c.getenv("TF_QWEN4_SEED")) |raw| s.rng = (std.fmt.parseInt(u64, std.mem.span(raw), 10) catch 1) | 1;
     errdefer s.arena.deinit();
     const io = s.threaded.io();
     const t0 = now();
@@ -307,7 +322,16 @@ fn openSession(dir: []const u8, context: usize, stats: *Stats) !*Session {
     };
     errdefer s.e.close() catch {};
     s.slot = try s.e.lease();
-    if (F.mtp_measure.on()) {
+    if (F.mtp_gpu.on()) {
+        // A checkpoint without the head, or one this build cannot place, decodes a token a forward as without the switch.
+        if (Draft.open(a, s.e)) |d| {
+            s.draft = d;
+            if (std.c.getenv("TF_QWEN4_MTP_CHECK")) |raw| if (!std.mem.eql(u8, std.mem.span(raw), "0")) {
+                s.draft_check = .{ 0, 0, 0 };
+            };
+            if (std.c.getenv("TF_QWEN4_MEM_REPORT") != null) std.debug.print("QWEN4_MTP_MEMORY head_weights_mb={d:.1} head_cache_and_logits_mb={d:.1} streams_tap_mb={d:.1} state_frames_added=0\n", .{ mib(d.weight_bytes), mib(d.state_bytes), mib(context * s.e.c.wide() * 2) });
+        } else |err| std.debug.print("QWEN4_MTP off: {s}\n", .{@errorName(err)});
+    } else if (F.mtp_measure.on()) {
         const m = try F.mtp_measure.Measure.open(a, &s.e.reader, &s.e.c);
         errdefer m.close();
         try s.e.tapStreams(context);
@@ -327,6 +351,7 @@ fn clearConversation(s: *Session) void {
 
 fn resetStream(s: *Session) !void {
     if (s.mtp) |m| m.restart();
+    if (s.draft) |d| d.restart();
     try s.e.release(s.slot);
     s.slot = try s.e.lease();
 }
@@ -494,6 +519,82 @@ fn prefillStatsEnabled() bool {
     return !std.mem.eql(u8, std.mem.span(raw), "0");
 }
 
+fn mib(bytes: u64) f64 {
+    return @as(f64, @floatFromInt(bytes)) / (1 << 20);
+}
+
+/// TF_QWEN4_DECODE_LOG=1 (diagnostic): one QWEN4_DECODE line a reply, with or without TF_QWEN4_MTP: forwards by
+/// their rows and what they took, the head's time, and what the expert cache read per token fed.
+fn decodeLog() bool {
+    const raw = std.c.getenv("TF_QWEN4_DECODE_LOG") orelse return false;
+    return !std.mem.eql(u8, std.mem.span(raw), "0");
+}
+
+const DecodeTally = struct {
+    on: bool,
+    before: PrefillSnap = .{},
+    /// forwards of one row and of two, their seconds, and the seconds of the head's guesses before them
+    count: [2]u32 = .{ 0, 0 },
+    seconds: [2]f64 = .{ 0, 0 },
+    head_seconds: f64 = 0,
+    guesses: u32 = 0,
+
+    fn pass(t: *DecodeTally, two: bool, head: f64, forward: f64) void {
+        t.count[@intFromBool(two)] += 1;
+        t.seconds[@intFromBool(two)] += forward;
+        if (two) {
+            t.head_seconds += head;
+            t.guesses += 1;
+        }
+    }
+    fn per(total: f64, n: anytype) f64 {
+        return if (n == 0) 0 else total / @as(f64, @floatFromInt(n));
+    }
+    fn print(t: *const DecodeTally, s: *Session, fed: usize, stats: *const Stats) void {
+        const after = PrefillSnap.capture(s.e, &s.commands);
+        const passes = t.count[0] + t.count[1];
+        std.debug.print("\nQWEN4_DECODE fed={d} passes={d} tokens_per_pass={d:.3} one_row={d} two_row={d} accepted={d} landed={d:.4} ms_one_row={d:.2} ms_two_row={d:.2} ms_head={d:.2} tok_s={d:.2} experts_per_token={d:.2} expert_reads_per_token={d:.2} read_mb_per_token={d:.2}\n", .{
+            fed,
+            passes,
+            per(@floatFromInt(fed), passes),
+            t.count[0],
+            t.count[1],
+            stats.accepted,
+            per(@floatFromInt(stats.accepted), t.count[1]),
+            per(t.seconds[0] * 1e3, t.count[0]),
+            per(t.seconds[1] * 1e3, t.count[1]),
+            per(t.head_seconds * 1e3, t.guesses),
+            stats.decode_tokens_per_second,
+            per(@floatFromInt(after.unique -| t.before.unique), fed),
+            per(@floatFromInt(after.misses -| t.before.misses), fed),
+            per(@as(f64, @floatFromInt(after.bytes -| t.before.bytes)) / (1 << 20), fed),
+        });
+    }
+};
+
+/// TF_QWEN4_MTP_CHECK: the stream has just read `tokens` as one two-row forward (not kept yet). Drops both rows,
+/// reads them again one a forward and compares each row's logits with the pair's, bit for bit. Leaves the first
+/// row kept and the second one read but not kept, the one-row forwards' logits where the pair's were (`d.first`
+/// and the slot's last) and both rows' streams in the tap.
+fn checkPair(s: *Session, d: *Draft, a: std.mem.Allocator, tokens: [2]u32, n: *[3]u64, p: *F.Problem) !void {
+    const len = s.e.c.vocab * 2;
+    const first = try a.dupe(u8, d.first.contents()[0..len]);
+    defer a.free(first);
+    const second = try a.dupe(u8, s.slot.last.contents()[0..len]);
+    defer a.free(second);
+    try s.e.keep(s.slot, 0);
+    s.e.streams_tap.?.rows = 0;
+    try s.e.forward(&.{.{ .state = &s.slot.state, .tokens = tokens[0..1] }}, E.NoDraw{}, p);
+    try s.e.keep(s.slot, 1);
+    try s.b.drain();
+    n[0] += 1;
+    n[1] += @intFromBool(std.mem.eql(u8, first, s.slot.last.contents()[0..len]));
+    @memcpy(d.first.contents()[0..len], s.slot.last.contents()[0..len]);
+    try s.e.forward(&.{.{ .state = &s.slot.state, .tokens = tokens[1..2] }}, E.NoDraw{}, p);
+    try s.b.drain();
+    n[2] += @intFromBool(std.mem.eql(u8, second, s.slot.last.contents()[0..len]));
+}
+
 /// The residual streams of the rows the engine read since the tap's count was set to 0 (the backend is drained).
 fn tapped(s: *Session) []const u16 {
     const t = s.e.streams_tap.?;
@@ -502,6 +603,11 @@ fn tapped(s: *Session) []const u16 {
 }
 
 fn prefill(s: *Session, ids: []const u32) !void {
+    if (s.draft) |d| {
+        s.e.streams_tap.?.rows = 0;
+        try prefillPlain(s, ids);
+        return d.took(ids);
+    }
     const m = s.mtp orelse return prefillPlain(s, ids);
     s.e.streams_tap.?.rows = 0;
     try prefillPlain(s, ids);
@@ -580,7 +686,7 @@ fn chatTurn(s: *Session, role: []const u8, text: []const u8, max_new: usize, tem
         return err;
     };
     const vocab = s.e.c.vocab;
-    const logits: [*]const u16 = @ptrCast(@alignCast(s.slot.last.contents()));
+    var logits: [*]const u16 = @ptrCast(@alignCast(s.slot.last.contents()));
     stats.prefill_seconds = now() - t1;
     if (stats.prefill_seconds > 0) stats.prefill_tokens_per_second = @as(f64, @floatFromInt(ids.items.len)) / stats.prefill_seconds;
     const t2 = now();
@@ -589,6 +695,17 @@ fn chatTurn(s: *Session, role: []const u8, text: []const u8, max_new: usize, tem
     var stopped_by_eos = false;
     var p: F.Problem = .{};
     var fed_decode: usize = 0;
+    // TF_QWEN4_MTP: the two tokens the last forward read, the second one drafted, while that second row is neither
+    // kept nor dropped. The recurrent frames are banked for the reply (state.zig), so either costs no copy.
+    var pair: ?[2]u32 = null;
+    // Rows of that pair the stream has kept already (TF_QWEN4_MTP_CHECK reads the pair as two forwards, else 0).
+    var pair_kept: usize = 0;
+    if (s.draft != null) s.slot.state.bank() catch |err| {
+        resetStream(s) catch {};
+        return err;
+    };
+    var tally: DecodeTally = .{ .on = decodeLog() };
+    if (tally.on) tally.before = PrefillSnap.capture(s.e, &s.commands);
     while (true) {
         // The first token of a reply: how far <tool_call> is from the best other token (TF_QWEN4_TOOL_MARGIN_LOG
         // prints it), and with a tool margin set, a call that lost by no more than the margin (or tied) opens the reply.
@@ -634,6 +751,68 @@ fn chatTurn(s: *Session, role: []const u8, text: []const u8, max_new: usize, tem
             sent = ready;
         }
         if (stop or s.last_ids.items.len >= max_new) break;
+        if (s.draft) |d| {
+            if (pair) |read| {
+                pair = null;
+                const kept: usize = if (read[1] == token) 2 else 1;
+                s.e.keep(s.slot, kept - pair_kept) catch |err| {
+                    resetStream(s) catch {};
+                    return err;
+                };
+                try d.took(read[0..kept]);
+                if (kept == 2) {
+                    // The second row read this very token: its logits are the next token's, no forward needed.
+                    logits = @ptrCast(@alignCast(s.slot.last.contents()));
+                    stats.accepted += 1;
+                    fed_decode += 1;
+                    continue;
+                }
+            }
+            // No draft behind the reply's last token: its second row could only be dropped.
+            const t_head = if (tally.on) now() else 0;
+            const guess: ?u32 = if (s.last_ids.items.len + 1 >= max_new) null else d.guess(token) catch |err| {
+                resetStream(s) catch {};
+                return err;
+            };
+            const t_pass = if (tally.on) now() else 0;
+            s.e.streams_tap.?.rows = 0;
+            if (guess) |g| {
+                s.e.forward(&.{.{ .state = &s.slot.state, .tokens = &.{ token, g } }}, Draft.First{ .to = d.first, .len = vocab * 2 }, &p) catch |err| {
+                    resetStream(s) catch {};
+                    return err;
+                };
+                try s.b.drain();
+                pair_kept = 0;
+                if (s.draft_check) |*n| {
+                    pair_kept = 1;
+                    checkPair(s, d, ta, .{ token, g }, n, &p) catch |err| {
+                        resetStream(s) catch {};
+                        return err;
+                    };
+                }
+                // the first row's logits decide the token after `token`; the second row waits for that token
+                logits = @ptrCast(@alignCast(d.first.contents()));
+                pair = .{ token, g };
+                stats.drafted += 1;
+            } else {
+                s.e.forward(&.{.{ .state = &s.slot.state, .tokens = &.{token} }}, E.NoDraw{}, &p) catch |err| {
+                    resetStream(s) catch {};
+                    return err;
+                };
+                s.e.keep(s.slot, 1) catch |err| {
+                    resetStream(s) catch {};
+                    return err;
+                };
+                try s.b.drain();
+                try d.took(&.{token});
+                logits = @ptrCast(@alignCast(s.slot.last.contents()));
+            }
+            if (tally.on) tally.pass(guess != null, t_pass - t_head, now() - t_pass);
+            stats.passes += 1;
+            fed_decode += 1;
+            continue;
+        }
+        const t_pass = if (tally.on) now() else 0;
         if (s.mtp) |m| {
             // the head's guess for the token after `token`, from the streams of the row `token` was picked at
             m.draft(token);
@@ -649,11 +828,30 @@ fn chatTurn(s: *Session, role: []const u8, text: []const u8, max_new: usize, tem
         };
         try s.b.drain();
         if (s.mtp) |m| m.fed(tapped(s), &.{token});
+        if (tally.on) tally.pass(false, 0, now() - t_pass);
         fed_decode += 1;
+    }
+    if (s.draft) |d| {
+        // A reply that ended on the first row's token: the drafted row is dropped, and the stream is where a
+        // forward a token leaves it. Then the current frame goes back where every other path reads it.
+        if (pair) |read| {
+            s.e.keep(s.slot, 1 - pair_kept) catch |err| {
+                resetStream(s) catch {};
+                return err;
+            };
+            try d.took(read[0..1]);
+        }
+        s.slot.state.settle() catch |err| {
+            resetStream(s) catch {};
+            return err;
+        };
+        try s.b.drain();
     }
     stats.decode_seconds = now() - t2;
     if (fed_decode > 0 and stats.decode_seconds > 0) stats.decode_tokens_per_second = @as(f64, @floatFromInt(fed_decode)) / stats.decode_seconds;
     if (s.mtp) |m| m.report();
+    if (tally.on) tally.print(s, fed_decode, stats);
+    if (s.draft_check) |n| std.debug.print("\nQWEN4_MTP_CHECK pairs={d} first_row_identical={d} second_row_identical={d}\n", .{ n[0], n[1], n[2] });
     if (sent < bytes.items.len) if (piece) |f| {
         _ = f(user, bytes.items[sent..].ptr, bytes.items.len - sent);
     };
@@ -802,6 +1000,11 @@ pub export fn tf_qwen4_close(s: *Session) void {
     if (s.mtp) |m| {
         m.summary();
         m.close();
+    }
+    if (s.draft) |d| {
+        // nothing queued may still read the head's buffers
+        s.b.drain() catch {};
+        d.close();
     }
     s.e.close() catch {};
     s.commands.deinit() catch {};
