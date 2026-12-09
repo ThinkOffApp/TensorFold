@@ -21,6 +21,12 @@ pub const Source = struct {
     pub const batch_width = 64;
     /// The forecast worker takes this many experts per batch.
     pub const ahead_batch = 4;
+    /// TF_QWEN4_EXPERT_AHEAD_BATCH=1..4: fewer experts per batch, so a demand that needs one of them waits for
+    /// less (a batch in flight cannot be cut short). Unset: `ahead_batch`.
+    pub fn aheadBatch() usize {
+        const v = std.c.getenv("TF_QWEN4_EXPERT_AHEAD_BATCH") orelse return ahead_batch;
+        return std.fmt.parseInt(usize, std.mem.span(v), 10) catch ahead_batch;
+    }
     pub fn forAhead(s: Source) Source {
         var out = s;
         out.ahead = true;

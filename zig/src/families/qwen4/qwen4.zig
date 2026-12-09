@@ -64,6 +64,7 @@ test {
     _ = @import("reader_test.zig");
     _ = @import("device_weights_test.zig");
     _ = @import("expert_cache.zig");
+    _ = @import("resident_file.zig");
     _ = @import("state_layout_test.zig");
     _ = @import("state_test.zig");
     _ = @import("batch_state_test.zig");

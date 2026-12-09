@@ -6,6 +6,7 @@ const Reader = @import("reader.zig").Reader;
 const wo = @import("core").weight_only;
 const st = @import("core").safetensors;
 const quant = @import("core").quant;
+const rf = @import("resident_file.zig");
 
 pub fn centeredNorm(name: []const u8) bool {
     for ([_][]const u8{ ".hc_norm.weight", ".q_norm.weight", ".k_norm.weight", ".q_layernorm.weight", ".k_layernorm.weight", ".norm_key.weight", ".norm_query.weight", ".norm_conv.weight" }) |tail|
@@ -52,12 +53,18 @@ pub fn Placed(comptime B: type) type {
         dry: bool = true,
         q8_bytes: u64 = 0,
         q8_matrices: usize = 0,
+        /// TF_QWEN4_RESIDENT_Q8_FILE on a backend that can wrap mapped pages: the 8-bit matrices are not placed
+        /// bytes (resident_file.zig), so they are not counted either.
+        q8_file: bool = false,
+        q8_store: ?rf.Store = null,
+        q8_stale: bool = false,
+        pub const wraps = @hasDecl(B, "wrap");
         fn cacheBudget() !?u64 {
             if (comptime !cacheable) return null;
             return @import("expert_cache.zig").budget();
         }
         pub fn measure(a: std.mem.Allocator, reader: *Reader, c: *const cfg.Config, problem: *cfg.Problem) !u64 {
-            var out: Self = .{ .a = a, .storage = .init(a), .backend = undefined, .reader = reader, .c = c, .cache_budget = try cacheBudget() };
+            var out: Self = .{ .a = a, .storage = .init(a), .backend = undefined, .reader = reader, .c = c, .cache_budget = try cacheBudget(), .q8_file = wraps and rf.configured() };
             defer out.storage.deinit();
             try out.addBytes(4);
             try schema.walk(c, reader.namespace, &out, problem);
@@ -65,13 +72,20 @@ pub fn Placed(comptime B: type) type {
             return out.bytes;
         }
         pub fn open(a: std.mem.Allocator, backend: *B, reader: *Reader, c: *const cfg.Config, budget: u64, problem: *cfg.Problem) !Self {
-            var out: Self = .{ .a = a, .storage = .init(a), .backend = backend, .reader = reader, .c = c, .cache_budget = try cacheBudget() };
+            var out: Self = .{ .a = a, .storage = .init(a), .backend = backend, .reader = reader, .c = c, .cache_budget = try cacheBudget(), .q8_file = wraps and rf.configured() };
             errdefer out.drop();
+            if (out.q8_file) {
+                const dir = std.fs.path.dirname(reader.checkpoint.files.items[0].path) orelse ".";
+                out.q8_store = try rf.Store.open(a, (try rf.path(a, dir)).?);
+            }
             // The whole path is counted before the first device allocation, including widened scalar vectors.
             try out.addBytes(4);
             try schema.walk(c, reader.namespace, &out, problem);
             try out.openCache();
             if (out.bytes > budget) return error.Qwen4WeightsDoNotFit;
+            // The dry walk has looked every 8-bit matrix up in the file: one missing or from another checkpoint
+            // and the file is written anew.
+            if (out.q8_stale) try out.q8_store.?.rewrite();
             const expected = out.bytes;
             out.bytes = 0;
             out.dry = false;
@@ -81,7 +95,14 @@ pub fn Placed(comptime B: type) type {
             try schema.walk(c, reader.namespace, &out, problem);
             try out.openCache();
             if (out.bytes != expected) return error.Qwen4PlacementChanged;
-            if (out.q8_matrices > 0) std.debug.print("QWEN4_RESIDENT_Q8 matrices={d} q8_mb={d:.1} placed_mb={d:.1}\n", .{ out.q8_matrices, @as(f64, @floatFromInt(out.q8_bytes)) / (1 << 20), @as(f64, @floatFromInt(out.bytes)) / (1 << 20) });
+            var mapped: u64 = 0;
+            var wrote = false;
+            if (out.q8_store) |*store| {
+                wrote = store.writing;
+                try store.finish();
+                mapped = store.mapped;
+            }
+            if (out.q8_matrices > 0) std.debug.print("QWEN4_RESIDENT_Q8 matrices={d} q8_mb={d:.1} placed_mb={d:.1} mapped_mb={d:.1} file={s}\n", .{ out.q8_matrices, @as(f64, @floatFromInt(out.q8_bytes)) / (1 << 20), @as(f64, @floatFromInt(out.bytes)) / (1 << 20), @as(f64, @floatFromInt(mapped)) / (1 << 20), if (!out.q8_file) "off" else if (wrote) "written" else "read" });
             return out;
         }
         fn layerPool(self: *Self, layer: usize, projection: []const u8) !*Pool {
@@ -203,6 +224,7 @@ pub fn Placed(comptime B: type) type {
             const groups = count / q8_group;
             const p: wo.Params = .{ .rows = 1, .n = @intCast(n), .k = @intCast(k), .format = .mlx8, .group = q8_group, .scale_kind = .bf16 };
             _ = try wo.validate(p);
+            if (comptime wraps) if (self.q8_file) return self.mapQ8(name, p, count, groups);
             if (self.dry) {
                 try self.addBytes(count);
                 try self.addBytes(groups * 2);
@@ -224,6 +246,46 @@ pub fn Placed(comptime B: type) type {
             self.q8_bytes += count + 4 * groups;
             self.q8_matrices += 1;
             try self.matrices.put(self.storage.allocator(), try self.storage.allocator().dupe(u8, name), .{ .weight = weight, .scales = scale, .biases = bias, .params = p });
+        }
+        /// The 8-bit matrix through the resident file: mapped when the file has it, else quantized, written and
+        /// then mapped, so the device reads file pages in either case.
+        fn mapQ8(self: *Self, name: []const u8, p: wo.Params, count: usize, groups: usize) !void {
+            const t = try self.tensor(name, "weight");
+            if (t.dtype != .bf16 or t.bytes.len != count * 2) return error.Qwen4Q8Source;
+            // The check reads only the source's edges, so a load from the file pages in almost none of it.
+            var h = std.hash.Wyhash.init(q8_group);
+            h.update(name);
+            h.update(std.mem.asBytes(&[_]u64{ @intCast(p.n), @intCast(p.k), t.bytes.len }));
+            const edge = @min(t.bytes.len, 4096);
+            h.update(t.bytes[0..edge]);
+            h.update(t.bytes[t.bytes.len - edge ..]);
+            const check = h.final();
+            const store = if (self.q8_store) |*s| s else return; // measure(): nothing is counted
+            const found = store.find(name, check);
+            if (self.dry) {
+                if (found == null) self.q8_stale = true;
+                return;
+            }
+            const e = found orelse blk: {
+                const codes = try self.a.alloc(u8, count);
+                defer self.a.free(codes);
+                const scales = try self.a.alloc(u16, groups);
+                defer self.a.free(scales);
+                const biases = try self.a.alloc(u16, groups);
+                defer self.a.free(biases);
+                quantizeQ8(t.bytes, codes, scales, biases);
+                break :blk try store.add(name, check, .{ codes, std.mem.sliceAsBytes(scales), std.mem.sliceAsBytes(biases) });
+            };
+            if (e.parts[0].len != count or e.parts[1].len != groups * 2 or e.parts[2].len != groups * 2) return error.Qwen4ResidentFile;
+            var buffers: [rf.parts]B.Buffer = undefined;
+            for (&buffers, e.parts) |*buffer, part| {
+                buffer.* = try self.backend.wrap(try store.map(part));
+                errdefer self.backend.release(buffer.*);
+                try self.allocations.append(self.a, buffer.*);
+            }
+            self.q8_bytes += count + 4 * groups;
+            self.q8_matrices += 1;
+            try self.matrices.put(self.storage.allocator(), try self.storage.allocator().dupe(u8, name), .{ .weight = buffers[0], .scales = buffers[1], .biases = buffers[2], .params = p });
         }
         fn poolEnabled() bool {
             const v = std.c.getenv("TF_QWEN4_EXPERT_POOL") orelse return true;
@@ -481,6 +543,7 @@ pub fn Placed(comptime B: type) type {
             if (comptime cacheable) if (self.expert_cache) |cache| cache.close();
             for (self.allocations.items) |buffer| self.backend.release(buffer);
             self.allocations.deinit(self.a);
+            if (self.q8_store) |*store| store.close();
             self.storage.deinit();
             self.* = undefined;
         }
