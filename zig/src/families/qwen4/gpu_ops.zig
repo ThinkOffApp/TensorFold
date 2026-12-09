@@ -24,6 +24,8 @@ pub fn Ops(comptime G: type) type {
         trace_scope: []const u8 = "",
         /// Rows whose logits are read (each segment's last row). Null computes the head for every row.
         head_rows: ?[]const usize = null,
+        /// Where the readout boundary copies the residual it norms (every row's streams after the last layer).
+        streams_tap: ?*@import("streams_tap.zig").Tap(B) = null,
         /// Decode fusions (Metal, no trace): a writeback whose branch and injection the next boundary's norm applies
         /// in its own dispatch, and a boundary's activated down / inject outputs made with the down projection.
         pending_wb: ?struct { h: Tensor, branch: Tensor, injection: Tensor } = null,
@@ -120,15 +122,22 @@ pub fn Ops(comptime G: type) type {
                 o.hc_normed = out;
                 o.trace_layer = if (b == .readout) null else layer;
                 o.trace_scope = hcScope(b);
+                if (b == .readout) try o.tapStreams(h);
                 return out;
             };
             try o.flushWriteback();
             try o.gpu.hcNorm(o.hc(layer, b).norm, h, sums, out, eps);
+            if (b == .readout) try o.tapStreams(h);
             o.trace_layer = if (b == .readout) null else layer;
             o.trace_scope = hcScope(b);
             try o.note(o.trace_layer, o.trace_scope, "sums", sums);
             try o.note(o.trace_layer, o.trace_scope, "norm", out);
             return out;
+        }
+        /// The last layer's writeback is in `h` by now (the norm's own dispatch applied a deferred one in place).
+        fn tapStreams(o: *Self, h: Tensor) !void {
+            const t = o.streams_tap orelse return;
+            try t.append(o.scratch.backend, h.buffer, h.offset, h.rows);
         }
         pub fn hcProject(o: *Self, layer: usize, b: graph.Boundary, p: graph.Projection, x: Tensor) !Tensor {
             o.enter();

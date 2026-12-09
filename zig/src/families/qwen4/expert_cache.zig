@@ -350,6 +350,7 @@ pub fn Cache(comptime B: type) type {
             if (s.odds) |*o| o.settle(layer, s.keys[0..n]);
             // the arena's read tickets of this demand (its misses) are still in `jobs`
             if (trace.on()) trace.write('D', layer, base, picks, rows, stride, topk, s.arena.jobs[0..@intCast(s.arena.demand_misses - misses)]);
+            if (@import("mtp_routes.zig").sink) |routes| routes.note(layer, picks, rows, topk);
             // Each leased slot's global scales: nothing in flight reads these slots (the caller drained).
             const clock = &s.arena.clock;
             for (clock.current[0..clock.current_count]) |key| {

@@ -209,6 +209,9 @@ pub const Session = struct {
     last_prompt: std.ArrayList(u32) = .empty,
     last_ids: std.ArrayList(u32) = .empty,
     rng: u64,
+    /// TF_QWEN4_MTP_MEASURE at open: the MTP head guesses the token after each decoded one and counts how often
+    /// the main model then picks it (mtp_measure.zig). Null: the head is never read. The reply is the same either way.
+    mtp: ?*F.mtp_measure.Measure = null,
 };
 
 fn setError(stats: *Stats, err: anyerror) void {
@@ -304,6 +307,12 @@ fn openSession(dir: []const u8, context: usize, stats: *Stats) !*Session {
     };
     errdefer s.e.close() catch {};
     s.slot = try s.e.lease();
+    if (F.mtp_measure.on()) {
+        const m = try F.mtp_measure.Measure.open(a, &s.e.reader, &s.e.c);
+        errdefer m.close();
+        try s.e.tapStreams(context);
+        s.mtp = m;
+    }
     stats.load_seconds = now() - t0;
     return s;
 }
@@ -317,6 +326,7 @@ fn clearConversation(s: *Session) void {
 }
 
 fn resetStream(s: *Session) !void {
+    if (s.mtp) |m| m.restart();
     try s.e.release(s.slot);
     s.slot = try s.e.lease();
 }
@@ -484,7 +494,21 @@ fn prefillStatsEnabled() bool {
     return !std.mem.eql(u8, std.mem.span(raw), "0");
 }
 
+/// The residual streams of the rows the engine read since the tap's count was set to 0 (the backend is drained).
+fn tapped(s: *Session) []const u16 {
+    const t = s.e.streams_tap.?;
+    const words: [*]const u16 = @ptrCast(@alignCast(t.buffer.contents()));
+    return words[0 .. t.rows * t.row_bytes / 2];
+}
+
 fn prefill(s: *Session, ids: []const u32) !void {
+    const m = s.mtp orelse return prefillPlain(s, ids);
+    s.e.streams_tap.?.rows = 0;
+    try prefillPlain(s, ids);
+    m.fed(tapped(s), ids);
+}
+
+fn prefillPlain(s: *Session, ids: []const u32) !void {
     var p: F.Problem = .{};
     const log_stats = prefillStatsEnabled();
     const t_all = if (log_stats) PrefillSnap.capture(s.e, &s.commands) else PrefillSnap{};
@@ -590,6 +614,7 @@ fn chatTurn(s: *Session, role: []const u8, text: []const u8, max_new: usize, tem
             };
         };
         const token = forced orelse sample(s, logits[0..vocab], temperature);
+        if (s.mtp) |m| m.settle(token);
         try s.last_ids.append(a, token);
         if (std.mem.indexOfScalar(u32, s.eos, token) != null) {
             stopped_by_eos = true;
@@ -609,6 +634,11 @@ fn chatTurn(s: *Session, role: []const u8, text: []const u8, max_new: usize, tem
             sent = ready;
         }
         if (stop or s.last_ids.items.len >= max_new) break;
+        if (s.mtp) |m| {
+            // the head's guess for the token after `token`, from the streams of the row `token` was picked at
+            m.draft(token);
+            s.e.streams_tap.?.rows = 0;
+        }
         s.e.forward(&.{.{ .state = &s.slot.state, .tokens = &.{token} }}, E.NoDraw{}, &p) catch |err| {
             resetStream(s) catch {};
             return err;
@@ -618,10 +648,12 @@ fn chatTurn(s: *Session, role: []const u8, text: []const u8, max_new: usize, tem
             return err;
         };
         try s.b.drain();
+        if (s.mtp) |m| m.fed(tapped(s), &.{token});
         fed_decode += 1;
     }
     stats.decode_seconds = now() - t2;
     if (fed_decode > 0 and stats.decode_seconds > 0) stats.decode_tokens_per_second = @as(f64, @floatFromInt(fed_decode)) / stats.decode_seconds;
+    if (s.mtp) |m| m.report();
     if (sent < bytes.items.len) if (piece) |f| {
         _ = f(user, bytes.items[sent..].ptr, bytes.items.len - sent);
     };
@@ -767,6 +799,10 @@ pub export fn tf_qwen4_close(s: *Session) void {
     s.last_prompt.deinit(s.a);
     s.last_ids.deinit(s.a);
     s.e.release(s.slot) catch {};
+    if (s.mtp) |m| {
+        m.summary();
+        m.close();
+    }
     s.e.close() catch {};
     s.commands.deinit() catch {};
     s.queue.deinit();

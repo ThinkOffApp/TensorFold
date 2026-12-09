@@ -262,6 +262,9 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
         }
     }
 
+    // Every row's streams after the last layer (the readout below norms the last row alone).
+    if (e.streams_tap) |*t| try t.append(e.backend, h_all.buffer, h_all.offset, n);
+
     if (compute_logits) {
         try e.scratch.rewind(0);
         ops.hc_normed = null;

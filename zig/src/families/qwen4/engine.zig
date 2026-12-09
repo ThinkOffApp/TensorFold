@@ -16,6 +16,7 @@ pub fn Engine(comptime G: type) type {
         pub const Gpu = G;
         pub const Segment = Batch.Segment;
         pub const Tensor = Scratch.Tensor;
+        pub const StreamsTap = @import("streams_tap.zig").Tap(B);
         pub const Slot = struct { state: State, last: B.Buffer, leased: bool = false, has_logits: bool = false };
         const Stage = enum { empty, text, config, reader, weights, model, gpu, scratch, slots };
         a: std.mem.Allocator,
@@ -36,6 +37,8 @@ pub fn Engine(comptime G: type) type {
         slots: []Slot = undefined,
         created: usize = 0,
         failed: std.atomic.Value(bool) = .init(false),
+        /// Null unless `tapStreams` was called: where every forward copies its rows' residual streams.
+        streams_tap: ?StreamsTap = null,
         pub fn open(a: std.mem.Allocator, io: std.Io, dir: []const u8, b: *B, o: admission.Options, p: *cfg.Problem, loader: anytype) !*Self {
             // A supplied backend may not transfer pending work into a new engine's cold teardown path.
             try b.drain();
@@ -103,6 +106,7 @@ pub fn Engine(comptime G: type) type {
         }
         /// Cold construction queues no inference; normal teardown proves completion before entering here.
         fn drop(e: *Self) void {
+            if (e.streams_tap) |t| e.backend.release(t.buffer);
             if (e.stage == .slots) {
                 for (e.slots[0..e.created]) |*slot| {
                     e.backend.release(slot.last);
@@ -117,6 +121,13 @@ pub fn Engine(comptime G: type) type {
             if (e.atLeast(.reader)) e.reader.close();
             if (e.atLeast(.config)) e.c.deinit();
             if (e.atLeast(.text)) e.a.free(e.config_text);
+        }
+        /// From now on every forward and prefill leaves its rows' residual streams (before the final mixer) in
+        /// `streams_tap`, up to `rows` rows between two resets of its count by the reader.
+        pub fn tapStreams(e: *Self, rows: usize) !void {
+            if (e.streams_tap != null) return error.Qwen4StreamsTapOpen;
+            try e.backend.drain();
+            e.streams_tap = try StreamsTap.open(e.backend, rows, e.c.wide() * 2);
         }
         pub fn healthy(e: *const Self) bool {
             return !e.failed.load(.acquire);
@@ -188,6 +199,7 @@ pub fn Engine(comptime G: type) type {
             try e.scratch.rewind(0);
             try batch.begin();
             var ops: @import("gpu_ops.zig").Ops(G) = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace, .retain_limit = e.retain_limit };
+            if (e.streams_tap) |*t| ops.streams_tap = t;
             // NoDraw reads only each segment's last row, so the head skips the rest (a prefill window's other rows).
             var last_rows: [64]usize = undefined;
             if (@TypeOf(after) == NoDraw and e.trace == null and items.len <= last_rows.len) {

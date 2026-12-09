@@ -1,0 +1,85 @@
+{
+ "what": "Prompts for a TF_QWEN4_MTP_MEASURE=1 run of qwen4-app-check (chat mode): ten greedy 200-token replies over chat, explanation, code, a list, a story, arithmetic, JSON and three non-English prompts. The ids are placeholders, so the tool's REF lines say DIFFER and mean nothing here; read the QWEN4_MTP lines.",
+ "sequences": [
+  {
+   "name": "chat_dinner",
+   "chat": "What should I cook for dinner tonight? I have eggs, rice and spinach.",
+   "max_tokens": 200,
+   "ids": [
+    0
+   ]
+  },
+  {
+   "name": "explain_fridge",
+   "chat": "Explain how a refrigerator works, step by step.",
+   "max_tokens": 200,
+   "ids": [
+    0
+   ]
+  },
+  {
+   "name": "code_csv",
+   "chat": "Write a Python function that parses a CSV file and returns the rows as dictionaries, with error handling.",
+   "max_tokens": 200,
+   "ids": [
+    0
+   ]
+  },
+  {
+   "name": "list_tips",
+   "chat": "List 15 tips for staying productive while working from home.",
+   "max_tokens": 200,
+   "ids": [
+    0
+   ]
+  },
+  {
+   "name": "finnish_history",
+   "chat": "Kerro lyhyesti Suomen historiasta 1900-luvulla.",
+   "max_tokens": 200,
+   "ids": [
+    0
+   ]
+  },
+  {
+   "name": "german_photosynthesis",
+   "chat": "Erkläre mir bitte ausführlich, wie Photosynthese funktioniert.",
+   "max_tokens": 200,
+   "ids": [
+    0
+   ]
+  },
+  {
+   "name": "story_lighthouse",
+   "chat": "Write a short story about a lighthouse keeper who finds a message in a bottle.",
+   "max_tokens": 200,
+   "ids": [
+    0
+   ]
+  },
+  {
+   "name": "math_trains",
+   "chat": "A train leaves at 3 pm travelling 80 km/h. A second train leaves the same station at 4 pm travelling 100 km/h. When does the second train catch up? Show your work.",
+   "max_tokens": 200,
+   "ids": [
+    0
+   ]
+  },
+  {
+   "name": "json_planets",
+   "chat": "Give me a JSON object describing three fictional planets with name, diameter_km and a one-sentence description each.",
+   "max_tokens": 200,
+   "ids": [
+    0
+   ]
+  },
+  {
+   "name": "japanese_tokyo",
+   "chat": "東京でおすすめの観光地を五つ、理由と一緒に教えてください。",
+   "max_tokens": 200,
+   "ids": [
+    0
+   ]
+  }
+ ]
+}
