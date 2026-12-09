@@ -35,6 +35,9 @@ pub fn Adapter(comptime wo: type, comptime mtl: type) type {
             mlx8_wide: ?mtl.Pipeline = null,
             mlx8_deepk: ?mtl.Pipeline = null,
             mlx8_wide_4r: ?mtl.Pipeline = null,
+            mlx4_wide: ?mtl.Pipeline = null,
+            mlx4_deepk: ?mtl.Pipeline = null,
+            mlx4_wide_4r: ?mtl.Pipeline = null,
             pub fn load(device: mtl.Device, text: []const u8, controls: bool) !Kernels {
                 const lib = try mtl.Library.fromSource(device, text, mtl.CompileOptions.mlx());
                 defer lib.deinit();
@@ -67,10 +70,22 @@ pub fn Adapter(comptime wo: type, comptime mtl: type) type {
                 if (mtl.Pipeline.init(device, lib, "tf_wo_mlx8_gemm_wide_4r", false)) |p| {
                     if (p.maxThreads() >= 128 and p.simdWidth() == 32) out.mlx8_wide_4r = p else p.deinit();
                 } else |_| {}
+                if (mtl.Pipeline.init(device, lib, "tf_wo_mlx4_gemv_wide", false)) |p| {
+                    if (p.maxThreads() >= 128 and p.simdWidth() == 32) out.mlx4_wide = p else p.deinit();
+                } else |_| {}
+                if (mtl.Pipeline.init(device, lib, "tf_wo_mlx4_gemv_deepk", false)) |p| {
+                    if (p.maxThreads() >= 256 and p.simdWidth() == 32) out.mlx4_deepk = p else p.deinit();
+                } else |_| {}
+                if (mtl.Pipeline.init(device, lib, "tf_wo_mlx4_gemm_wide_4r", false)) |p| {
+                    if (p.maxThreads() >= 128 and p.simdWidth() == 32) out.mlx4_wide_4r = p else p.deinit();
+                } else |_| {}
                 return out;
             }
             /// The owner must drain its command buffers before releasing these pipelines.
             pub fn deinit(k: *Kernels) void {
+                if (k.mlx4_wide_4r) |p| p.deinit();
+                if (k.mlx4_deepk) |p| p.deinit();
+                if (k.mlx4_wide) |p| p.deinit();
                 if (k.mlx8_wide_4r) |p| p.deinit();
                 if (k.mlx8_deepk) |p| p.deinit();
                 if (k.mlx8_wide) |p| p.deinit();
@@ -148,11 +163,12 @@ pub fn Adapter(comptime wo: type, comptime mtl: type) type {
                 }
                 // mlx8 (8-bit affine, BF16 scale/bias per 64): bit-exact multi-row tiled GEMM for prefill (rows > 1)
                 // and multi-column GEMV for decode (rows == 1).
-                if (control == .production and p.format == .mlx8 and p.group == 64 and p.scale_kind == .bf16 and
+                if (control == .production and (p.format == .mlx8 or p.format == .mlx4) and p.group == 64 and p.scale_kind == .bf16 and
                     @rem(p.k, 64) == 0 and ranges[2].address % 2 == 0 and ranges[3].address % 2 == 0)
                 {
                     const fast = if (std.c.getenv("TF_WO_MLX8_FAST")) |ptr| !std.mem.eql(u8, std.mem.span(ptr), "0") else true;
                     if (fast) {
+                        const four = p.format == .mlx4;
                         const n_u: usize = @intCast(p.n);
                         const k_u: usize = @intCast(p.k);
                         const rows_u: usize = @intCast(p.rows);
@@ -161,7 +177,7 @@ pub fn Adapter(comptime wo: type, comptime mtl: type) type {
                             break :blk if (raw) |ptr| !std.mem.eql(u8, std.mem.span(ptr), "0") else true;
                         };
                         if (rows_u == 1 and k_u >= 1024 and k_u <= 16384 and n_u <= 512) {
-                            if (k.mlx8_deepk) |pipe| {
+                            if (if (four) k.mlx4_deepk else k.mlx8_deepk) |pipe| {
                                 enc.setPipeline(pipe);
                                 for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
                                 enc.setBytes(std.mem.asBytes(&p), 5);
@@ -172,7 +188,7 @@ pub fn Adapter(comptime wo: type, comptime mtl: type) type {
                             }
                         }
                         if (use_tiled) {
-                            if (k.mlx8_wide_4r) |pipe| {
+                            if (if (four) k.mlx4_wide_4r else k.mlx8_wide_4r) |pipe| {
                                 enc.setPipeline(pipe);
                                 for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
                                 enc.setBytes(std.mem.asBytes(&p), 5);
@@ -182,7 +198,7 @@ pub fn Adapter(comptime wo: type, comptime mtl: type) type {
                                 return;
                             }
                         }
-                        if (k.mlx8_wide) |pipe| {
+                        if (if (four) k.mlx4_wide else k.mlx8_wide) |pipe| {
                             enc.setPipeline(pipe);
                             for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
                             enc.setBytes(std.mem.asBytes(&p), 5);
