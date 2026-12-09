@@ -45,6 +45,9 @@ pub fn Kernels(comptime metal: type) type {
         mlx8: metal.Pipeline,
         /// The same values for two rows a threadgroup (a decode token and the token drafted after it).
         mlx8_r2: metal.Pipeline,
+        /// Both for 4-bit codes (TF_QWEN4_RESIDENT_Q4).
+        mlx4: metal.Pipeline,
+        mlx4_r2: metal.Pipeline,
 
         pub fn load(a: std.mem.Allocator, device: metal.Device) !Self {
             const text = try source(a);
@@ -57,10 +60,17 @@ pub fn Kernels(comptime metal: type) type {
             const mlx8_r2 = try metal.Pipeline.init(device, lib, "qwen4_mlx8_gemv_tg32_r2", false);
             errdefer mlx8_r2.deinit();
             if (mlx8_r2.maxThreads() < 32 or mlx8_r2.simdWidth() != 32) return error.Qwen4Tg32Threads;
-            return .{ .device = device, .mlx8 = mlx8, .mlx8_r2 = mlx8_r2 };
+            const mlx4 = try metal.Pipeline.init(device, lib, "qwen4_mlx4_gemv_tg32", false);
+            errdefer mlx4.deinit();
+            const mlx4_r2 = try metal.Pipeline.init(device, lib, "qwen4_mlx4_gemv_tg32_r2", false);
+            errdefer mlx4_r2.deinit();
+            if (mlx4.maxThreads() < 32 or mlx4.simdWidth() != 32 or mlx4_r2.maxThreads() < 32 or mlx4_r2.simdWidth() != 32) return error.Qwen4Tg32Threads;
+            return .{ .device = device, .mlx8 = mlx8, .mlx8_r2 = mlx8_r2, .mlx4 = mlx4, .mlx4_r2 = mlx4_r2 };
         }
 
         pub fn deinit(k: *Self) void {
+            k.mlx4_r2.deinit();
+            k.mlx4.deinit();
             k.mlx8_r2.deinit();
             k.mlx8.deinit();
             k.* = undefined;
@@ -79,14 +89,15 @@ pub fn Kernels(comptime metal: type) type {
         pub fn project(k: *const Self, enc: metal.ComputeEncoder, p: wo.Params, x: View, w: View, s: View, b: View, out: View, pair: bool) !bool {
             const two = pair and p.rows == 2;
             if (p.rows != 1 and !two and !allowMultiRow()) return false;
-            if (p.format != .mlx8 or p.group != 64 or p.scale_kind != .bf16 or @rem(p.k, 64) != 0 or @rem(p.n, 4) != 0) return false;
+            if ((p.format != .mlx8 and p.format != .mlx4) or p.group != 64 or p.scale_kind != .bf16 or @rem(p.k, 64) != 0 or @rem(p.n, 4) != 0) return false;
             if (enc.deviceId() != k.device.id) return error.WeightOnlyContext;
             const views = [_]View{ x, w, s, b, out };
             var ranges: [5]wo.Range = undefined;
             for (views, &ranges) |v, *r| r.* = try k.range(v);
             try wo.buffers(p, ranges[0], ranges[1], ranges[2], ranges[3], ranges[4]);
             for ([_]usize{ 0, 2, 3, 4 }) |i| if (ranges[i].address % 2 != 0) return false;
-            enc.setPipeline(if (two) k.mlx8_r2 else k.mlx8);
+            const four = p.format == .mlx4;
+            enc.setPipeline(if (two) (if (four) k.mlx4_r2 else k.mlx8_r2) else if (four) k.mlx4 else k.mlx8);
             for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
             enc.setBytes(std.mem.asBytes(&p), 5);
             enc.dispatchGroups(metal.Size.of(@as(usize, @intCast(p.n)) / 4, if (two) 1 else @intCast(p.rows), 1), metal.Size.of(32, 1, 1));
