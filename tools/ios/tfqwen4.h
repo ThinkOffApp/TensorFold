@@ -12,6 +12,9 @@ typedef struct {
     // chat turns only: tokens prefilled this turn, tokens the stream holds after it, prefill rate
     uint32_t prompt_tokens, context_tokens;
     double prefill_tokens_per_second;
+    // 1 when TF_QWEN4_TOOL_MARGIN opened this reply with <tool_call> although another token scored higher: the
+    // app should ask the user before it runs a call that changes something.
+    uint32_t forced_call;
 } TFQwen4Stats;
 // Greedy decode of `max_new` tokens after `prompt`; returns 0 on success, else stats->error_name names the error.
 // Loads the model on every call (the exactness check against the server's greedy reference).

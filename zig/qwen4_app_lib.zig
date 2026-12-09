@@ -24,6 +24,8 @@ pub const Stats = extern struct {
     prompt_tokens: u32 = 0,
     context_tokens: u32 = 0,
     prefill_tokens_per_second: f64 = 0,
+    // 1 when TF_QWEN4_TOOL_MARGIN opened this reply with <tool_call> although another token scored higher
+    forced_call: u32 = 0,
 };
 
 const Loader = struct {
@@ -184,6 +186,9 @@ pub const Session = struct {
     /// TF_QWEN4_TOOLS at open: a JSON array of function schemas the chat template lists in its opening system
     /// block (null: none). The model answers a request that needs one with a <tool_call> block.
     tools: std.json.Value = .null,
+    /// TF_QWEN4_TOOL_MARGIN at open (needs tools): a reply to the user opens with <tool_call> when that token's
+    /// logit is within this much of the best other first token, instead of only when it is the best. Null: off.
+    tool_margin: ?f32 = null,
     history: std.ArrayList(Message) = .empty,
     /// The rendered conversation the stream (plus `pending`) stands for; empty: nothing kept.
     said: std.ArrayList(u8) = .empty,
@@ -258,6 +263,11 @@ fn openSession(dir: []const u8, context: usize, stats: *Stats) !*Session {
         const tools = std.json.parseFromSliceLeaky(std.json.Value, ja, std.mem.span(v), .{}) catch return error.Qwen4ToolsNotJson;
         if (tools != .array) return error.Qwen4ToolsNotJson;
         if (tools.array.items.len > 0) s.tools = tools;
+    }
+    if (std.c.getenv("TF_QWEN4_TOOL_MARGIN")) |v| {
+        const m = std.fmt.parseFloat(f32, std.mem.span(v)) catch return error.Qwen4ToolMarginNotNumber;
+        if (!(m >= 0)) return error.Qwen4ToolMarginNotNumber;
+        if (s.tools != .null) s.tool_margin = m;
     }
     const vocab_n = s.tok.id_to_token.tokens.items.len;
     const model_config = readJsonValue(ja, io, dir, "config.json");
@@ -548,7 +558,30 @@ fn chatTurn(s: *Session, role: []const u8, text: []const u8, max_new: usize, tem
     var p: F.Problem = .{};
     var fed_decode: usize = 0;
     while (true) {
-        const token = sample(s, logits[0..vocab], temperature);
+        // The first token of a reply: how far <tool_call> is from the best other token (TF_QWEN4_TOOL_MARGIN_LOG
+        // prints it), and with a tool margin set, a call that lost by no more than the margin (or tied) opens the reply.
+        var forced: ?u32 = null;
+        if (s.last_ids.items.len == 0 and (s.tool_margin != null or std.c.getenv("TF_QWEN4_TOOL_MARGIN_LOG") != null)) if (s.tok.specialTokenId("<tool_call>")) |call| {
+            var other: f32 = -std.math.inf(f32);
+            for (logits[0..vocab], 0..) |h, i| if (i != call and bf16(h) > other) {
+                other = bf16(h);
+            };
+            const margin = bf16(logits[call]) - other;
+            if (s.tool_margin) |m| if (std.mem.eql(u8, role, "user") and margin >= -m and argmax(logits[0..vocab]) != call) {
+                forced = call;
+                stats.forced_call = 1;
+            };
+            if (std.c.getenv("TF_QWEN4_TOOL_MARGIN_LOG") != null) std.debug.print("QWEN4_TOOL_MARGIN top={d} call_logit={d:.3} best_other={d:.3} margin={d:.3} forced={d}\n", .{ argmax(logits[0..vocab]), bf16(logits[call]), other, margin, @intFromBool(forced != null) });
+        };
+        // Diagnostic: right after a finished call, how a second <tool_call> stands against ending the reply.
+        if (s.last_ids.items.len > 0 and std.c.getenv("TF_QWEN4_TOOL_MARGIN_LOG") != null) if (s.tok.specialTokenId("</tool_call>")) |end_call| {
+            const n = s.last_ids.items.len;
+            if (s.last_ids.items[n - 1] == end_call or (n > 1 and s.last_ids.items[n - 2] == end_call)) if (s.tok.specialTokenId("<tool_call>")) |call| {
+                const top = argmax(logits[0..vocab]);
+                std.debug.print("QWEN4_TOOL_AFTER pos={d} top={d} top_logit={d:.3} call_logit={d:.3} end_logit={d:.3}\n", .{ @as(usize, if (s.last_ids.items[n - 1] == end_call) 1 else 2), top, bf16(logits[top]), bf16(logits[call]), bf16(logits[s.im_end]) });
+            };
+        };
+        const token = forced orelse sample(s, logits[0..vocab], temperature);
         try s.last_ids.append(a, token);
         if (std.mem.indexOfScalar(u32, s.eos, token) != null) {
             stopped_by_eos = true;

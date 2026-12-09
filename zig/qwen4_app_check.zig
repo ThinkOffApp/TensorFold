@@ -63,7 +63,7 @@ fn turnAs(s: *app.Session, tool: bool, text: []const u8, max_new: usize) !void {
     var stats: app.Stats = .{};
     std.debug.print("\n{s} {s}\n<<< ", .{ if (tool) "=== tool result:" else ">>>", text });
     const rc = if (tool) app.tf_qwen4_tool_result(s, text.ptr, text.len, max_new, 0, show, null, &stats) else app.tf_qwen4_chat(s, text.ptr, text.len, max_new, 0, show, null, &stats);
-    std.debug.print("\n[rc={d} error={s} prompt_tokens={d} prefill_s={d:.2} ({d:.1} tok/s) generated={d} decode={d:.2} tok/s context={d} ids_hash={x}]\n", .{ rc, std.mem.sliceTo(&stats.error_name, 0), stats.prompt_tokens, stats.prefill_seconds, stats.prefill_tokens_per_second, stats.generated, stats.decode_tokens_per_second, stats.context_tokens, std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(s.last_ids.items)) });
+    std.debug.print("\n[rc={d} error={s} prompt_tokens={d} prefill_s={d:.2} ({d:.1} tok/s) generated={d} decode={d:.2} tok/s context={d} ids_hash={x} forced_call={d}]\n", .{ rc, std.mem.sliceTo(&stats.error_name, 0), stats.prompt_tokens, stats.prefill_seconds, stats.prefill_tokens_per_second, stats.generated, stats.decode_tokens_per_second, stats.context_tokens, std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(s.last_ids.items)), stats.forced_call });
     if (rc != 0) return error.Turn;
 }
 
@@ -103,6 +103,10 @@ fn chat(init: std.process.Init, dir: [:0]const u8, reference: ?[]const u8) !void
         if (app.tf_qwen4_reset(s) != 0) return error.Reset;
         _ = try prime(s);
         try turn(s, text.string, max);
+        // "then": a follow-up message sent when this turn's reply calls no tool (an app's own nudge).
+        if (seq.object.get("then")) |then| if (std.mem.indexOf(u8, s.history.items[s.history.items.len - 1].content, "<tool_call>") == null) {
+            try turn(s, then.string, max);
+        };
         // "tool": what the tool returns when this turn's reply calls one; the next turn answers from it.
         if (seq.object.get("tool")) |result| if (std.mem.indexOf(u8, s.history.items[s.history.items.len - 1].content, "<tool_call>") != null) {
             try turnAs(s, true, result.string, max);
