@@ -553,7 +553,7 @@ const DecodeTally = struct {
     fn print(t: *const DecodeTally, s: *Session, fed: usize, stats: *const Stats) void {
         const after = PrefillSnap.capture(s.e, &s.commands);
         const passes = t.count[0] + t.count[1];
-        std.debug.print("\nQWEN4_DECODE fed={d} passes={d} tokens_per_pass={d:.3} one_row={d} two_row={d} accepted={d} landed={d:.4} ms_one_row={d:.2} ms_two_row={d:.2} ms_head={d:.2} tok_s={d:.2} experts_per_token={d:.2} expert_reads_per_token={d:.2} read_mb_per_token={d:.2}\n", .{
+        std.debug.print("\nQWEN4_DECODE fed={d} passes={d} tokens_per_pass={d:.3} one_row={d} two_row={d} accepted={d} landed={d:.4} ms_one_row={d:.2} ms_two_row={d:.2} ms_head={d:.2} tok_s={d:.2} experts_per_token={d:.2} expert_reads_per_token={d:.2} read_mb_per_token={d:.2} gpu_ms_per_pass={d:.2} demand_ms_per_pass={d:.2} read_ms_per_pass={d:.2} wasted_per_token={d:.2}\n", .{
             fed,
             passes,
             per(@floatFromInt(fed), passes),
@@ -568,6 +568,12 @@ const DecodeTally = struct {
             per(@floatFromInt(after.unique -| t.before.unique), fed),
             per(@floatFromInt(after.misses -| t.before.misses), fed),
             per(@as(f64, @floatFromInt(after.bytes -| t.before.bytes)) / (1 << 20), fed),
+            // the device's own time (the head's included), and the cache thread's time making a pass's experts
+            // resident, of which waiting for flash
+            per((after.gpu_s - t.before.gpu_s) * 1e3, passes),
+            per(@as(f64, @floatFromInt(after.ns_demand -| t.before.ns_demand)) / 1e6, passes),
+            per(@as(f64, @floatFromInt(after.ns_read -| t.before.ns_read)) / 1e6, passes),
+            per(@floatFromInt(after.wasted -| t.before.wasted), fed),
         });
     }
 };

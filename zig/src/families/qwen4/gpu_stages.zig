@@ -153,8 +153,18 @@ fn value(r: Record, g: Get) f64 {
     }
 }
 
+/// TF_QWEN4_GPU_STAGES_ROWS (default 1): the summary is over the forwards of this many rows (2: the forwards that
+/// carry a drafted second token, TF_QWEN4_MTP).
+fn summaryRows() usize {
+    const S = struct {
+        var value: ?usize = null;
+    };
+    if (S.value == null) S.value = if (std.c.getenv("TF_QWEN4_GPU_STAGES_ROWS")) |raw| std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 1 else 1;
+    return S.value.?;
+}
+
 fn decodeToken(r: Record) bool {
-    return r.rows == 1 and r.forwards == 1 and r.unsampled == 0;
+    return r.rows == summaryRows() and r.forwards == 1 and r.unsampled == 0;
 }
 
 /// The summary's gap lines over the decode tokens `over` takes.
