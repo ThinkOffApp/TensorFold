@@ -33,7 +33,8 @@ pub fn main(init: std.process.Init) !void {
     const out = try init.gpa.alloc(u32, n);
     defer init.gpa.free(out);
     var stats: app.Stats = .{};
-    const prompt = [_]u32{9419};
+    // TF_QWEN4_CHECK_FIRST: the one-token prompt's id (a teacher-forced run starts where its reference did).
+    const prompt = [_]u32{if (std.c.getenv("TF_QWEN4_CHECK_FIRST")) |v| try std.fmt.parseInt(u32, std.mem.span(v), 10) else 9419};
     const rc = app.tf_qwen4_greedy(dir, &prompt, prompt.len, out.ptr, n, 4096, &stats);
     std.debug.print("rc={d} error={s} load_s={d:.2} prefill_s={d:.3} decode_tok_s={d:.2} generated={d}\nids=[", .{ rc, std.mem.sliceTo(&stats.error_name, 0), stats.load_seconds, stats.prefill_seconds, stats.decode_tokens_per_second, stats.generated });
     for (out[0..stats.generated], 0..) |t, i| std.debug.print("{s}{d}", .{ if (i == 0) "" else ", ", t });

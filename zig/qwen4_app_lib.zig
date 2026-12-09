@@ -136,10 +136,26 @@ fn run(dir: []const u8, prompt: []const u32, out: []u32, context: usize, stats: 
     const t2 = now();
     const gpu0 = commands.gpu_seconds;
     defer std.debug.print("QWEN4_DECODE_GPU_S {d:.3}\n", .{commands.gpu_seconds - gpu0});
+    // A quality comparison's two files. TF_QWEN4_FORCED_IDS: little-endian u32 token ids, fed one a forward in
+    // place of the greedy tokens (teacher forcing; `out` still receives the greedy ones). TF_QWEN4_LOGITS_OUT:
+    // every forward's BF16 logits appended to that file, the prompt's last row first.
+    var forced: []u32 = &.{};
+    if (std.c.getenv("TF_QWEN4_FORCED_IDS")) |path| {
+        const f = std.c.fopen(path, "rb") orelse return error.Qwen4ForcedIds;
+        defer _ = std.c.fclose(f);
+        forced = try a.alloc(u32, out.len);
+        forced = forced[0..std.c.fread(@ptrCast(forced.ptr), 4, forced.len, f)];
+    }
+    const dump: ?*std.c.FILE = if (std.c.getenv("TF_QWEN4_LOGITS_OUT")) |path| std.c.fopen(path, "wb") orelse return error.Qwen4LogitsOut else null;
+    defer if (dump) |f| {
+        _ = std.c.fclose(f);
+    };
     for (out, 0..) |*o, i| {
         o.* = token;
         stats.generated = @intCast(i + 1);
+        if (dump) |f| if (std.c.fwrite(@ptrCast(logits), 2, vocab, f) != vocab) return error.Qwen4LogitsOut;
         if (i + 1 == out.len) break;
+        if (i < forced.len) token = forced[i];
         try e.forward(&.{.{ .state = &slot.state, .tokens = &.{token} }}, E.NoDraw{}, &p);
         try e.keep(slot, 1);
         try b.drain();
