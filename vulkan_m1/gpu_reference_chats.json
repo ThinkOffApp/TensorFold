@@ -1,0 +1,63 @@
+{
+  "engine": "fold8-vulkan-1.4",
+  "device": "Samsung Galaxy Z Fold8 (Adreno 840, Vulkan 1.4.295)",
+  "model": "Qwen4-35B-A3B NVFP4",
+  "free_run_48": {
+    "start_token": 9419,
+    "steps": 48,
+    "cache_mb": 1536,
+    "pf_max": 0,
+    "logits_sha": "7cf62c7efff1028e",
+    "token_ids": [11,353,2688,4313,310,1236,264,4145,1746,1332,488,599,310,4066,383,264,3037,310,1236,264,3542,7538,13,353,599,279,1970,364,279,3542,28055,11,694,353,628,914,6851,680,1204,310,1236,279,3037,944,13,353,6470,1608]
+  },
+  "teacher_192": {
+    "start_token": 9419,
+    "steps": 192,
+    "cache_mb": 1536,
+    "pf_max": 0,
+    "argmax_match_vs_cpu": "188/192",
+    "logits_sha": "aded8578a18caea3"
+  },
+  "chat_3turn_finland": {
+    "max_tokens": 16,
+    "turns": [
+      {
+        "turn": 1,
+        "messages": [{"role": "user", "content": "What is the capital of Finland? Answer in one short sentence."}],
+        "prefill_tokens": 36,
+        "prefix_reused": 0,
+        "expected_reply": "The capital of Finland is Helsinki.",
+        "generated_tokens": 7,
+        "logits_sha": "9a5b5e5ed42dc966"
+      },
+      {
+        "turn": 2,
+        "messages": [
+          {"role": "user", "content": "What is the capital of Finland? Answer in one short sentence."},
+          {"role": "assistant", "content": "The capital of Finland is Helsinki."},
+          {"role": "user", "content": "What country is it in?"}
+        ],
+        "prefill_tokens": 18,
+        "prefix_reused": 43,
+        "expected_reply": "Helsinki is in Finland.",
+        "generated_tokens": 6,
+        "logits_sha": "ef9475dc18162278"
+      },
+      {
+        "turn": 3,
+        "messages": [
+          {"role": "user", "content": "What is the capital of Finland? Answer in one short sentence."},
+          {"role": "assistant", "content": "The capital of Finland is Helsinki."},
+          {"role": "user", "content": "What country is it in?"},
+          {"role": "assistant", "content": "Helsinki is in Finland."},
+          {"role": "user", "content": "Name one neighboring country in one word."}
+        ],
+        "prefill_tokens": 20,
+        "prefix_reused": 67,
+        "expected_reply": "Sweden",
+        "generated_tokens": 1,
+        "logits_sha": "d567ec7445be9906"
+      }
+    ]
+  }
+}
