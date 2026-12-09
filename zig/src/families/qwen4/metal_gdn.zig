@@ -69,6 +69,16 @@ pub fn Kernels(comptime metal: type) type {
                     };
                     continue;
                 }
+                if (i >= 8 and (j == 1 or j == 2) and p.row_stride != 0 and kept.rows > 1) {
+                    // The rows' frames may lie on both sides of the frame that is read (state.zig, `banked`): what
+                    // each row writes is checked against it, not the span from the first row's frame to the last's.
+                    const size = if (i == 8) sizes.conv_state else sizes.state;
+                    for (0..kept.rows) |r| {
+                        const wa = x.address + r * p.row_stride;
+                        if (if (wa <= y.address) y.address - wa < size else wa - y.address < y.len) return error.Qwen4GdnAlias;
+                    }
+                    continue;
+                }
                 const overlap = if (x.address <= y.address) y.address - x.address < x.len else x.address - y.address < y.len;
                 if (overlap) return error.Qwen4GdnAlias;
             };

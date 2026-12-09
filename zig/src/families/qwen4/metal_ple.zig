@@ -97,6 +97,14 @@ pub fn Kernels(comptime metal: type) type {
                 if (i == j) continue;
                 const x = ranges[i];
                 const y = ranges[j];
+                if (i == 10 and j == 9 and tail_stride != 0 and rows > 1) {
+                    // As in metal_gdn.zig: each row's tail against the tail that is read, which may lie between them.
+                    for (0..rows) |r| {
+                        const wa = x.address + r * tail_stride;
+                        if (if (wa <= y.address) y.address - wa < tail else wa - y.address < y.len) return error.Qwen4PleAlias;
+                    }
+                    continue;
+                }
                 if (if (x.address <= y.address) y.address - x.address < x.len else x.address - y.address < y.len) return error.Qwen4PleAlias;
             };
             var e = try session.encoder();

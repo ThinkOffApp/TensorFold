@@ -17,6 +17,13 @@ pub fn State(comptime B: type) type {
         bytes: usize,
         /// Three frames only: rows are written collapsed into frame 2 (last row only), see admission.Options.lean.
         lean: bool = false,
+        /// A lean stream decoding with a drafted second row (`bank`): a forward of one or two rows reads the
+        /// current frame where it lies (`cur`) and writes each row's frame into a frame of its own, and keeping
+        /// a row makes its frame the current one. Nothing is copied, and a dropped row costs nothing. Every
+        /// other reader of this state expects the current frame in frame 0: `settle` puts it there again.
+        banked: bool = false,
+        cur: usize = 0,
+        row_frames: [2]usize = .{ 2, 2 },
         pos: usize = 0,
         base_pos: usize = 0,
         rows: usize = 0,
@@ -56,7 +63,35 @@ pub fn State(comptime B: type) type {
             s.base_pos = 0;
             s.rows = 0;
             s.base_valid = false;
+            s.banked = false;
+            s.cur = 0;
             s.phase = .ready;
+        }
+        /// From the next forward on, rows keep a frame each and nothing is copied (see `banked`). Lean streams
+        /// between forwards only.
+        pub fn bank(s: *Self) !void {
+            if (!s.lean or s.phase != .ready) return error.Qwen4StatePhase;
+            s.banked = true;
+        }
+        /// Ends `bank`: the current frame is frame 0 again (one copy unless it already is).
+        pub fn settle(s: *Self) !void {
+            if (!s.banked) return;
+            if (s.phase != .ready) return error.Qwen4StatePhase;
+            if (s.cur != 0) {
+                s.poison();
+                try s.backend.copy(s.buffer, s.layout.kv_bytes, s.buffer, s.layout.kv_bytes + s.cur * s.layout.state_bytes, s.layout.state_bytes);
+                s.phase = .ready;
+            }
+            s.cur = 0;
+            s.banked = false;
+        }
+        /// Whether this forward's rows share one frame, so that only the last row's may be written.
+        pub fn collapsed(s: *const Self) bool {
+            return s.lean and !(s.banked and s.rows > 1);
+        }
+        /// Bytes from one row's frame to the next row's.
+        pub fn rowStride(s: *const Self) usize {
+            return if (s.banked and s.rows > 1) (s.row_frames[1] - s.row_frames[0]) * s.layout.state_bytes else s.layout.state_bytes;
         }
         pub fn layers(s: *const Self) usize {
             return s.layout.count;
@@ -69,22 +104,23 @@ pub fn State(comptime B: type) type {
             return .{ .buffer = s.buffer, .offset = s.layout.kv_bytes + slot * s.layout.state_bytes + range.offset, .len = range.bytes };
         }
         pub fn current(s: *const Self, range: layout_.Range) !View {
-            return s.frame(0, range);
+            return s.frame(s.cur, range);
         }
         pub fn base(s: *const Self, range: layout_.Range) !View {
             return s.frame(1, range);
         }
         pub fn row(s: *const Self, index: usize, range: layout_.Range) !View {
             if ((s.phase != .working and s.phase != .verified) or index >= s.rows) return error.Qwen4StateRow;
+            if (s.banked) return s.frame(s.row_frames[index], range);
             if (s.lean) return if (index + 1 == s.rows) s.frame(2, range) else error.Qwen4StateLeanRow;
             return s.frame(index + 2, range);
         }
         /// One layer's outputs occupy the same range in each complete kept frame, separated by the frame stride.
         pub fn rowSpan(s: *const Self, range: layout_.Range) !View {
             // Lean: the one kept frame; its writers collapse every row onto it and must write only the last.
-            if (s.lean) return s.row(s.rows - 1, range);
+            if (s.lean and !s.banked) return s.row(s.rows - 1, range);
             var out = try s.row(0, range);
-            out.len = try std.math.add(usize, try std.math.mul(usize, s.rows - 1, s.layout.state_bytes), range.bytes);
+            out.len = try std.math.add(usize, try std.math.mul(usize, s.rows - 1, s.rowStride()), range.bytes);
             if (out.offset > s.bytes or out.len > s.bytes - out.offset) return error.Qwen4StateRange;
             return out;
         }
@@ -98,6 +134,22 @@ pub fn State(comptime B: type) type {
         }
         pub fn begin(s: *Self, rows: usize) !void {
             try s.canBegin(rows);
+            if (s.banked) {
+                // The current frame is its own base (a forward only reads it); the rows get the other two frames,
+                // the lower one first.
+                if (rows > 2) return error.Qwen4StateBankRows;
+                s.row_frames = switch (s.cur) {
+                    0 => .{ 1, 2 },
+                    1 => .{ 0, 2 },
+                    else => .{ 0, 1 },
+                };
+                s.base_pos = s.pos;
+                s.rows = rows;
+                s.base_valid = true;
+                s.recorded = @splat(false);
+                s.phase = .working;
+                return;
+            }
             s.base_valid = false;
             s.poison();
             try s.backend.copy(s.buffer, s.layout.kv_bytes + s.layout.state_bytes, s.buffer, s.layout.kv_bytes, s.layout.state_bytes);
@@ -128,6 +180,14 @@ pub fn State(comptime B: type) type {
         /// The shared lane verifier passes a prefix count; no discarded row's recurrent state is replayed or reused.
         pub fn keep(s: *Self, count: usize) !void {
             if (s.phase != .verified or count > s.rows) return error.Qwen4StatePhase;
+            if (s.banked) {
+                if (count != 0) s.cur = s.row_frames[count - 1];
+                s.pos = s.base_pos + count;
+                s.rows = 0;
+                s.base_valid = false;
+                s.phase = .ready;
+                return;
+            }
             if (s.lean and count != 0 and count != s.rows) return error.Qwen4StateLeanRow;
             const source = if (count == 0) @as(usize, 1) else if (s.lean) @as(usize, 2) else count + 1;
             s.poison();
@@ -140,6 +200,13 @@ pub fn State(comptime B: type) type {
         /// An interrupted forward rolls back to its untouched base; a failed base copy requires reset instead.
         pub fn abort(s: *Self) !void {
             if (!s.base_valid) return error.Qwen4StateMissingBase;
+            if (s.banked) {
+                s.pos = s.base_pos;
+                s.rows = 0;
+                s.base_valid = false;
+                s.phase = .ready;
+                return;
+            }
             s.poison();
             try s.backend.copy(s.buffer, s.layout.kv_bytes, s.buffer, s.layout.kv_bytes + s.layout.state_bytes, s.layout.state_bytes);
             s.pos = s.base_pos;

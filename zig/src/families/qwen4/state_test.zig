@@ -115,3 +115,75 @@ test "Qwen4 frames: missing rows, cancellation, phase, capacity and failed drain
     try s.close();
     try std.testing.expectEqual(@as(usize, 0), b.live);
 }
+fn completeWith(s: *State, tokens: []const u32, marks: []const u8) !void {
+    for (marks, 0..) |mark, row| {
+        const view = try s.row(row, .{ .bytes = s.layout.state_bytes });
+        @memset(view.buffer[view.offset..][0..view.len], mark);
+    }
+    for (0..s.layers()) |layer| try s.captured(layer);
+    try s.advanced(tokens);
+}
+test "Qwen4 frames: a banked lean stream keeps either row of two, or none, without a copy, and settles into frame 0" {
+    var p: cfg.Problem = .{};
+    var c = try cfg.parse(a, @embedFile("fixtures/tiny-dense.json"), &p);
+    defer c.deinit();
+    var b: Backend = .{};
+    var s = try State.openWith(a, &b, &c, 32, 4, std.math.maxInt(u64), true);
+    defer s.close() catch unreachable;
+    try s.reset();
+    try s.begin(1);
+    try completeWith(&s, &.{1}, &.{30});
+    try s.keep(1);
+    try stateIs(&s, 30);
+    try s.bank();
+    const n = b.copies;
+    // current frame 0: the rows get frames 1 and 2; both kept, the second row's is current
+    try s.begin(2);
+    try std.testing.expect(!s.collapsed());
+    try std.testing.expectEqual(s.layout.state_bytes, s.rowStride());
+    try completeWith(&s, &.{ 2, 3 }, &.{ 31, 32 });
+    try s.keep(2);
+    try stateIs(&s, 32);
+    try std.testing.expectEqual(@as(usize, 2), s.cur);
+    // current frame 2: frames 0 and 1; the first row alone kept
+    try s.begin(2);
+    try completeWith(&s, &.{ 4, 5 }, &.{ 33, 34 });
+    try s.keep(1);
+    try stateIs(&s, 33);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4 }, s.history());
+    // current frame 0 again: the first row kept leaves the current frame between the two others
+    try s.begin(2);
+    try completeWith(&s, &.{ 6, 7 }, &.{ 35, 36 });
+    try s.keep(1);
+    try std.testing.expectEqual(@as(usize, 1), s.cur);
+    try s.begin(2);
+    try std.testing.expectEqual(2 * s.layout.state_bytes, s.rowStride());
+    try completeWith(&s, &.{ 8, 9 }, &.{ 37, 38 });
+    // neither row kept: the current frame was only read
+    try s.keep(0);
+    try stateIs(&s, 35);
+    try std.testing.expectEqual(@as(usize, 5), s.pos);
+    // one row: collapsed like a lean row, into a frame that is not the current one
+    try s.begin(1);
+    try std.testing.expect(s.collapsed());
+    try completeWith(&s, &.{8}, &.{39});
+    try s.abort();
+    try stateIs(&s, 35);
+    try s.begin(1);
+    try completeWith(&s, &.{8}, &.{39});
+    try s.keep(1);
+    try stateIs(&s, 39);
+    try std.testing.expectError(error.Qwen4StateBankRows, s.begin(3));
+    try std.testing.expectEqual(n, b.copies);
+    const at = s.cur;
+    try s.settle();
+    try std.testing.expectEqual(n + @intFromBool(at != 0), b.copies);
+    try std.testing.expect(!s.banked and s.cur == 0);
+    try stateIs(&s, 39);
+    // and the lean path goes on as before
+    try s.begin(1);
+    try completeWith(&s, &.{9}, &.{40});
+    try s.keep(1);
+    try stateIs(&s, 40);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 6, 8, 9 }, s.history());
+}
