@@ -1,5 +1,5 @@
 //! Where a forward leaves its rows' residual streams as they are before the final mixer, for a reader on the host
-//! (the MTP head reads them: TF_QWEN4_MTP_MEASURE). An engine has none unless asked; with one, each forward adds
+//! (the MTP head reads them: TF_QWEN4_MTP, TF_QWEN4_MTP_MEASURE). An engine has none unless asked; with one, each forward adds
 //! one device copy of rows x streams x hidden BF16 values and no kernel changes what it computes.
 pub fn Tap(comptime B: type) type {
     return struct {

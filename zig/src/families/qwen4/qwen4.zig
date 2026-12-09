@@ -54,6 +54,7 @@ pub const streams_tap = @import("streams_tap.zig");
 pub const mtp_head = @import("mtp_head.zig");
 pub const mtp_routes = @import("mtp_routes.zig");
 pub const mtp_measure = @import("mtp_measure.zig");
+pub const mtp_gpu = @import("mtp_gpu.zig");
 pub const Config = config.Config;
 pub const Problem = config.Problem;
 test {
