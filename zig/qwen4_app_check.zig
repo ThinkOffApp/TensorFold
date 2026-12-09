@@ -9,6 +9,8 @@
 //!                                              its ids and the timing (a second prompt for cache diagnostics).
 //! TF_QWEN4_CHECK_PRIME=1: tf_qwen4_prime after every open, reset and chat turn (what the next turn starts with is
 //! prefilled ahead of it; the replies and their ids must be those of a run without it).
+//! TF_QWEN4_CHECK_STOP_AFTER=N: the piece callback asks every turn to stop at its Nth piece, as an app's stop
+//! button does (the turns after it must go on from what was said).
 const std = @import("std");
 const app = @import("app");
 
@@ -38,9 +40,14 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("]\n", .{});
 }
 
+/// Pieces shown this turn, and the piece at which the callback stops the turn (0: never).
+var pieces: usize = 0;
+var stop_after: usize = 0;
+
 fn show(_: ?*anyopaque, bytes: [*]const u8, len: usize) callconv(.c) c_int {
     std.debug.print("{s}", .{bytes[0..len]});
-    return 0;
+    pieces += 1;
+    return @intFromBool(stop_after != 0 and pieces >= stop_after);
 }
 
 /// With TF_QWEN4_CHECK_PRIME: what the next turn starts with, prefilled ahead of it; true when ids were fed
@@ -64,6 +71,8 @@ fn turnAs(s: *app.Session, tool: bool, text: []const u8, max_new: usize) !void {
     std.debug.print("\n{s} {s}\n<<< ", .{ if (tool) "=== tool result:" else ">>>", text });
     // TF_QWEN4_CHECK_TEMPERATURE: sampled turns (the session's fixed seed makes a run repeatable); unset: greedy.
     const temperature: f32 = if (std.c.getenv("TF_QWEN4_CHECK_TEMPERATURE")) |raw| std.fmt.parseFloat(f32, std.mem.span(raw)) catch 0 else 0;
+    stop_after = if (std.c.getenv("TF_QWEN4_CHECK_STOP_AFTER")) |raw| std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 0 else 0;
+    pieces = 0;
     const rc = if (tool) app.tf_qwen4_tool_result(s, text.ptr, text.len, max_new, temperature, show, null, &stats) else app.tf_qwen4_chat(s, text.ptr, text.len, max_new, temperature, show, null, &stats);
     // TF_QWEN4_MTP: how many forwards the reply's decode took, how many read a drafted token, how many of those landed
     if (stats.passes != 0) std.debug.print("\n[mtp passes={d} drafted={d} accepted={d}]", .{ stats.passes, stats.drafted, stats.accepted });
