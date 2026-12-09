@@ -12,6 +12,14 @@ pub fn threadsFromEnv() usize {
     return std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 8;
 }
 
+/// TF_QWEN4_EXPERT_READ_CHUNK_KB (experiment, default 0: off): a read longer than this many KiB goes to the reader
+/// threads as pieces of that size, cut at multiples of it in the file, so one expert's bytes are in flight on several
+/// threads at once instead of one. The bytes read are the same; only how many preads carry them differs.
+pub fn chunkFromEnv() usize {
+    const raw = std.c.getenv("TF_QWEN4_EXPERT_READ_CHUNK_KB") orelse return 0;
+    return (std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 0) << 10;
+}
+
 /// TF_QWEN4_EXPERT_READ_MBPS (diagnostic): emulate a slower flash device. Each read completes no earlier than an
 /// emulated device moving bytes one read after another at this rate (MB/s) would finish it; 0 or unset: off.
 fn emulatedRate() f64 {
@@ -61,12 +69,13 @@ pub const Pool = struct {
     threads: []std.Thread = &.{},
     a: std.mem.Allocator,
     rate: f64 = 0,
+    chunk: usize = 0,
     device_free_ns: u64 = 0, // under mu: when the emulated device finishes its queued bytes
 
     pub fn create(a: std.mem.Allocator, n: usize) !*Pool {
         const p = try a.create(Pool);
         errdefer a.destroy(p);
-        p.* = .{ .a = a, .rate = emulatedRate() };
+        p.* = .{ .a = a, .rate = emulatedRate(), .chunk = chunkFromEnv() };
         if (n == 0) return p;
         p.threads = try a.alloc(std.Thread, n);
         var made: usize = 0;
@@ -147,6 +156,21 @@ pub const Pool = struct {
         }
     }
 
+    /// The length of the piece that starts `offset` into the file with `left` bytes of its read to go: up to the
+    /// next multiple of `chunk` in the file (0: the whole read is one piece).
+    fn pieceLen(chunk: usize, offset: u64, left: usize) usize {
+        if (chunk == 0) return left;
+        const to_cut: usize = chunk - @as(usize, @intCast(offset % chunk));
+        return @min(left, to_cut);
+    }
+
+    fn pieces(chunk: usize, request: fsr.reader.Request) usize {
+        var n: usize = 0;
+        var at: usize = 0;
+        while (at < request.destination.len) : (n += 1) at += pieceLen(chunk, request.span.offset + at, request.destination.len - at);
+        return n;
+    }
+
     /// Every request read in full before return (`ahead` queues behind demand reads); the first failure is returned.
     pub fn readMany(p: *Pool, files: []const fsr.file.File, requests: []const fsr.reader.Request, stats: *fsr.reader.Stats, ahead: bool) !void {
         for (requests) |request| {
@@ -157,18 +181,26 @@ pub const Pool = struct {
         if (p.threads.len == 0) {
             for (requests) |request| try readAll(files[request.span.file].fd, request);
         } else {
-            var batch: Batch = .{ .left = requests.len };
+            var batch: Batch = .{ .left = 0 };
+            for (requests) |request| batch.left += pieces(p.chunk, request);
             const q = &p.queues[@intFromBool(ahead)];
             _ = std.c.pthread_mutex_lock(&p.mu);
             defer _ = std.c.pthread_mutex_unlock(&p.mu);
-            var queued: usize = 0;
-            while (queued < requests.len) {
-                while (q.len == capacity) _ = std.c.pthread_cond_wait(&p.done, &p.mu);
-                const request = requests[queued];
-                q.items[(q.head + q.len) % capacity] = .{ .fd = files[request.span.file].fd, .request = request, .batch = &batch };
-                q.len += 1;
-                queued += 1;
-                _ = std.c.pthread_cond_signal(&p.work);
+            for (requests) |request| {
+                const fd = files[request.span.file].fd;
+                var at: usize = 0;
+                while (at < request.destination.len) {
+                    const len = pieceLen(p.chunk, request.span.offset + at, request.destination.len - at);
+                    while (q.len == capacity) _ = std.c.pthread_cond_wait(&p.done, &p.mu);
+                    q.items[(q.head + q.len) % capacity] = .{
+                        .fd = fd,
+                        .request = .{ .span = .{ .file = request.span.file, .offset = request.span.offset + at, .length = len }, .destination = request.destination[at..][0..len] },
+                        .batch = &batch,
+                    };
+                    q.len += 1;
+                    at += len;
+                    _ = std.c.pthread_cond_signal(&p.work);
+                }
             }
             while (batch.left > 0) _ = std.c.pthread_cond_wait(&p.done, &p.mu);
             if (batch.failed) return error.ReadFailed;
