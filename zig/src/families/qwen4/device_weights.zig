@@ -194,6 +194,12 @@ pub fn Placed(comptime B: type) type {
             while (it.next()) |part| if (std.mem.indexOf(u8, name, part) != null) return 8;
             return 4;
         }
+        /// TF_QWEN4_RESIDENT_Q8_STEPS=N (a quality experiment, 1..255): the 8-bit matrices use only codes 0..N, so
+        /// 63 has the rounding of 6-bit codes and 31 of 5-bit ones while the bytes and the kernels stay 8-bit.
+        fn q8Steps() f32 {
+            const v = std.c.getenv("TF_QWEN4_RESIDENT_Q8_STEPS") orelse return 255;
+            return @floatFromInt(std.math.clamp(std.fmt.parseInt(u32, std.mem.span(v), 10) catch 255, 1, 255));
+        }
         const q8_group = 64;
         const q8_min_weights = 1 << 20;
         fn q8Eligible(name: []const u8, want: schema.Want) bool {
@@ -217,7 +223,7 @@ pub fn Placed(comptime B: type) type {
         /// The same with `bits` per code (8, or 4: two codes a byte, the first in the low half, the mlx4 layout).
         pub fn quantize(bits: u8, src: []const u8, codes: []u8, scales: []u16, biases: []u16) void {
             const groups = scales.len;
-            const top: f32 = if (bits == 4) 15 else 255;
+            const top: f32 = if (bits == 4) 15 else q8Steps();
             if (bits == 4) @memset(codes, 0);
             for (0..groups) |g| {
                 const w = src[g * q8_group * 2 ..][0 .. q8_group * 2];
@@ -285,7 +291,7 @@ pub fn Placed(comptime B: type) type {
             // The check reads only the source's edges, so a load from the file pages in almost none of it.
             const bits: u8 = if (p.format == .mlx4) 4 else 8;
             const code_bytes = count * bits / 8;
-            var h = std.hash.Wyhash.init(q8_group + @as(u64, if (bits == 4) 4 else 0));
+            var h = std.hash.Wyhash.init(q8_group + @as(u64, if (bits == 4) 4 else (255 - @as(u64, @intFromFloat(q8Steps()))) << 8));
             h.update(name);
             h.update(std.mem.asBytes(&[_]u64{ @intCast(p.n), @intCast(p.k), t.bytes.len }));
             const edge = @min(t.bytes.len, 4096);
