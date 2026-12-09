@@ -263,13 +263,14 @@ pub fn Gpu(comptime M: type) type {
         }
         /// Where `layer`'s read-ahead prediction goes (`width` ids or logits, the same for every layer): a buffer of
         /// its own, because the kernels behind the gate reuse scratch and the host reads it after the gate is set.
-        pub fn aheadPicks(g: *Self, layer: usize, width: usize) !Tensor {
+        pub fn aheadPicks(g: *Self, layer: usize, width: usize, rows: usize) !Tensor {
+            if (rows == 0 or rows > 2) return error.Qwen4RoutedShape;
             if (g.ahead == null) {
-                const picks = try g.backend.allocate(g.c.layers * width * 4);
+                const picks = try g.backend.allocate(g.c.layers * 2 * width * 4);
                 errdefer g.backend.release(picks);
                 g.ahead = .{ .picks = picks, .told = try g.backend.device.sharedEvent() };
             }
-            return .{ .buffer = g.ahead.?.picks, .offset = layer * width * 4, .rows = 1, .width = width, .kind = .f32 };
+            return .{ .buffer = g.ahead.?.picks, .offset = layer * 2 * width * 4, .rows = rows, .width = width, .kind = .f32 };
         }
         /// The work so far made a prediction: its event is set to `reached` there. `own` ends the command buffer with
         /// it and begins the next; else the buffer goes on (TF_QWEN4_EXPERT_AHEAD_JOIN).

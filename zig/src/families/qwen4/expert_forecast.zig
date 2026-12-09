@@ -149,14 +149,17 @@ pub const Odds = struct {
     /// forward).
     told: []u16,
     came: []u16,
-    /// Per layer: the keys predicted for it that its demand has not settled yet.
+    /// Per layer: the keys predicted for it that its demand has not settled yet (`rows` rows' ranks at most).
     last: []usize,
     count: []u8,
+
+    /// A forward's rows that can each have a prediction: a decode token and the token drafted after it.
+    pub const rows = 2;
 
     pub fn init(a: std.mem.Allocator, keys: usize, layers: usize, min: u32) !Odds {
         const told = try a.alloc(u16, keys * 2);
         errdefer a.free(told);
-        const last = try a.alloc(usize, layers * ranks);
+        const last = try a.alloc(usize, layers * ranks * rows);
         errdefer a.free(last);
         const count = try a.alloc(u8, layers);
         @memset(told, 0);
@@ -179,7 +182,7 @@ pub const Odds = struct {
     pub fn settle(o: *Odds, layer: usize, keys: []const usize) void {
         const n = o.count[layer];
         o.count[layer] = 0;
-        for (o.last[layer * ranks ..][0..n]) |key| {
+        for (o.last[layer * ranks * rows ..][0..n]) |key| {
             o.told[key] +|= @intCast(unit);
             if (std.mem.indexOfScalar(usize, keys, key) != null) o.came[key] +|= @intCast(unit);
         }
@@ -189,18 +192,32 @@ pub const Odds = struct {
     /// the ones to read (not resident in `clock`, chance at least `min`), likeliest first and the better rank first
     /// among equals, and returns how many: at most `limit`.
     pub fn choose(o: *Odds, layer: usize, keys: []usize, heat: []const u32, one: u32, clock: anytype, limit: usize) !usize {
+        return o.chooseRow(layer, 0, 100, keys, heat, one, clock, limit);
+    }
+
+    /// The same for row `row` of a forward (the rows in order from 0, which begins the layer's prediction). `percent`
+    /// scales the row's chances: a drafted token's row is only read if the draft lands.
+    pub fn chooseRow(o: *Odds, layer: usize, row: usize, percent: u32, keys: []usize, heat: []const u32, one: u32, clock: anytype, limit: usize) !usize {
         const n = @min(keys.len, ranks);
-        const told = o.last[layer * ranks ..][0..n];
-        @memcpy(told, keys[0..n]);
-        o.count[layer] = @intCast(n);
+        if (row >= rows) return 0;
+        if (row == 0) o.count[layer] = 0;
+        // each key is told once a forward, whichever rows predict it
+        const all = o.last[layer * ranks * rows ..][0 .. ranks * rows];
+        const told = keys[0..n];
+        for (told) |key| if (std.mem.indexOfScalar(usize, all[0..o.count[layer]], key) == null) {
+            all[o.count[layer]] = key;
+            o.count[layer] += 1;
+        };
+        var ranked: [ranks]usize = undefined;
+        @memcpy(ranked[0..n], told);
         var num: [ranks]u32 = undefined;
         var den: [ranks]u32 = undefined;
         var kept: usize = 0;
-        for (told, 0..) |key, rank| {
+        for (ranked[0..n], 0..) |key, rank| {
             if (try clock.peek(key) != null) continue;
             const a = @as(u32, o.came[key]) * 100 + weight * o.prior[rank][column(heat[key], one)];
             const b = @as(u32, o.told[key]) + weight;
-            if (a < o.min * b) continue;
+            if (@as(u64, a) * @min(percent, 100) < @as(u64, o.min) * b * 100) continue;
             var at = kept;
             while (at > 0 and @as(u64, a) * den[at - 1] > @as(u64, num[at - 1]) * b) : (at -= 1) {
                 keys[at] = keys[at - 1];
@@ -251,6 +268,35 @@ test "expert forecast: chance orders the predicted experts, drops the unlikely a
     try std.testing.expectEqualSlices(usize, &.{ 11, 12 }, keys[0..2]);
     o.age();
     try std.testing.expectEqual(3 * 256 * 9 / 10, o.told[8]);
+}
+
+test "expert forecast: a second row adds its predictions to the layer's, scaled by the chance that its token is read" {
+    const a = std.testing.allocator;
+    const one: u32 = 1 << 16;
+    const Clock = struct {
+        pub fn peek(_: *const @This(), _: usize) !?usize {
+            return null;
+        }
+    };
+    var o = try Odds.init(a, 16, 2, 30);
+    defer o.deinit(a);
+    o.prior = &prior_mixer;
+    const heat: [16]u32 = @splat(0);
+    var first = [_]usize{ 8, 9 };
+    try std.testing.expectEqual(2, try o.chooseRow(1, 0, 100, &first, &heat, one, &Clock{}, 8)); // 72%, 62%
+    // the drafted row at a 45% chance of landing: 72% -> 32%, 62% -> 28% (under 30); key 9 is told once
+    var second = [_]usize{ 10, 9 };
+    try std.testing.expectEqual(1, try o.chooseRow(1, 1, 45, &second, &heat, one, &Clock{}, 8));
+    try std.testing.expectEqual(10, second[0]);
+    try std.testing.expectEqual(3, o.count[1]);
+    o.settle(1, &.{ 8, 10 });
+    try std.testing.expectEqual(256, o.told[9]);
+    try std.testing.expectEqual(0, o.came[9]);
+    try std.testing.expectEqual(256, o.came[10]);
+    // the next forward's first row begins the layer's prediction again
+    first = .{ 8, 9 };
+    _ = try o.chooseRow(1, 0, 100, &first, &heat, one, &Clock{}, 8);
+    try std.testing.expectEqual(2, o.count[1]);
 }
 
 test "expert forecast: the mixer's table rates a cold first rank likelier, and its prediction is fetched once told" {

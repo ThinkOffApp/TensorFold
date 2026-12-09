@@ -530,7 +530,7 @@ pub fn Ops(comptime G: type) type {
             } else null;
             // TF_QWEN4_EXPERT_FORECAST_SRC=1 (a decode token through the pipe): the prediction is made after the gate
             // signal instead, by the next layer's own mixer (expert_ahead.zig); only this layer's router runs here.
-            const told = if (comptime cached and @hasDecl(G, "aheadCut")) next != null and rows == 1 and o.hidden != null and @import("expert_forecast.zig").source() == .mixer and pools.cache.?.pipelined(rows, topk) else false;
+            const told = if (comptime cached and @hasDecl(G, "aheadCut")) next != null and rows <= o.ahead_rows and o.hidden != null and @import("expert_forecast.zig").source() == .mixer and pools.cache.?.pipelined(rows, topk) else false;
             const both = next != null and !told;
             const logits = try o.scratch.take(if (both) 2 * rows else rows, c.experts + 1, .f32);
             const picks = try o.scratch.take(if (both) 2 * rows else rows, slots, .f32);
@@ -563,8 +563,8 @@ pub fn Ops(comptime G: type) type {
                 const ev = try o.gpu.gateSignal(v);
                 const base: [*]const u8 = picks.buffer.contents();
                 const fc = @import("expert_forecast.zig");
-                const hostk = told and fc.hostTopK();
-                const ap: ?Tensor = if (comptime @hasDecl(G, "aheadCut")) (if (told) try o.gpu.aheadPicks(layer, if (hostk) c.experts + 1 else slots) else null) else null;
+                const hostk = told and rows == 1 and fc.hostTopK();
+                const ap: ?Tensor = if (comptime @hasDecl(G, "aheadCut")) (if (told) try o.gpu.aheadPicks(layer, if (hostk) c.experts + 1 else slots, rows) else null) else null;
                 try ec.post(.{ .layer = layer, .picks = @ptrCast(@alignCast(base + picks.offset)), .rows = rows, .stride = slots, .topk = topk, .predicted = next != null, .reached = v, .gate = ExpertGate.of(@TypeOf(ev), ev), .told = if (ap) |to| .{ .gate = ExpertGate.of(@TypeOf(ev), o.gpu.ahead.?.told), .at = @ptrCast(@alignCast(to.buffer.contents() + to.offset)), .experts = if (hostk) c.experts else 0 } else null });
                 // TF_QWEN4_EXPERT_AHEAD_JOIN: the prediction first, in the early pass's buffer; else after the shared
                 // expert (which needs no routed slot and runs while the host makes the demand), in a buffer of its own.

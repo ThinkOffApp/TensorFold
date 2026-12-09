@@ -191,6 +191,10 @@ pub fn Draft(comptime G: type) type {
             const ahead = if (std.c.getenv("TF_QWEN4_MTP_AHEAD")) |raw| !std.mem.eql(u8, std.mem.span(raw), "0") else true;
             if (ahead) e.ahead_rows = 2;
             if (@hasField(G, "decode_rows")) e.gpu.decode_rows = 2;
+            // the cache splits such a forward's demand and chooses its read-ahead as it does one row's
+            if (comptime @TypeOf(e.weights).cacheable) if (e.weights.expert_cache) |ec| {
+                ec.pair_rows = 2;
+            };
             return d;
         }
         /// The engine is drained: nothing queued reads the head's buffers.

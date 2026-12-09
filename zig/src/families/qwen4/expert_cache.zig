@@ -204,6 +204,12 @@ pub fn Cache(comptime B: type) type {
         ns_drain: u64 = 0,
         ns_demand: u64 = 0,
         ns_forecast: u64 = 0,
+        /// The rows of a decode forward: 1, or 2 while a drafted token rides with every decode token (mtp_gpu.zig).
+        /// A demand of up to this many rows is split and its read-ahead is chosen like one row's.
+        pair_rows: usize = 1,
+        /// Percent: the chance that the drafted token of the forward under way is the model's own (the caller's
+        /// estimate); the second row's read-ahead chances are scaled by it.
+        second_chance: u32 = 100,
 
         /// `buffers` and `map` come from the caller's tracked allocations (shared storage) and outlive the cache.
         pub fn open(a: std.mem.Allocator, ck: anytype, prefix: []const u8, layers: usize, experts: usize, topk: usize, p: Plan, buffers: [components]B.Buffer, globals: [projections.len]B.Buffer, map: B.Buffer) !*Self {
@@ -317,7 +323,7 @@ pub fn Cache(comptime B: type) type {
 
         /// The late map's offset in the slot map when a demand of `rows` rows is split (expert_split.zig), else null.
         pub fn splitOffset(s: *const Self, rows: usize) ?usize {
-            return if (s.split != null and rows == 1) s.arena.clock.map.len * 4 else null;
+            return if (s.split != null and rows <= s.pair_rows) s.arena.clock.map.len * 4 else null;
         }
 
         /// The caller has drained every command that read the previous demand. `picks` holds rows x `stride` ids,
@@ -343,7 +349,7 @@ pub fn Cache(comptime B: type) type {
                 h.here = layer;
             }
             const misses = s.arena.demand_misses;
-            if (s.split) |*x| if (rows == 1) x.before(&s.arena.clock, s.keys[0..n]);
+            if (s.split) |*x| if (rows <= s.pair_rows) x.before(&s.arena.clock, s.keys[0..n]);
             if (lat.on) lat.routed(layer, rows, s.arena.aheadState(s.keys[0..n]));
             try s.arena.demand(s.keys[0..n]);
             s.arena.clock.passed(base, keysPerLayer(s.experts));
@@ -362,7 +368,7 @@ pub fn Cache(comptime B: type) type {
                 };
                 if (s.heat.len != 0) s.heat[key] +|= heat_one;
             }
-            if (s.split) |*x| if (rows == 1) x.after(clock.map, s.keys[0..n], picks[0..n]);
+            if (s.split) |*x| if (rows <= s.pair_rows) x.after(clock.map, s.keys[0..n], base);
             clock.epoch +%= 1; // what is resident now was so before this demand's gate is set (Cache.steady)
             s.demands += 1;
             if (s.every != 0 and s.demands % s.every == 0) s.report("run");
@@ -573,14 +579,29 @@ pub fn Cache(comptime B: type) type {
             if (picks.len < rows * stride) return error.Qwen4ExpertCacheUnion;
             var n: usize = 0;
             const base = layer * keysPerLayer(s.experts);
-            const chosen = s.odds != null and rows == 1;
-            outer: for (0..rows) |r| for (picks[r * stride ..][0..@min(topk, if (chosen) ahead.ranks else s.forecast_width)]) |id| {
+            const chosen = s.odds != null and rows <= s.pair_rows;
+            if (chosen) {
+                // each row's ranks by their chance (the drafted row's scaled), then the rows' choices as one list
+                for (0..rows) |r| {
+                    var row: [ahead.ranks]usize = undefined;
+                    var m: usize = 0;
+                    for (picks[r * stride ..][0..@min(topk, ahead.ranks)]) |id| {
+                        if (id >= s.experts) continue;
+                        row[m] = base + id;
+                        m += 1;
+                    }
+                    const kept = try s.odds.?.chooseRow(layer, r, if (r == 0) 100 else s.second_chance, row[0..m], s.heat, heat_one, &s.arena.clock, s.forecast_width);
+                    for (row[0..kept]) |key| if (n < s.keys.len and std.mem.indexOfScalar(usize, s.keys[0..n], key) == null) {
+                        s.keys[n] = key;
+                        n += 1;
+                    };
+                }
+            } else outer: for (0..rows) |r| for (picks[r * stride ..][0..@min(topk, s.forecast_width)]) |id| {
                 if (id >= s.experts) continue;
                 if (n == s.keys.len) break :outer;
                 s.keys[n] = base + id;
                 n += 1;
             };
-            if (chosen) n = try s.odds.?.choose(layer, s.keys[0..n], s.heat, heat_one, &s.arena.clock, s.forecast_width);
             const queued = s.arena.forecast_misses;
             if (n != 0) try s.arena.forecast(s.keys[0..n]);
             // the reads this forecast queued are the arena's `ahead` tickets (none when it had nothing to read or

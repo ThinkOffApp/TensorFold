@@ -32,7 +32,7 @@ pub const max = 32;
 pub const Trust = struct {
     /// Per slot: the key whose global scales it holds (those are written at a key's demand), or none.
     dressed: []usize,
-    /// The late map, a row of the GPU's slot map beyond the layers: id -> slot for the last one-row demand's experts
+    /// The late map, a row of the GPU's slot map beyond the layers: id -> slot for the last split demand's experts
     /// that were not trusted, absent for every other id.
     late: []u32,
     marked: [max]u32 = undefined,
@@ -54,7 +54,7 @@ pub const Trust = struct {
         a.free(s.dressed);
     }
 
-    /// Before a one-row demand makes `keys` resident: which of them the early pass can be believed for. `clock` is
+    /// Before a decode demand (one row, or a token and its drafted successor) makes `keys` resident: which of them the early pass can be believed for. `clock` is
     /// the arena's cache (its `steady`: resident and not published or given back since the last demand ended).
     pub fn before(s: *Trust, clock: anytype, keys: []const usize) void {
         for (keys, 0..) |key, i| {
@@ -70,16 +70,19 @@ pub const Trust = struct {
         return true;
     }
 
-    /// After that demand: the late map names the slots of its experts that were not trusted. `ids[i]` is `keys[i]`'s
-    /// id in its layer, `map` the arena's key -> slot map.
-    pub fn after(s: *Trust, map: []const i32, keys: []const usize, ids: []const u32) void {
+    /// After that demand: the late map names the slots of its experts that were not trusted. `base` is the layer's
+    /// first key (a key's id in its layer is the key less `base`), `map` the arena's key -> slot map. A key two rows
+    /// routed is named once.
+    pub fn after(s: *Trust, map: []const i32, keys: []const usize, base: usize) void {
         for (s.marked[0..s.count]) |id| s.late[id] = absent;
         s.count = 0;
-        for (keys, ids, 0..) |key, id, i| {
+        for (keys, 0..) |key, i| {
+            const id: u32 = @intCast(key - base);
             if (s.trusted[i]) {
                 s.early += 1;
                 continue;
             }
+            if (s.late[id] != absent) continue;
             s.late[id] = @intCast(map[key]);
             s.marked[s.count] = id;
             s.count += 1;
@@ -105,11 +108,11 @@ test "expert split: only an expert resident with its scales since before the las
     const map = @as([20]i32, @splat(-1)) ++ [_]i32{ 0, 1, 2 };
     // key 20: steady and dressed -> trusted; key 21: steady, never demanded in its slot -> late; key 22: not steady
     s.before(&Clock{ .steady_key = 20 }, &.{ 20, 21, 22 });
-    s.after(&map, &.{ 20, 21, 22 }, &.{ 4, 5, 6 });
+    s.after(&map, &.{ 20, 21, 22 }, 16);
     try std.testing.expectEqualSlices(u32, &.{ absent, absent, absent, absent, absent, 1, 2, absent, absent }, &late);
     try std.testing.expectEqual(1, s.early);
     // the next demand clears what it does not name
     s.before(&Clock{ .steady_key = 22 }, &.{22});
-    s.after(&map, &.{22}, &.{6});
+    s.after(&map, &.{22}, 16);
     try std.testing.expectEqualSlices(u32, &.{ absent, absent, absent, absent, absent, absent, 2, absent, absent }, &late);
 }
