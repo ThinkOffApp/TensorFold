@@ -166,6 +166,8 @@ pub fn Kernels(comptime metal: type) type {
             slot_map: Buf,
             out: Buf,
             args: ExpertsArgs,
+            /// False keeps more than 10 slots off the grouped kernel: the slots are two decode rows', not a prompt's.
+            may_group: bool,
         ) !void {
             if (args.slots <= 0 or args.n <= 0 or args.k <= 0 or args.group <= 0 or args.repeat <= 0) return error.InvalidQwen4MoeArgs;
             if (@rem(args.k, 16) != 0) return error.InvalidQwen4MoeArgs;
@@ -173,7 +175,7 @@ pub fn Kernels(comptime metal: type) type {
                 const raw = std.c.getenv("TF_QWEN4_MOE_FAST");
                 break :blk if (raw) |ptr| !std.mem.eql(u8, std.mem.span(ptr), "0") else true;
             };
-            const use_grouped = use_fast and args.keep == 0 and args.slots > 10 and args.slots <= max_group_slots and blk: {
+            const use_grouped = may_group and use_fast and args.keep == 0 and args.slots > 10 and args.slots <= max_group_slots and blk: {
                 const raw = std.c.getenv("TF_QWEN4_MOE_GROUPED");
                 break :blk if (raw) |ptr| !std.mem.eql(u8, std.mem.span(ptr), "0") else true;
             };

@@ -43,6 +43,8 @@ pub fn Kernels(comptime metal: type) type {
         pub const View = struct { buffer: metal.Buffer, offset: usize = 0, len: usize };
         device: metal.Device,
         mlx8: metal.Pipeline,
+        /// The same values for two rows a threadgroup (a decode token and the token drafted after it).
+        mlx8_r2: metal.Pipeline,
 
         pub fn load(a: std.mem.Allocator, device: metal.Device) !Self {
             const text = try source(a);
@@ -52,10 +54,14 @@ pub fn Kernels(comptime metal: type) type {
             const mlx8 = try metal.Pipeline.init(device, lib, "qwen4_mlx8_gemv_tg32", false);
             errdefer mlx8.deinit();
             if (mlx8.maxThreads() < 32 or mlx8.simdWidth() != 32) return error.Qwen4Tg32Threads;
-            return .{ .device = device, .mlx8 = mlx8 };
+            const mlx8_r2 = try metal.Pipeline.init(device, lib, "qwen4_mlx8_gemv_tg32_r2", false);
+            errdefer mlx8_r2.deinit();
+            if (mlx8_r2.maxThreads() < 32 or mlx8_r2.simdWidth() != 32) return error.Qwen4Tg32Threads;
+            return .{ .device = device, .mlx8 = mlx8, .mlx8_r2 = mlx8_r2 };
         }
 
         pub fn deinit(k: *Self) void {
+            k.mlx8_r2.deinit();
             k.mlx8.deinit();
             k.* = undefined;
         }
@@ -68,9 +74,11 @@ pub fn Kernels(comptime metal: type) type {
 
         /// Encodes the projection on qwen4_mlx8_gemv_tg32 and returns true, or returns false with nothing encoded
         /// when the kernel does not take it (the caller then encodes the maintained kernel). The buffers are
-        /// checked as the maintained encoder checks them.
-        pub fn project(k: *const Self, enc: metal.ComputeEncoder, p: wo.Params, x: View, w: View, s: View, b: View, out: View) !bool {
-            if (p.rows != 1 and !allowMultiRow()) return false;
+        /// checked as the maintained encoder checks them. `pair`: two rows are a decode token and its drafted
+        /// successor, which qwen4_mlx8_gemv_tg32_r2 takes (else two rows are a prompt's, as any other count).
+        pub fn project(k: *const Self, enc: metal.ComputeEncoder, p: wo.Params, x: View, w: View, s: View, b: View, out: View, pair: bool) !bool {
+            const two = pair and p.rows == 2;
+            if (p.rows != 1 and !two and !allowMultiRow()) return false;
             if (p.format != .mlx8 or p.group != 64 or p.scale_kind != .bf16 or @rem(p.k, 64) != 0 or @rem(p.n, 4) != 0) return false;
             if (enc.deviceId() != k.device.id) return error.WeightOnlyContext;
             const views = [_]View{ x, w, s, b, out };
@@ -78,10 +86,10 @@ pub fn Kernels(comptime metal: type) type {
             for (views, &ranges) |v, *r| r.* = try k.range(v);
             try wo.buffers(p, ranges[0], ranges[1], ranges[2], ranges[3], ranges[4]);
             for ([_]usize{ 0, 2, 3, 4 }) |i| if (ranges[i].address % 2 != 0) return false;
-            enc.setPipeline(k.mlx8);
+            enc.setPipeline(if (two) k.mlx8_r2 else k.mlx8);
             for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
             enc.setBytes(std.mem.asBytes(&p), 5);
-            enc.dispatchGroups(metal.Size.of(@as(usize, @intCast(p.n)) / 4, @intCast(p.rows), 1), metal.Size.of(32, 1, 1));
+            enc.dispatchGroups(metal.Size.of(@as(usize, @intCast(p.n)) / 4, if (two) 1 else @intCast(p.rows), 1), metal.Size.of(32, 1, 1));
             enc.barrier();
             return true;
         }

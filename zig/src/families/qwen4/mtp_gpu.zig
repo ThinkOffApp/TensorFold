@@ -190,6 +190,7 @@ pub fn Draft(comptime G: type) type {
             // reads fewer bytes a token and takes longer).
             const ahead = if (std.c.getenv("TF_QWEN4_MTP_AHEAD")) |raw| !std.mem.eql(u8, std.mem.span(raw), "0") else true;
             if (ahead) e.ahead_rows = 2;
+            if (@hasField(G, "decode_rows")) e.gpu.decode_rows = 2;
             return d;
         }
         /// The engine is drained: nothing queued reads the head's buffers.

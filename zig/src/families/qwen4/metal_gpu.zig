@@ -46,6 +46,9 @@ pub fn Gpu(comptime M: type) type {
         rope: ?M.Buffer = null,
         trace: ?@import("node_trace.zig").Sink(B) = null,
         gdn_last_only: bool = false,
+        /// 2 while a forward of two rows is a decode token and the token drafted after it (mtp_gpu.zig): such a
+        /// forward takes the kernels made for that pair. 1: two rows are a prompt's.
+        decode_rows: usize = 1,
         ple_last_only: bool = false,
         /// The expert cache's host gate (pipelined demand): the GPU signals it after a route and waits on it before
         /// the experts read their slots.
@@ -147,7 +150,7 @@ pub fn Gpu(comptime M: type) type {
             p.rows = @intCast(x.rows);
             if (y.rows != x.rows or y.width != w.params.n) return error.Qwen4ProjectionShape;
             if (tg32.bits() & 1 != 0) if (g.narrow) |*k| {
-                if (try k.project(try g.encoder(), p, try view(Tg32.View, x), raw(Tg32.View, w.weight), raw(Tg32.View, w.scales), raw(Tg32.View, w.biases), try view(Tg32.View, y))) return;
+                if (try k.project(try g.encoder(), p, try view(Tg32.View, x), raw(Tg32.View, w.weight), raw(Tg32.View, w.scales), raw(Tg32.View, w.biases), try view(Tg32.View, y), g.decode_rows == 2)) return;
             };
             try g.projection.?.encode(try g.encoder(), p, try view(Projection.View, x), raw(Projection.View, w.weight), raw(Projection.View, w.scales), raw(Projection.View, w.biases), try view(Projection.View, y));
         }
@@ -328,7 +331,7 @@ pub fn Gpu(comptime M: type) type {
             const slots = out.rows;
             if (x.kind != .bf16 or out.kind != .bf16 or x.width != pool.k or out.width != pool.n or repeat == 0 or x.rows * repeat < slots or try ids.bytes() < slots * 4) return error.Qwen4RoutedShape;
             const args: @import("metal_moe.zig").ExpertsArgs = .{ .slots = @intCast(slots), .n = @intCast(pool.n), .k = @intCast(pool.k), .group = 64, .repeat = @intCast(repeat), .use_map = 1, .use_gs_buf = 1, .keep = @intFromBool(keep), .w_stride_bytes = pool.w_stride, .s_stride_bytes = pool.s_stride };
-            try g.experts.?.encodeExperts(try g.encoder(), .{ .buffer = x.buffer, .offset = x.offset }, .{ .buffer = pool.weight, .offset = pool.w_offset }, .{ .buffer = pool.scales, .offset = pool.s_offset }, .{ .buffer = pool.globals }, .{ .buffer = ids.buffer, .offset = ids.offset }, .{ .buffer = slot_map, .offset = map_offset }, .{ .buffer = out.buffer, .offset = out.offset }, args);
+            try g.experts.?.encodeExperts(try g.encoder(), .{ .buffer = x.buffer, .offset = x.offset }, .{ .buffer = pool.weight, .offset = pool.w_offset }, .{ .buffer = pool.scales, .offset = pool.s_offset }, .{ .buffer = pool.globals }, .{ .buffer = ids.buffer, .offset = ids.offset }, .{ .buffer = slot_map, .offset = map_offset }, .{ .buffer = out.buffer, .offset = out.offset }, args, g.decode_rows != 2 or slots > 2 * (g.c.top_k + 1));
         }
         /// out = bf16(fma chain over the topk expert slots, then the shared expert already in `out`).
         pub fn moeCombineShared(g: *Self, ys: Tensor, weight: Tensor, out: Tensor, topk: usize) !void {
