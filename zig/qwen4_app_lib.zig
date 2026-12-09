@@ -225,6 +225,8 @@ pub const Session = struct {
     /// its rows are read again one a forward, and both rows' logits are compared bit for bit. The reply is decoded
     /// from the one-row forwards. Pairs checked, and those whose first / second row was identical, over the session.
     draft_check: ?[3]u64 = null,
+    /// Which of the head's guesses get a second row (TF_QWEN4_MTP_MIN_P), and how likely each is to land.
+    gate: F.mtp_gate.Gate = .{},
 };
 
 fn setError(stats: *Stats, err: anyerror) void {
@@ -326,6 +328,7 @@ fn openSession(dir: []const u8, context: usize, stats: *Stats) !*Session {
         // A checkpoint without the head, or one this build cannot place, decodes a token a forward as without the switch.
         if (Draft.open(a, s.e)) |d| {
             s.draft = d;
+            s.gate = F.mtp_gate.Gate.fromEnv();
             if (std.c.getenv("TF_QWEN4_MTP_CHECK")) |raw| if (!std.mem.eql(u8, std.mem.span(raw), "0")) {
                 s.draft_check = .{ 0, 0, 0 };
             };
@@ -539,10 +542,10 @@ const DecodeTally = struct {
     head_seconds: f64 = 0,
     guesses: u32 = 0,
 
-    fn pass(t: *DecodeTally, two: bool, head: f64, forward: f64) void {
+    fn pass(t: *DecodeTally, two: bool, guessed: bool, head: f64, forward: f64) void {
         t.count[@intFromBool(two)] += 1;
         t.seconds[@intFromBool(two)] += forward;
-        if (two) {
+        if (guessed) {
             t.head_seconds += head;
             t.guesses += 1;
         }
@@ -553,7 +556,7 @@ const DecodeTally = struct {
     fn print(t: *const DecodeTally, s: *Session, fed: usize, stats: *const Stats) void {
         const after = PrefillSnap.capture(s.e, &s.commands);
         const passes = t.count[0] + t.count[1];
-        std.debug.print("\nQWEN4_DECODE fed={d} passes={d} tokens_per_pass={d:.3} one_row={d} two_row={d} accepted={d} landed={d:.4} ms_one_row={d:.2} ms_two_row={d:.2} ms_head={d:.2} tok_s={d:.2} experts_per_token={d:.2} expert_reads_per_token={d:.2} read_mb_per_token={d:.2} gpu_ms_per_pass={d:.2} demand_ms_per_pass={d:.2} read_ms_per_pass={d:.2} wasted_per_token={d:.2}\n", .{
+        std.debug.print("\nQWEN4_DECODE fed={d} passes={d} tokens_per_pass={d:.3} one_row={d} two_row={d} accepted={d} landed={d:.4} ms_one_row={d:.2} ms_two_row={d:.2} ms_head={d:.2} guesses={d} tok_s={d:.2} experts_per_token={d:.2} expert_reads_per_token={d:.2} read_mb_per_token={d:.2} gpu_ms_per_pass={d:.2} demand_ms_per_pass={d:.2} read_ms_per_pass={d:.2} wasted_per_token={d:.2}\n", .{
             fed,
             passes,
             per(@floatFromInt(fed), passes),
@@ -564,6 +567,7 @@ const DecodeTally = struct {
             per(t.seconds[0] * 1e3, t.count[0]),
             per(t.seconds[1] * 1e3, t.count[1]),
             per(t.head_seconds * 1e3, t.guesses),
+            t.guesses,
             stats.decode_tokens_per_second,
             per(@floatFromInt(after.unique -| t.before.unique), fed),
             per(@floatFromInt(after.misses -| t.before.misses), fed),
@@ -577,6 +581,15 @@ const DecodeTally = struct {
         });
     }
 };
+
+/// TF_QWEN4_DECODE_LOG at close: the session's drafts by the head's probability tenth with how many landed (the
+/// table `landing` of mtp_gate.zig is such a run's), how many guesses were not drafted, and the gate's pass times.
+fn calibration(s: *const Session) void {
+    const g = &s.gate;
+    std.debug.print("QWEN4_MTP_CALIB min_p={d:.3} fixed={d} guesses={d} not_drafted={d} ms_one_row={d:.2} ms_two_row={d:.2} ms_head={d:.2}", .{ g.least(), @intFromBool(g.fixed != null), g.guesses, g.skipped, g.one.v * 1e3, g.two.v * 1e3, g.head.v * 1e3 });
+    for (g.drafted, g.landed, 0..) |n, hit, i| std.debug.print(" p{d}={d}/{d}", .{ i, hit, n });
+    std.debug.print("\n", .{});
+}
 
 /// TF_QWEN4_MTP_CHECK: the stream has just read `tokens` as one two-row forward (not kept yet). Drops both rows,
 /// reads them again one a forward and compares each row's logits with the pair's, bit for bit. Leaves the first
@@ -706,6 +719,8 @@ fn chatTurn(s: *Session, role: []const u8, text: []const u8, max_new: usize, tem
     var pair: ?[2]u32 = null;
     // Rows of that pair the stream has kept already (TF_QWEN4_MTP_CHECK reads the pair as two forwards, else 0).
     var pair_kept: usize = 0;
+    // The head's probability for that pair's drafted token.
+    var pair_p: f32 = 0;
     if (s.draft != null) s.slot.state.bank() catch |err| {
         resetStream(s) catch {};
         return err;
@@ -769,18 +784,27 @@ fn chatTurn(s: *Session, role: []const u8, text: []const u8, max_new: usize, tem
                 if (kept == 2) {
                     // The second row read this very token: its logits are the next token's, no forward needed.
                     logits = @ptrCast(@alignCast(s.slot.last.contents()));
+                    s.gate.land(pair_p);
                     stats.accepted += 1;
                     fed_decode += 1;
                     continue;
                 }
             }
             // No draft behind the reply's last token: its second row could only be dropped.
-            const t_head = if (tally.on) now() else 0;
-            const guess: ?u32 = if (s.last_ids.items.len + 1 >= max_new) null else d.guess(token) catch |err| {
+            const t_head = now();
+            const guessed: ?F.mtp_gpu.Guess = if (s.last_ids.items.len + 1 >= max_new or !s.gate.ask()) null else d.guess(token) catch |err| {
                 resetStream(s) catch {};
                 return err;
             };
-            const t_pass = if (tally.on) now() else 0;
+            // A guess that is not likely enough to land for what its row costs is not drafted (mtp_gate.zig).
+            var guess: ?u32 = null;
+            if (guessed) |g| {
+                // the drafted row's experts are read ahead by the chance that the row is kept
+                if (s.e.weights.expert_cache) |ec| ec.second_chance = @intFromFloat(@round(s.gate.chance(g.p) * 100));
+                pair_p = g.p;
+                if (s.gate.draft(g.p)) guess = g.token;
+            }
+            const t_pass = now();
             s.e.streams_tap.?.rows = 0;
             if (guess) |g| {
                 s.e.forward(&.{.{ .state = &s.slot.state, .tokens = &.{ token, g } }}, Draft.First{ .to = d.first, .len = vocab * 2 }, &p) catch |err| {
@@ -813,7 +837,9 @@ fn chatTurn(s: *Session, role: []const u8, text: []const u8, max_new: usize, tem
                 try d.took(&.{token});
                 logits = @ptrCast(@alignCast(s.slot.last.contents()));
             }
-            if (tally.on) tally.pass(guess != null, t_pass - t_head, now() - t_pass);
+            const t_end = now();
+            s.gate.passed(guess != null, if (guessed != null) t_pass - t_head else null, t_end - t_pass);
+            if (tally.on) tally.pass(guess != null, guessed != null, t_pass - t_head, t_end - t_pass);
             stats.passes += 1;
             fed_decode += 1;
             continue;
@@ -834,7 +860,7 @@ fn chatTurn(s: *Session, role: []const u8, text: []const u8, max_new: usize, tem
         };
         try s.b.drain();
         if (s.mtp) |m| m.fed(tapped(s), &.{token});
-        if (tally.on) tally.pass(false, 0, now() - t_pass);
+        if (tally.on) tally.pass(false, false, 0, now() - t_pass);
         fed_decode += 1;
     }
     if (s.draft) |d| {
@@ -1008,6 +1034,7 @@ pub export fn tf_qwen4_close(s: *Session) void {
         m.close();
     }
     if (s.draft) |d| {
+        if (decodeLog()) calibration(s);
         // nothing queued may still read the head's buffers
         s.b.drain() catch {};
         d.close();

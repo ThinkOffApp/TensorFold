@@ -41,6 +41,9 @@ pub const Counts = struct {
     pairs: u64 = 0,
 };
 
+/// The head's best token for a position and the probability its own softmax gives that token.
+pub const Guess = struct { token: u32, p: f32 };
+
 pub fn Draft(comptime G: type) type {
     const B = G.Storage;
     const Engine = @import("engine.zig").Engine(G);
@@ -282,8 +285,8 @@ pub fn Draft(comptime G: type) type {
             }
         }
         /// `next` is the token the main model reads after everything it kept: the head's guess for the token after
-        /// `next`, or null when it has none to give.
-        pub fn guess(d: *Self, next: u32) !?u32 {
+        /// `next` and how sure it is, or null when it has none to give.
+        pub fn guess(d: *Self, next: u32) !?Guess {
             if (d.lost or d.waiting_len == 0) return null;
             const wide = d.e.c.wide();
             var rows: [waiting_rows][]const u16 = undefined;
@@ -416,7 +419,7 @@ pub fn Draft(comptime G: type) type {
         /// Head rows for the main positions [pos, pos + rows.len): `rows[i]` is a position's streams and `nexts[i]`
         /// the token after it. Every row's keys and values enter the cache; with `want`, the last row goes on
         /// through the feed-forward to the output head and its best token is returned (the device is then drained).
-        fn run(d: *Self, rows: []const []const u16, nexts: []const u32, want: bool) !?u32 {
+        fn run(d: *Self, rows: []const []const u16, nexts: []const u32, want: bool) !?Guess {
             const e = d.e;
             const c = &e.c;
             const n = rows.len;
@@ -456,8 +459,14 @@ pub fn Draft(comptime G: type) type {
                     best = @intCast(i);
                 }
             }
+            // its probability: the softmax's greatest term (terms under e^-24 of it are left out: under 1e-5 in all)
+            var sum: f32 = 0;
+            for (words[0..c.vocab]) |word| {
+                const v = math.bf16(word) - bv;
+                if (v > -24) sum += @exp(v);
+            }
             d.counts.guesses += 1;
-            return best;
+            return .{ .token = best, .p = if (sum > 0) 1 / sum else 0 };
         }
         fn now() u64 {
             var t: std.c.timespec = undefined;
