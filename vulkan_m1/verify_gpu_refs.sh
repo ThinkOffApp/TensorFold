@@ -12,7 +12,7 @@ T3='[{"role":"user","content":"What is the capital of Finland? Answer in one sho
 
 OUT=$(adb -s "$SERIAL" shell "
 echo \"START_THERMAL: \$(dumpsys thermalservice | grep 'Thermal Status:' | head -n1)\"
-LD_LIBRARY_PATH=/data/local/tmp TF_VK_Q4=0 TF_VK_LOGITS_SHA=1 TF_VK_CHAT_MAX_TOKENS=16 /data/local/tmp/fold8-vk-chat \"$M\" '$T1' '$T2' '$T3'
+LD_LIBRARY_PATH=/data/local/tmp TF_VK_Q4=0 TF_VK_MTP=0 TF_VK_LOGITS_SHA=1 TF_VK_CHAT_MAX_TOKENS=16 /data/local/tmp/fold8-vk-chat \"$M\" '$T1' '$T2' '$T3'
 echo \"END_THERMAL: \$(dumpsys thermalservice | grep 'Thermal Status:' | head -n1)\"
 " 2>&1)
 printf "%s\n" "$OUT"
