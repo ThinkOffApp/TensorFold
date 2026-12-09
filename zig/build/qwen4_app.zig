@@ -31,6 +31,15 @@ pub fn steps(b: *std.Build, draft_ids: *std.Build.Module) void {
     if (ios_lib == null) step.dependOn(&b.addFail("qwen4-app-lib needs -Dios-zig-lib=DIR from tools/ios/zig_lib_ios.sh").step);
     step.dependOn(&b.addInstallArtifact(lib, .{ .dest_dir = .{ .override = .{ .custom = "ios" } } }).step);
     step.dependOn(&b.addInstallFileWithDir(b.path("tools/ios/tfqwen4.h"), .{ .custom = "ios" }, "tfqwen4.h").step);
+    // The same library for the iOS Simulator on an Apple Silicon Mac (zig-out/ios-sim), to run the app without a phone.
+    const sim = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .ios, .abi = .simulator, .os_version_min = .{ .semver = .{ .major = 17, .minor = 0, .patch = 0 } } });
+    const sim_lib = b.addLibrary(.{ .name = "tfqwen4", .linkage = .static, .root_module = engine(b, sim, .fast, draft_ids, "zig/qwen4_app_lib.zig", true) });
+    sim_lib.bundle_compiler_rt = true;
+    if (ios_lib) |dir| sim_lib.zig_lib_dir = .{ .cwd_relative = dir };
+    const sim_step = b.step("qwen4-app-lib-sim", "libtfqwen4.a for the aarch64 iOS Simulator, into ios-sim (needs -Dios-zig-lib)");
+    if (ios_lib == null) sim_step.dependOn(&b.addFail("qwen4-app-lib-sim needs -Dios-zig-lib=DIR from tools/ios/zig_lib_ios.sh").step);
+    sim_step.dependOn(&b.addInstallArtifact(sim_lib, .{ .dest_dir = .{ .override = .{ .custom = "ios-sim" } } }).step);
+    sim_step.dependOn(&b.addInstallFileWithDir(b.path("tools/ios/tfqwen4.h"), .{ .custom = "ios-sim" }, "tfqwen4.h").step);
     const app = engine(b, b.graph.host, .fast, draft_ids, "zig/qwen4_app_lib.zig", false);
     const check_root = b.createModule(.{ .root_source_file = b.path("zig/qwen4_app_check.zig"), .target = b.graph.host, .optimize = .fast, .link_libc = true, .imports = &.{.{ .name = "app", .module = app }} });
     const exe = b.addExecutable(.{ .name = "qwen4-app-check", .root_module = check_root });

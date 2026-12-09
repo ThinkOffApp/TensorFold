@@ -82,6 +82,14 @@ fn argmax(logits: []const u16) u32 {
     return @intCast(best);
 }
 
+/// The memory the engine may plan with. The iOS Simulator's Metal device reports no working set size at all, so
+/// there the plan gets 8 GiB, about what a phone gives; on a phone and a Mac it is what the device reports.
+fn roomOn(device: M.Device) u64 {
+    const most = device.maxWorkingSet();
+    if (most == 0 and @import("builtin").abi == .simulator) return @as(u64, 8) << 30;
+    return most -| device.allocated();
+}
+
 fn run(dir: []const u8, prompt: []const u32, out: []u32, context: usize, stats: *Stats) !void {
     const a = split.allocator;
     var threaded: std.Io.Threaded = .init_single_threaded;
@@ -97,7 +105,7 @@ fn run(dir: []const u8, prompt: []const u32, out: []u32, context: usize, stats: 
     defer commands.deinit() catch {};
     var b: B = .{ .device = device, .queue = queue, .commands = &commands };
     var p: F.Problem = .{};
-    const budget = device.maxWorkingSet() -| device.allocated();
+    const budget = roomOn(device);
     const e = E.open(a, io, dir, &b, .{ .capacity = context, .window = 16, .streams = 1, .budget = budget, .lean = true }, &p, Loader{}) catch |err| {
         if (p.name().len > 0) std.log.err("qwen4 open refused {s}", .{p.name()});
         return err;
@@ -289,7 +297,7 @@ fn openSession(dir: []const u8, context: usize, stats: *Stats) !*Session {
     errdefer s.commands.deinit() catch {};
     s.b = .{ .device = s.device, .queue = s.queue, .commands = &s.commands };
     var p: F.Problem = .{};
-    const budget = s.device.maxWorkingSet() -| s.device.allocated();
+    const budget = roomOn(s.device);
     s.e = E.open(a, io, dir, &s.b, .{ .capacity = context, .window = 16, .streams = 1, .budget = budget, .lean = true }, &p, Loader{}) catch |err| {
         if (p.name().len > 0) std.log.err("qwen4 open refused {s}", .{p.name()});
         return err;
