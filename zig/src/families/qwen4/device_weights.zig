@@ -58,13 +58,15 @@ pub fn Placed(comptime B: type) type {
         q8_file: bool = false,
         q8_store: ?rf.Store = null,
         q8_stale: bool = false,
+        /// TF_QWEN4_RESIDENT_Q8_MAP=0: the file is read into placed buffers (counted), not mapped.
+        q8_copy: bool = false,
         pub const wraps = @hasDecl(B, "wrap");
         fn cacheBudget() !?u64 {
             if (comptime !cacheable) return null;
             return @import("expert_cache.zig").budget();
         }
         pub fn measure(a: std.mem.Allocator, reader: *Reader, c: *const cfg.Config, problem: *cfg.Problem) !u64 {
-            var out: Self = .{ .a = a, .storage = .init(a), .backend = undefined, .reader = reader, .c = c, .cache_budget = try cacheBudget(), .q8_file = wraps and rf.configured() };
+            var out: Self = .{ .a = a, .storage = .init(a), .backend = undefined, .reader = reader, .c = c, .cache_budget = try cacheBudget(), .q8_file = wraps and rf.configured(), .q8_copy = rf.copies() };
             defer out.storage.deinit();
             try out.addBytes(4);
             try schema.walk(c, reader.namespace, &out, problem);
@@ -72,7 +74,7 @@ pub fn Placed(comptime B: type) type {
             return out.bytes;
         }
         pub fn open(a: std.mem.Allocator, backend: *B, reader: *Reader, c: *const cfg.Config, budget: u64, problem: *cfg.Problem) !Self {
-            var out: Self = .{ .a = a, .storage = .init(a), .backend = backend, .reader = reader, .c = c, .cache_budget = try cacheBudget(), .q8_file = wraps and rf.configured() };
+            var out: Self = .{ .a = a, .storage = .init(a), .backend = backend, .reader = reader, .c = c, .cache_budget = try cacheBudget(), .q8_file = wraps and rf.configured(), .q8_copy = rf.copies() };
             errdefer out.drop();
             if (out.q8_file) {
                 const dir = std.fs.path.dirname(reader.checkpoint.files.items[0].path) orelse ".";
@@ -102,7 +104,7 @@ pub fn Placed(comptime B: type) type {
                 try store.finish();
                 mapped = store.mapped;
             }
-            if (out.q8_matrices > 0) std.debug.print("QWEN4_RESIDENT_Q8 matrices={d} q8_mb={d:.1} placed_mb={d:.1} mapped_mb={d:.1} file={s}\n", .{ out.q8_matrices, @as(f64, @floatFromInt(out.q8_bytes)) / (1 << 20), @as(f64, @floatFromInt(out.bytes)) / (1 << 20), @as(f64, @floatFromInt(mapped)) / (1 << 20), if (!out.q8_file) "off" else if (wrote) "written" else "read" });
+            if (out.q8_matrices > 0) std.debug.print("QWEN4_RESIDENT_Q8 matrices={d} q8_mb={d:.1} placed_mb={d:.1} mapped_mb={d:.1} file={s}\n", .{ out.q8_matrices, @as(f64, @floatFromInt(out.q8_bytes)) / (1 << 20), @as(f64, @floatFromInt(out.bytes)) / (1 << 20), @as(f64, @floatFromInt(mapped)) / (1 << 20), if (!out.q8_file) "off" else if (wrote) "written" else if (out.q8_copy) "copied" else "read" });
             return out;
         }
         fn layerPool(self: *Self, layer: usize, projection: []const u8) !*Pool {
@@ -264,7 +266,12 @@ pub fn Placed(comptime B: type) type {
             h.update(t.bytes[0..edge]);
             h.update(t.bytes[t.bytes.len - edge ..]);
             const check = h.final();
-            const store = if (self.q8_store) |*s| s else return; // measure(): nothing is counted
+            if (self.dry and self.q8_copy) {
+                try self.addBytes(count);
+                try self.addBytes(groups * 2);
+                try self.addBytes(groups * 2);
+            }
+            const store = if (self.q8_store) |*s| s else return; // measure(): no file is opened
             const found = store.find(name, check);
             if (self.dry) {
                 if (found == null) self.q8_stale = true;
@@ -283,6 +290,11 @@ pub fn Placed(comptime B: type) type {
             if (e.parts[0].len != count or e.parts[1].len != groups * 2 or e.parts[2].len != groups * 2) return error.Qwen4ResidentFile;
             var buffers: [rf.parts]B.Buffer = undefined;
             for (&buffers, e.parts) |*buffer, part| {
+                if (self.q8_copy) {
+                    buffer.* = try self.allocate(@intCast(part.len));
+                    try store.readPart(part, buffer.contents()[0..@intCast(part.len)]);
+                    continue;
+                }
                 buffer.* = try self.backend.wrap(try store.map(part));
                 errdefer self.backend.release(buffer.*);
                 try self.allocations.append(self.a, buffer.*);

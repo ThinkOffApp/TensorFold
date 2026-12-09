@@ -3,6 +3,9 @@
 //! drop and are not counted in the process's footprint, so on a phone the memory they held is free for the expert
 //! cache. The first load quantizes as before and writes the file; later loads map it and quantize nothing.
 //! Value `1`: `file_name` beside the checkpoint. Any other value: that path.
+//! TF_QWEN4_RESIDENT_Q8_MAP=0: the file is only where the matrices are loaded from; the device gets its own copy of
+//! each, as without the file. A load then quantizes nothing and holds no source tensor, and the copies are the
+//! process's own pages, which the system cannot drop under memory pressure as it can drop mapped file pages.
 //!
 //! Layout: one header page, then every part of every matrix at a `page` boundary (a no-copy device buffer needs
 //! whole pages), then the table. A matrix is found by its name and a check over its shape and the edges of its
@@ -30,6 +33,11 @@ pub fn path(a: std.mem.Allocator, dir: []const u8) !?[:0]u8 {
 pub fn configured() bool {
     const raw = std.mem.span(std.c.getenv("TF_QWEN4_RESIDENT_Q8_FILE") orelse return false);
     return raw.len != 0 and !std.mem.eql(u8, raw, "0");
+}
+
+pub fn copies() bool {
+    const raw = std.mem.span(std.c.getenv("TF_QWEN4_RESIDENT_Q8_MAP") orelse return false);
+    return std.mem.eql(u8, raw, "0");
 }
 
 pub const Store = struct {
@@ -109,6 +117,11 @@ pub const Store = struct {
         try s.maps.append(s.a, m);
         s.mapped += m.len;
         return m;
+    }
+    /// One part's bytes, read into `out` (the caller's own memory: nothing stays mapped).
+    pub fn readPart(s: *Store, r: Region, out: []u8) !void {
+        if (out.len != r.len) return error.Qwen4ResidentFile;
+        try get(s.fd, out, r.offset);
     }
     /// Write mode: the table and the header, then the file takes its name. A load that stops before this leaves
     /// only the temporary file, which the next load overwrites.
@@ -193,6 +206,10 @@ test "a written file is read back part for part, and another checkpoint's check 
         try t.expectEqual(@as(u64, codes.len), e.parts[2].len);
         try t.expectEqualSlices(u8, codes, (try s.map(e.parts[2]))[0..codes.len]);
         try t.expectEqualSlices(u8, &scales, (try s.map(e.parts[1]))[0..scales.len]);
+        var back: [5]u8 = undefined;
+        try s.readPart(e.parts[0], &back);
+        try t.expectEqualSlices(u8, &biases, &back);
+        try t.expectError(error.Qwen4ResidentFile, s.readPart(e.parts[1], &back));
         try t.expectError(error.Qwen4ResidentFile, s.add("c.weight", 1, .{ codes, &scales, &biases }));
         // A stale file is started over, and is then in write mode.
         var again = try Store.open(t.allocator, try t.allocator.dupeSentinel(u8, name, 0));
