@@ -26,6 +26,9 @@ pub fn Ops(comptime G: type) type {
         head_rows: ?[]const usize = null,
         /// Where the readout boundary copies the residual it norms (every row's streams after the last layer).
         streams_tap: ?*@import("streams_tap.zig").Tap(B) = null,
+        /// A forward of up to this many rows reads the next layer's predicted experts ahead, as a decode token does
+        /// (more rows are a prompt: expert_forecast.zig, prefillFromEnv).
+        ahead_rows: usize = 1,
         /// Decode fusions (Metal, no trace): a writeback whose branch and injection the next boundary's norm applies
         /// in its own dispatch, and a boundary's activated down / inject outputs made with the down projection.
         pending_wb: ?struct { h: Tensor, branch: Tensor, injection: Tensor } = null,
@@ -521,7 +524,7 @@ pub fn Ops(comptime G: type) type {
             const next: ?Model.Routed = if (comptime cached) blk: {
                 const ec = pools.cache orelse break :blk null;
                 if (!ec.forecasting() or layer + 1 >= o.model.layers.len) break :blk null;
-                if (rows > 1 and !@import("expert_forecast.zig").prefillFromEnv()) break :blk null;
+                if (rows > o.ahead_rows and !@import("expert_forecast.zig").prefillFromEnv()) break :blk null;
                 const nr = o.model.layers[layer + 1].routed orelse break :blk null;
                 break :blk if (nr.pools != null and nr.pools.?.cache == pools.cache) nr else null;
             } else null;
@@ -790,17 +793,17 @@ pub fn Ops(comptime G: type) type {
         fn bf16(h: u16) f32 {
             return @bitCast(@as(u32, h) << 16);
         }
-        fn bf16Round(v: f32) f32 {
+        pub fn bf16Round(v: f32) f32 {
             const u: u32 = @bitCast(v);
             if (std.math.isNan(v)) return v;
             const rounded = (u + 0x7fff + ((u >> 16) & 1)) & 0xffff0000;
             return @bitCast(rounded);
         }
-        fn sigmoid(v: f32) f32 {
+        pub fn sigmoid(v: f32) f32 {
             return 1.0 / (1.0 + @exp(-v));
         }
         /// Top-k by repeated max (lower id on ties), then exp(v - top) over the picks, normalized, each rounded to bf16.
-        fn route(logits: []const f32, picks: []u32, w: []f32) void {
+        pub fn route(logits: []const f32, picks: []u32, w: []f32) void {
             var taken: [1024]bool = @splat(false);
             var ex: [16]f32 = undefined;
             var top: f32 = 0;

@@ -39,6 +39,9 @@ pub fn Engine(comptime G: type) type {
         failed: std.atomic.Value(bool) = .init(false),
         /// Null unless `tapStreams` was called: where every forward copies its rows' residual streams.
         streams_tap: ?StreamsTap = null,
+        /// Rows up to which a forward reads the next layer's experts ahead (gpu_ops.zig); 2 while a drafted second
+        /// token rides with every decode token (mtp_gpu.zig).
+        ahead_rows: usize = 1,
         pub fn open(a: std.mem.Allocator, io: std.Io, dir: []const u8, b: *B, o: admission.Options, p: *cfg.Problem, loader: anytype) !*Self {
             // A supplied backend may not transfer pending work into a new engine's cold teardown path.
             try b.drain();
@@ -200,6 +203,7 @@ pub fn Engine(comptime G: type) type {
             try batch.begin();
             var ops: @import("gpu_ops.zig").Ops(G) = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace, .retain_limit = e.retain_limit };
             if (e.streams_tap) |*t| ops.streams_tap = t;
+            ops.ahead_rows = e.ahead_rows;
             // NoDraw reads only each segment's last row, so the head skips the rest (a prefill window's other rows).
             var last_rows: [64]usize = undefined;
             if (@TypeOf(after) == NoDraw and e.trace == null and items.len <= last_rows.len) {
