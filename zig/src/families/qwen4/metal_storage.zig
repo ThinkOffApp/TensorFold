@@ -54,6 +54,11 @@ pub fn Backend(comptime metal: type) type {
             @memcpy(buffer.contents()[0..bytes.len], bytes);
             return buffer;
         }
+        /// A buffer over caller memory (whole pages of a mapped file) with no copy; the memory outlives the buffer.
+        pub fn wrap(self: *Self, bytes: []u8) !Buffer {
+            try self.check();
+            return self.device.bufferNoCopy(bytes.ptr, bytes.len, metal.ResourceOptions.shared);
+        }
         /// Load-time placement straight into a shared buffer that no queued work reads yet.
         pub fn fill(self: *Self, to: Buffer, offset: usize, bytes: []const u8) !void {
             try self.span(to, offset, bytes.len);

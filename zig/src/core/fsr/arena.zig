@@ -125,6 +125,11 @@ pub fn ArenaOf(comptime Reader: type, comptime component_count: usize) type {
         }
         /// Reads the worker takes at once (the reader's `ahead_batch`, else 1).
         const ahead_batch: usize = if (hasDecl("ahead_batch")) Reader.ahead_batch else 1;
+        /// A reader may size the batch at run time with `aheadBatch()` (at most `ahead_batch`).
+        fn aheadBatch() usize {
+            if (comptime hasDecl("aheadBatch")) return std.math.clamp(Reader.aheadBatch(), 1, ahead_batch);
+            return ahead_batch;
+        }
 
         /// The thread: sleeps until a forecast (`busy`), makes its reads, reports idle; ends at `quit`. A reader may
         /// declare `aheadStarted` (the thread's entry), `aheadIssued` (the owner, before it wakes the thread) and
@@ -145,11 +150,12 @@ pub fn ArenaOf(comptime Reader: type, comptime component_count: usize) type {
         }
 
         fn readAhead(s: *Self) void {
+            const batch = aheadBatch();
             while (true) {
-                const i = s.next.fetchAdd(ahead_batch, .acq_rel);
+                const i = s.next.fetchAdd(batch, .acq_rel);
                 if (i >= s.ahead_count) return;
                 if (comptime hasDecl("aheadTook")) s.ahead_source.aheadTook();
-                const end = @min(i + ahead_batch, s.ahead_count);
+                const end = @min(i + batch, s.ahead_count);
                 const jobs = s.ahead[i..end];
                 reader.batchOf(component_count, s.ahead_source, jobs, s.experts, s.strides, s.slabs, s.ahead_sizes, &s.ahead_io) catch |err| {
                     for (jobs) |*job| job.failure = err;
