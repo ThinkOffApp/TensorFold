@@ -53,6 +53,7 @@ pub fn Placed(comptime B: type) type {
         dry: bool = true,
         q8_bytes: u64 = 0,
         q8_matrices: usize = 0,
+        q4_matrices: usize = 0,
         /// TF_QWEN4_RESIDENT_Q8_FILE on a backend that can wrap mapped pages: the 8-bit matrices are not placed
         /// bytes (resident_file.zig), so they are not counted either.
         q8_file: bool = false,
@@ -78,7 +79,7 @@ pub fn Placed(comptime B: type) type {
             errdefer out.drop();
             if (out.q8_file) {
                 const dir = std.fs.path.dirname(reader.checkpoint.files.items[0].path) orelse ".";
-                out.q8_store = try rf.Store.open(a, (try rf.path(a, dir)).?);
+                out.q8_store = try rf.Store.open(a, (try rf.path(a, dir, residentBits("") == 4)).?);
             }
             // The whole path is counted before the first device allocation, including widened scalar vectors.
             try out.addBytes(4);
@@ -104,7 +105,7 @@ pub fn Placed(comptime B: type) type {
                 try store.finish();
                 mapped = store.mapped;
             }
-            if (out.q8_matrices > 0) std.debug.print("QWEN4_RESIDENT_Q8 matrices={d} q8_mb={d:.1} placed_mb={d:.1} mapped_mb={d:.1} file={s}\n", .{ out.q8_matrices, @as(f64, @floatFromInt(out.q8_bytes)) / (1 << 20), @as(f64, @floatFromInt(out.bytes)) / (1 << 20), @as(f64, @floatFromInt(mapped)) / (1 << 20), if (!out.q8_file) "off" else if (wrote) "written" else if (out.q8_copy) "copied" else "read" });
+            if (out.q8_matrices > 0) std.debug.print("QWEN4_RESIDENT_Q8 matrices={d} four_bit={d} q8_mb={d:.1} placed_mb={d:.1} mapped_mb={d:.1} file={s}\n", .{ out.q8_matrices, out.q4_matrices, @as(f64, @floatFromInt(out.q8_bytes)) / (1 << 20), @as(f64, @floatFromInt(out.bytes)) / (1 << 20), @as(f64, @floatFromInt(mapped)) / (1 << 20), if (!out.q8_file) "off" else if (wrote) "written" else if (out.q8_copy) "copied" else "read" });
             return out;
         }
         fn layerPool(self: *Self, layer: usize, projection: []const u8) !*Pool {
@@ -181,6 +182,18 @@ pub fn Placed(comptime B: type) type {
             const v = std.c.getenv("TF_QWEN4_RESIDENT_Q8") orelse return false;
             return std.mem.eql(u8, std.mem.span(v), "1");
         }
+        /// TF_QWEN4_RESIDENT_Q4=1 (opt-in, with TF_QWEN4_RESIDENT_Q8=1): the same matrices as 4-bit codes (the mlx4
+        /// layout, 15 steps between a group's least and greatest weight), half the bytes of the 8-bit ones.
+        /// TF_QWEN4_RESIDENT_Q4_KEEP8 names the exceptions: a comma-separated list, a matrix whose name contains
+        /// one of the entries stays 8-bit. Not bit-exact with the 8-bit matrices.
+        fn residentBits(name: []const u8) u8 {
+            const v = std.c.getenv("TF_QWEN4_RESIDENT_Q4") orelse return 8;
+            if (!std.mem.eql(u8, std.mem.span(v), "1")) return 8;
+            const keep = std.mem.span(std.c.getenv("TF_QWEN4_RESIDENT_Q4_KEEP8") orelse return 4);
+            var it = std.mem.tokenizeScalar(u8, keep, ',');
+            while (it.next()) |part| if (std.mem.indexOf(u8, name, part) != null) return 8;
+            return 4;
+        }
         const q8_group = 64;
         const q8_min_weights = 1 << 20;
         fn q8Eligible(name: []const u8, want: schema.Want) bool {
@@ -199,7 +212,13 @@ pub fn Placed(comptime B: type) type {
         }
         /// One row-major BF16 matrix to codes, scales and biases (group-major per row, as the mlx8 kernels read).
         pub fn quantizeQ8(src: []const u8, codes: []u8, scales: []u16, biases: []u16) void {
-            const groups = codes.len / q8_group;
+            quantize(8, src, codes, scales, biases);
+        }
+        /// The same with `bits` per code (8, or 4: two codes a byte, the first in the low half, the mlx4 layout).
+        pub fn quantize(bits: u8, src: []const u8, codes: []u8, scales: []u16, biases: []u16) void {
+            const groups = scales.len;
+            const top: f32 = if (bits == 4) 15 else 255;
+            if (bits == 4) @memset(codes, 0);
             for (0..groups) |g| {
                 const w = src[g * q8_group * 2 ..][0 .. q8_group * 2];
                 var lo: f32 = std.math.inf(f32);
@@ -212,14 +231,16 @@ pub fn Placed(comptime B: type) type {
                 // The codes are fit to the stored (BF16-rounded) bias and scale the kernel will read.
                 const bias_bits = bf16Bits(lo);
                 const bias = fromBf16(bias_bits);
-                const scale_bits = bf16Bits(@max(hi - bias, 0) / 255.0);
+                const scale_bits = bf16Bits(@max(hi - bias, 0) / top);
                 const scale = fromBf16(scale_bits);
                 scales[g] = scale_bits;
                 biases[g] = bias_bits;
                 for (0..q8_group) |i| {
                     const v = fromBf16(std.mem.readInt(u16, w[2 * i ..][0..2], .little));
                     const q = if (scale > 0) @round((v - bias) / scale) else 0;
-                    codes[g * q8_group + i] = @intFromFloat(std.math.clamp(q, 0, 255));
+                    const code: u8 = @intFromFloat(std.math.clamp(q, 0, top));
+                    const at = g * q8_group + i;
+                    if (bits == 4) codes[at / 2] |= code << @as(u3, @intCast((at % 2) * 4)) else codes[at] = code;
                 }
             }
         }
@@ -228,29 +249,32 @@ pub fn Placed(comptime B: type) type {
             const k = want.shape.dims[1];
             const count = n * k;
             const groups = count / q8_group;
-            const p: wo.Params = .{ .rows = 1, .n = @intCast(n), .k = @intCast(k), .format = .mlx8, .group = q8_group, .scale_kind = .bf16 };
+            const bits = residentBits(name);
+            const code_bytes = count * bits / 8;
+            const p: wo.Params = .{ .rows = 1, .n = @intCast(n), .k = @intCast(k), .format = if (bits == 4) .mlx4 else .mlx8, .group = q8_group, .scale_kind = .bf16 };
             _ = try wo.validate(p);
             if (comptime wraps) if (self.q8_file) return self.mapQ8(name, p, count, groups);
             if (self.dry) {
-                try self.addBytes(count);
+                try self.addBytes(code_bytes);
                 try self.addBytes(groups * 2);
                 try self.addBytes(groups * 2);
                 return;
             }
             const t = try self.tensor(name, "weight");
             if (t.dtype != .bf16 or t.bytes.len != count * 2) return error.Qwen4Q8Source;
-            const codes = try self.a.alloc(u8, count);
+            const codes = try self.a.alloc(u8, code_bytes);
             defer self.a.free(codes);
             const scales = try self.a.alloc(u16, groups);
             defer self.a.free(scales);
             const biases = try self.a.alloc(u16, groups);
             defer self.a.free(biases);
-            quantizeQ8(t.bytes, codes, scales, biases);
+            quantize(bits, t.bytes, codes, scales, biases);
             const weight = try self.put(codes);
             const scale = try self.put(std.mem.sliceAsBytes(scales));
             const bias = try self.put(std.mem.sliceAsBytes(biases));
-            self.q8_bytes += count + 4 * groups;
+            self.q8_bytes += code_bytes + 4 * groups;
             self.q8_matrices += 1;
+            if (bits == 4) self.q4_matrices += 1;
             try self.matrices.put(self.storage.allocator(), try self.storage.allocator().dupe(u8, name), .{ .weight = weight, .scales = scale, .biases = bias, .params = p });
         }
         /// The 8-bit matrix through the resident file: mapped when the file has it, else quantized, written and
@@ -259,7 +283,9 @@ pub fn Placed(comptime B: type) type {
             const t = try self.tensor(name, "weight");
             if (t.dtype != .bf16 or t.bytes.len != count * 2) return error.Qwen4Q8Source;
             // The check reads only the source's edges, so a load from the file pages in almost none of it.
-            var h = std.hash.Wyhash.init(q8_group);
+            const bits: u8 = if (p.format == .mlx4) 4 else 8;
+            const code_bytes = count * bits / 8;
+            var h = std.hash.Wyhash.init(q8_group + @as(u64, if (bits == 4) 4 else 0));
             h.update(name);
             h.update(std.mem.asBytes(&[_]u64{ @intCast(p.n), @intCast(p.k), t.bytes.len }));
             const edge = @min(t.bytes.len, 4096);
@@ -267,7 +293,7 @@ pub fn Placed(comptime B: type) type {
             h.update(t.bytes[t.bytes.len - edge ..]);
             const check = h.final();
             if (self.dry and self.q8_copy) {
-                try self.addBytes(count);
+                try self.addBytes(code_bytes);
                 try self.addBytes(groups * 2);
                 try self.addBytes(groups * 2);
             }
@@ -278,16 +304,16 @@ pub fn Placed(comptime B: type) type {
                 return;
             }
             const e = found orelse blk: {
-                const codes = try self.a.alloc(u8, count);
+                const codes = try self.a.alloc(u8, code_bytes);
                 defer self.a.free(codes);
                 const scales = try self.a.alloc(u16, groups);
                 defer self.a.free(scales);
                 const biases = try self.a.alloc(u16, groups);
                 defer self.a.free(biases);
-                quantizeQ8(t.bytes, codes, scales, biases);
+                quantize(bits, t.bytes, codes, scales, biases);
                 break :blk try store.add(name, check, .{ codes, std.mem.sliceAsBytes(scales), std.mem.sliceAsBytes(biases) });
             };
-            if (e.parts[0].len != count or e.parts[1].len != groups * 2 or e.parts[2].len != groups * 2) return error.Qwen4ResidentFile;
+            if (e.parts[0].len != code_bytes or e.parts[1].len != groups * 2 or e.parts[2].len != groups * 2) return error.Qwen4ResidentFile;
             var buffers: [rf.parts]B.Buffer = undefined;
             for (&buffers, e.parts) |*buffer, part| {
                 if (self.q8_copy) {
@@ -299,8 +325,9 @@ pub fn Placed(comptime B: type) type {
                 errdefer self.backend.release(buffer.*);
                 try self.allocations.append(self.a, buffer.*);
             }
-            self.q8_bytes += count + 4 * groups;
+            self.q8_bytes += code_bytes + 4 * groups;
             self.q8_matrices += 1;
+            if (bits == 4) self.q4_matrices += 1;
             try self.matrices.put(self.storage.allocator(), try self.storage.allocator().dupe(u8, name), .{ .weight = buffers[0], .scales = buffers[1], .biases = buffers[2], .params = p });
         }
         fn poolEnabled() bool {

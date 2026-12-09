@@ -13,6 +13,7 @@
 const std = @import("std");
 
 pub const file_name = "tf-resident-q8.bin";
+pub const file_name_q4 = "tf-resident-q4.bin";
 /// Apple's arm64 page; a multiple of every smaller page this runs on.
 pub const page: usize = 16384;
 pub const parts = 3;
@@ -24,10 +25,11 @@ pub const Entry = extern struct { name: u64, check: u64, parts: [parts]Region };
 const Header = extern struct { magic: [8]u8, version: u32, page: u32, count: u64, table: u64, size: u64 };
 
 /// The configured path, or null when the switch is unset. `dir`: the checkpoint's directory.
-pub fn path(a: std.mem.Allocator, dir: []const u8) !?[:0]u8 {
+/// `four`: TF_QWEN4_RESIDENT_Q4 is on, and the default file has its own name, so the two settings keep a file each.
+pub fn path(a: std.mem.Allocator, dir: []const u8, four: bool) !?[:0]u8 {
     const raw = std.mem.span(std.c.getenv("TF_QWEN4_RESIDENT_Q8_FILE") orelse return null);
     if (raw.len == 0 or std.mem.eql(u8, raw, "0")) return null;
-    if (std.mem.eql(u8, raw, "1")) return try std.fs.path.joinZ(a, &.{ dir, file_name });
+    if (std.mem.eql(u8, raw, "1")) return try std.fs.path.joinZ(a, &.{ dir, if (four) file_name_q4 else file_name });
     return try a.dupeSentinel(u8, raw, 0);
 }
 pub fn configured() bool {
