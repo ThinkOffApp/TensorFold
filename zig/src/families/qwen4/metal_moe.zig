@@ -155,7 +155,12 @@ pub fn Kernels(comptime metal: type) type {
 
         /// Indexed NVFP4 expert projection: slot i reads expert `ids[i]` (mapped via `slot_map` if `use_map != 0`)
         /// on input row `i / repeat`, bit-exact with `tf_weight_only_projection` at format=4.
-        pub fn encodeExperts(
+        pub fn encodeExperts(self: *const Self, e: metal.ComputeEncoder, x: Buf, w: Buf, s: Buf, global_scales: Buf, ids: Buf, slot_map: Buf, out: Buf, args: ExpertsArgs) !void {
+            return self.encodeExpertsOf(e, x, w, s, global_scales, ids, slot_map, out, args, true);
+        }
+        /// The same; `may_group` false keeps more than 10 slots off the grouped kernel (the slots are two decode
+        /// rows', not a prompt's).
+        pub fn encodeExpertsOf(
             self: *const Self,
             e: metal.ComputeEncoder,
             x: Buf,
@@ -166,7 +171,6 @@ pub fn Kernels(comptime metal: type) type {
             slot_map: Buf,
             out: Buf,
             args: ExpertsArgs,
-            /// False keeps more than 10 slots off the grouped kernel: the slots are two decode rows', not a prompt's.
             may_group: bool,
         ) !void {
             if (args.slots <= 0 or args.n <= 0 or args.k <= 0 or args.group <= 0 or args.repeat <= 0) return error.InvalidQwen4MoeArgs;
