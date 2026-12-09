@@ -239,9 +239,13 @@ pub fn Engine(comptime G: type) type {
         }
         /// Whole-prompt layer-major prefill when enabled and eligible; returns false to fall back to window-chunked forward.
         pub fn prefillLayerMajor(e: *Self, slot: *Slot, tokens: []const u32, p: *cfg.Problem) !bool {
+            return e.prefillLayerMajorEach(slot, tokens, p, null);
+        }
+        /// The same, with `each.block(tokens)` after every macro block (prefill_layer_major.zig, `runEach`).
+        pub fn prefillLayerMajorEach(e: *Self, slot: *Slot, tokens: []const u32, p: *cfg.Problem, each: anytype) !bool {
             const lm = @import("prefill_layer_major.zig");
             if (!lm.canUse(e, slot, tokens.len)) return false;
-            try lm.run(e, slot, tokens, p);
+            try lm.runEach(e, slot, tokens, p, each);
             return true;
         }
         pub fn keep(e: *Self, slot: *Slot, count: usize) !void {

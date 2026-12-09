@@ -33,6 +33,12 @@ pub fn canUse(e: anytype, slot: anytype, len: usize) bool {
 }
 
 pub fn run(e: anytype, slot: anytype, tokens: []const u32, p: *cfg.Problem) !void {
+    return runEach(e, slot, tokens, p, null);
+}
+
+/// `run`; after every macro block `each.block(tokens of the block)` is called (not for null), the device drained:
+/// a reader of the streams tap takes the block's rows there, so the tap need not hold a whole prompt.
+pub fn runEach(e: anytype, slot: anytype, tokens: []const u32, p: *cfg.Problem, each: anytype) !void {
     if (!e.healthy()) return error.Qwen4EngineFailed;
     _ = try e.slotOf(&slot.state);
     if (tokens.len == 0 or tokens.len > slot.state.layout.capacity - slot.state.pos) return error.Qwen4StateCapacity;
@@ -41,6 +47,7 @@ pub fn run(e: anytype, slot: anytype, tokens: []const u32, p: *cfg.Problem) !voi
     while (at < tokens.len) {
         const end = @min(tokens.len, at + max_macro_tokens);
         try runMacro(e, slot, tokens[at..end], end == tokens.len, p);
+        if (@TypeOf(each) != @TypeOf(null)) try each.block(tokens[at..end]);
         at = end;
     }
 }

@@ -88,6 +88,7 @@ pub fn Draft(comptime G: type) type {
         model: Model,
         fc_embedding: Model.Matrix,
         fc_hidden: Model.Matrix,
+        /// The two input norms' weights (BF16), copied: the checkpoint's own bytes may be unmapped.
         norm_embedding: []const u8,
         norm_hidden: []const u8,
         router: Model.Matrix,
@@ -134,10 +135,17 @@ pub fn Draft(comptime G: type) type {
             if (pooled == null) if (std.c.getenv("TF_QWEN4_MTP_EXPERTS")) |raw| {
                 if (std.mem.span(raw).len != 0) return error.Qwen4MtpExpertsNeedCache;
             };
-            const w = try host.Weights.openParts(&e.reader, c, .{ .experts = pooled == null });
+            const w = try host.Weights.openParts(&e.reader, c, .{ .tables = false, .experts = pooled == null });
+            // On a lazily mapped checkpoint each of the head's tensors was mapped by itself; everything kept is a
+            // copy (device buffers, the two norms), so they are unmapped again on the way out.
+            defer if (e.reader.lazy) e.reader.checkpoint.unmapLazy();
+            const norm_embedding = try a.dupe(u8, w.norm_embedding);
+            errdefer a.free(norm_embedding);
+            const norm_hidden = try a.dupe(u8, w.norm_hidden);
+            errdefer a.free(norm_hidden);
             const d = try a.create(Self);
             errdefer a.destroy(d);
-            d.* = .{ .a = a, .e = e, .model = undefined, .fc_embedding = undefined, .fc_hidden = undefined, .norm_embedding = w.norm_embedding, .norm_hidden = w.norm_hidden, .router = undefined, .shared_gate = undefined, .shared = undefined, .experts = &.{}, .cache = undefined, .first = undefined, .waiting = &.{} };
+            d.* = .{ .a = a, .e = e, .model = undefined, .fc_embedding = undefined, .fc_hidden = undefined, .norm_embedding = norm_embedding, .norm_hidden = norm_hidden, .router = undefined, .shared_gate = undefined, .shared = undefined, .experts = &.{}, .cache = undefined, .first = undefined, .waiting = &.{} };
             errdefer {
                 for (d.owned.items) |buffer| e.backend.release(buffer);
                 d.owned.deinit(a);
@@ -225,7 +233,9 @@ pub fn Draft(comptime G: type) type {
             d.state_bytes = end + c.vocab * 2;
             d.waiting = try a.alloc(u16, waiting_rows * c.wide());
             errdefer a.free(d.waiting);
-            try e.tapStreams(capacity);
+            // The tap holds the rows of one forward or one prefill block: the caller hands them over (`took`) after
+            // each (`tap_rows`).
+            try e.tapStreams(tapRows(e));
             // A two-row decode forward reads ahead like a one-row one (TF_QWEN4_MTP_AHEAD=0: it does not, which
             // reads fewer bytes a token and takes longer).
             const ahead = if (std.c.getenv("TF_QWEN4_MTP_AHEAD")) |raw| !std.mem.eql(u8, std.mem.span(raw), "0") else true;
@@ -237,12 +247,19 @@ pub fn Draft(comptime G: type) type {
             };
             return d;
         }
+        /// The most rows the engine reads between two `took`s: a prefill block (prefill_layer_major.zig), a
+        /// prompt window, a decode pair.
+        pub fn tapRows(e: *const Engine) usize {
+            return @min(e.o.capacity, @max(@import("prefill_layer_major.zig").max_macro_tokens, @max(e.o.window, 2)));
+        }
         /// The engine is drained: nothing queued reads the head's buffers.
         pub fn close(d: *Self) void {
             for (d.owned.items) |buffer| d.e.backend.release(buffer);
             d.owned.deinit(d.a);
             d.model.storage.deinit();
             d.a.free(d.waiting);
+            d.a.free(d.norm_embedding);
+            d.a.free(d.norm_hidden);
             d.a.destroy(d);
         }
         fn put(d: *Self, bytes: []const u8) !B.Buffer {
@@ -286,8 +303,9 @@ pub fn Draft(comptime G: type) type {
             d.lost = true;
             d.waiting_len = 0;
         }
-        /// The main model kept the rows that read `tokens`, and their streams are the tap's first rows. A row or two
-        /// wait for the next `guess`; a prompt enters the cache now, all but its last row.
+        /// The main model kept the rows that read `tokens`, and their streams are the tap's first rows (the caller
+        /// then sets the tap's count to 0: at most `tapRows` rows between two calls). A row or two wait for the
+        /// next `guess`; a prompt enters the cache now, all but its last row.
         pub fn took(d: *Self, tokens: []const u32) !void {
             if (d.lost or tokens.len == 0) return;
             const tap = &d.e.streams_tap.?;

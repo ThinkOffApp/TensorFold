@@ -332,7 +332,7 @@ fn openSession(dir: []const u8, context: usize, stats: *Stats) !*Session {
             if (std.c.getenv("TF_QWEN4_MTP_CHECK")) |raw| if (!std.mem.eql(u8, std.mem.span(raw), "0")) {
                 s.draft_check = .{ 0, 0, 0 };
             };
-            if (std.c.getenv("TF_QWEN4_MEM_REPORT") != null) std.debug.print("QWEN4_MTP_MEMORY head_weights_mb={d:.1} head_cache_and_logits_mb={d:.1} streams_tap_mb={d:.1} state_frames_added=0 experts={s}\n", .{ mib(d.weight_bytes), mib(d.state_bytes), mib(context * s.e.c.wide() * 2), if (d.pools != null) "cache" else "bf16" });
+            if (std.c.getenv("TF_QWEN4_MEM_REPORT") != null) std.debug.print("QWEN4_MTP_MEMORY head_weights_mb={d:.1} head_cache_and_logits_mb={d:.1} streams_tap_mb={d:.1} state_frames_added=0 experts={s}\n", .{ mib(d.weight_bytes), mib(d.state_bytes), mib(s.e.streams_tap.?.capacity * s.e.streams_tap.?.row_bytes), if (d.pools != null) "cache" else "bf16" });
         } else |err| std.debug.print("QWEN4_MTP off: {s}\n", .{@errorName(err)});
     } else if (F.mtp_measure.on()) {
         const m = try F.mtp_measure.Measure.open(a, &s.e.reader, &s.e.c);
@@ -624,20 +624,31 @@ fn tapped(s: *Session) []const u16 {
 fn prefill(s: *Session, ids: []const u32) !void {
     if (s.draft) |d| {
         s.e.streams_tap.?.rows = 0;
-        try prefillPlain(s, ids);
-        return d.took(ids);
+        return prefillPlain(s, ids, d);
     }
-    const m = s.mtp orelse return prefillPlain(s, ids);
+    const m = s.mtp orelse return prefillPlain(s, ids, null);
     s.e.streams_tap.?.rows = 0;
-    try prefillPlain(s, ids);
+    try prefillPlain(s, ids, null);
     m.fed(tapped(s), ids);
 }
 
-fn prefillPlain(s: *Session, ids: []const u32) !void {
+/// The drafting head takes a prefill block's or window's rows as soon as the engine has read them, so the streams
+/// tap holds a block's rows, not a prompt's.
+const HeadRows = struct {
+    s: *Session,
+    d: *Draft,
+    pub fn block(h: HeadRows, tokens: []const u32) !void {
+        try h.s.b.drain();
+        try h.d.took(tokens);
+        h.s.e.streams_tap.?.rows = 0;
+    }
+};
+
+fn prefillPlain(s: *Session, ids: []const u32, head: ?*Draft) !void {
     var p: F.Problem = .{};
     const log_stats = prefillStatsEnabled();
     const t_all = if (log_stats) PrefillSnap.capture(s.e, &s.commands) else PrefillSnap{};
-    if (try s.e.prefillLayerMajor(s.slot, ids, &p)) {
+    if (try if (head) |d| s.e.prefillLayerMajorEach(s.slot, ids, &p, HeadRows{ .s = s, .d = d }) else s.e.prefillLayerMajor(s.slot, ids, &p)) {
         if (log_stats) PrefillSnap.printDelta(t_all, PrefillSnap.capture(s.e, &s.commands), "QWEN4_PREFILL_TOTAL", 1, ids.len);
         return;
     }
@@ -649,6 +660,7 @@ fn prefillPlain(s: *Session, ids: []const u32) !void {
         try s.e.forward(&.{.{ .state = &s.slot.state, .tokens = ids[at..end] }}, E.NoDraw{}, &p);
         try s.e.keep(s.slot, end - at);
         try s.b.drain();
+        if (head) |d| try (HeadRows{ .s = s, .d = d }).block(ids[at..end]);
         if (log_stats) PrefillSnap.printDelta(t0, PrefillSnap.capture(s.e, &s.commands), "QWEN4_PREFILL_WIN", win, end - at);
         at = end;
     }

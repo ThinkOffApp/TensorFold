@@ -69,6 +69,9 @@ pub const Weights = struct {
     }
     /// What `openParts` takes beside the head's dense tensors; a part left out is an empty slice.
     pub const Parts = struct {
+        /// The embedding table and the output head (the host head reads them; a head on the device uses the
+        /// main model's placed ones).
+        tables: bool = true,
         /// The BF16 experts (not with the 4-bit ones: mtp_experts.zig).
         experts: bool = true,
     };
@@ -77,16 +80,16 @@ pub const Weights = struct {
         return openParts(r, c, .{});
     }
     /// Names and shapes are the main model's indexed-attention layer under `mtp.layers.0`; a checkpoint whose head
-    /// is shaped otherwise (or is not BF16) is refused by the tensor's name.
+    /// is shaped otherwise (or is not BF16) is refused by the tensor's name. On a lazily mapped checkpoint each
+    /// tensor asked for is mapped by itself (the caller unmaps them once it has copied what it keeps).
     pub fn openParts(r: *Reader, c: *const cfg.Config, parts: Parts) !Weights {
-        if (r.lazy) return error.Qwen4MtpNeedsMappedCheckpoint;
         if (c.mtp_layers != 1 or !c.routed()) return error.Qwen4MtpLayout;
         const d = c.hidden;
         const l = root ++ ".layers.0.";
-        const embed = try bf16(r, "{s}embed_tokens.weight", .{r.namespace.prefix()}, &.{ c.vocab, d });
+        const embed: []const u8 = if (parts.tables) try bf16(r, "{s}embed_tokens.weight", .{r.namespace.prefix()}, &.{ c.vocab, d }) else &.{};
         return .{
             .embed = embed,
-            .output = if (c.tie_embeddings) embed else try bf16(r, "lm_head.weight", .{}, &.{ c.vocab, d }),
+            .output = if (!parts.tables) &.{} else if (c.tie_embeddings) embed else try bf16(r, "lm_head.weight", .{}, &.{ c.vocab, d }),
             .norm_embedding = try bf16(r, root ++ ".pre_fc_norm_embedding.weight", .{}, &.{d}),
             .norm_hidden = try bf16(r, root ++ ".pre_fc_norm_hidden.weight", .{}, &.{c.wide()}),
             .fc_embedding = try bf16(r, root ++ ".fc_embedding.weight", .{}, &.{ d, d }),
