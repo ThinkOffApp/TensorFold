@@ -62,7 +62,11 @@ fn turn(s: *app.Session, text: []const u8, max_new: usize) !void {
 fn turnAs(s: *app.Session, tool: bool, text: []const u8, max_new: usize) !void {
     var stats: app.Stats = .{};
     std.debug.print("\n{s} {s}\n<<< ", .{ if (tool) "=== tool result:" else ">>>", text });
-    const rc = if (tool) app.tf_qwen4_tool_result(s, text.ptr, text.len, max_new, 0, show, null, &stats) else app.tf_qwen4_chat(s, text.ptr, text.len, max_new, 0, show, null, &stats);
+    // TF_QWEN4_CHECK_TEMPERATURE: sampled turns (the session's fixed seed makes a run repeatable); unset: greedy.
+    const temperature: f32 = if (std.c.getenv("TF_QWEN4_CHECK_TEMPERATURE")) |raw| std.fmt.parseFloat(f32, std.mem.span(raw)) catch 0 else 0;
+    const rc = if (tool) app.tf_qwen4_tool_result(s, text.ptr, text.len, max_new, temperature, show, null, &stats) else app.tf_qwen4_chat(s, text.ptr, text.len, max_new, temperature, show, null, &stats);
+    // TF_QWEN4_MTP: how many forwards the reply's decode took, how many read a drafted token, how many of those landed
+    if (stats.passes != 0) std.debug.print("\n[mtp passes={d} drafted={d} accepted={d}]", .{ stats.passes, stats.drafted, stats.accepted });
     std.debug.print("\n[rc={d} error={s} prompt_tokens={d} prefill_s={d:.2} ({d:.1} tok/s) generated={d} decode={d:.2} tok/s context={d} ids_hash={x} forced_call={d}]\n", .{ rc, std.mem.sliceTo(&stats.error_name, 0), stats.prompt_tokens, stats.prefill_seconds, stats.prefill_tokens_per_second, stats.generated, stats.decode_tokens_per_second, stats.context_tokens, std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(s.last_ids.items)), stats.forced_call });
     if (rc != 0) return error.Turn;
 }
