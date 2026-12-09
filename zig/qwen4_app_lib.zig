@@ -181,6 +181,9 @@ pub const Session = struct {
     context: usize,
     /// TF_QWEN4_SYSTEM at open: a system message that heads every conversation (empty: none, as the references).
     system: []const u8 = "",
+    /// TF_QWEN4_TOOLS at open: a JSON array of function schemas the chat template lists in its opening system
+    /// block (null: none). The model answers a request that needs one with a <tool_call> block.
+    tools: std.json.Value = .null,
     history: std.ArrayList(Message) = .empty,
     /// The rendered conversation the stream (plus `pending`) stands for; empty: nothing kept.
     said: std.ArrayList(u8) = .empty,
@@ -251,6 +254,11 @@ fn openSession(dir: []const u8, context: usize, stats: *Stats) !*Session {
     try globals.put(ja, "thinking_mode", .{ .string = "chat" });
     s.specials = .{ .object = globals };
     if (std.c.getenv("TF_QWEN4_SYSTEM")) |v| s.system = try ja.dupe(u8, std.mem.span(v));
+    if (std.c.getenv("TF_QWEN4_TOOLS")) |v| {
+        const tools = std.json.parseFromSliceLeaky(std.json.Value, ja, std.mem.span(v), .{}) catch return error.Qwen4ToolsNotJson;
+        if (tools != .array) return error.Qwen4ToolsNotJson;
+        if (tools.array.items.len > 0) s.tools = tools;
+    }
     const vocab_n = s.tok.id_to_token.tokens.items.len;
     const model_config = readJsonValue(ja, io, dir, "config.json");
     const generation = readJsonValue(ja, io, dir, "generation_config.json");
@@ -318,7 +326,7 @@ fn renderStarts(s: *Session, a: std.mem.Allocator, starts: ?*[]usize) !template.
     var context: std.json.ObjectMap = .empty;
     try context.put(a, "enable_thinking", .{ .bool = false });
     var diag: template.Diag = .{};
-    return template.renderMarked(a, &s.compiled, .{ .array = list }, .null, .{ .object = context }, s.specials, true, &diag, starts) catch |err| {
+    return template.renderMarked(a, &s.compiled, .{ .array = list }, s.tools, .{ .object = context }, s.specials, true, &diag, starts) catch |err| {
         if (diag.msg.len > 0) std.log.err("qwen4 chat template: {s}", .{diag.msg});
         return err;
     };
@@ -480,7 +488,8 @@ fn prefill(s: *Session, ids: []const u32) !void {
     if (log_stats) PrefillSnap.printDelta(t_all, PrefillSnap.capture(s.e, &s.commands), "QWEN4_PREFILL_TOTAL", win, ids.len);
 }
 
-fn chatTurn(s: *Session, text: []const u8, max_new: usize, temperature: f32, piece: ?Piece, user: ?*anyopaque, stats: *Stats) !void {
+/// One turn on a message of `role` ("user", or "tool" for the result of the call the last reply asked for).
+fn chatTurn(s: *Session, role: []const u8, text: []const u8, max_new: usize, temperature: f32, piece: ?Piece, user: ?*anyopaque, stats: *Stats) !void {
     const a = s.a;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -488,7 +497,7 @@ fn chatTurn(s: *Session, text: []const u8, max_new: usize, temperature: f32, pie
     const pool = M.objc.Pool.push();
     defer pool.pop();
     if (!s.e.healthy()) return error.Qwen4EngineFailed;
-    try s.history.append(a, .{ .role = "user", .content = try a.dupe(u8, text) });
+    try s.history.append(a, .{ .role = role, .content = try a.dupe(u8, text) });
     var committed = false;
     defer if (!committed) {
         const m = s.history.pop().?;
@@ -675,7 +684,23 @@ pub export fn tf_qwen4_open(dir: [*:0]const u8, context: usize, stats: *Stats) ?
 /// until <|im_end|>/EOS or `max_new` tokens. temperature <= 0 is greedy. Returns 0 on success.
 pub export fn tf_qwen4_chat(s: *Session, text: [*]const u8, text_len: usize, max_new: usize, temperature: f32, piece: ?Piece, user: ?*anyopaque, stats: *Stats) c_int {
     stats.* = .{};
-    chatTurn(s, text[0..text_len], @max(max_new, 1), temperature, piece, user, stats) catch |err| {
+    chatTurn(s, "user", text[0..text_len], @max(max_new, 1), temperature, piece, user, stats) catch |err| {
+        setError(stats, err);
+        return 1;
+    };
+    return 0;
+}
+
+/// The turn after a reply that held a <tool_call>: `text` is what the tool returned, and the reply to it streams as
+/// in tf_qwen4_chat. Do not call tf_qwen4_prime between the call and its result: a primed stream has opened a user
+/// message, so the result would start the stream over (correct, but it re-reads the conversation).
+pub export fn tf_qwen4_tool_result(s: *Session, text: [*]const u8, text_len: usize, max_new: usize, temperature: f32, piece: ?Piece, user: ?*anyopaque, stats: *Stats) c_int {
+    stats.* = .{};
+    if (s.history.items.len == 0 or !std.mem.eql(u8, s.history.items[s.history.items.len - 1].role, "assistant")) {
+        setError(stats, error.Qwen4NoToolCall);
+        return 1;
+    }
+    chatTurn(s, "tool", text[0..text_len], @max(max_new, 1), temperature, piece, user, stats) catch |err| {
         setError(stats, err);
         return 1;
     };

@@ -32,6 +32,12 @@ TFQwen4Session *tf_qwen4_open(const char *model_dir, size_t context, TFQwen4Stat
 // user message is dropped and the next turn re-prefills the conversation (error "ContextFull": start a new chat).
 int tf_qwen4_chat(TFQwen4Session *session, const char *text, size_t text_len, size_t max_new, float temperature,
                   TFQwen4Piece piece, void *user, TFQwen4Stats *stats);
+// Tools: set TF_QWEN4_TOOLS (a JSON array of function schemas) before tf_qwen4_open and the chat template lists
+// them in its opening system block; a reply that needs one then holds a <tool_call> block. Run the tool and pass
+// what it returned here: the turn after that reply, streamed as tf_qwen4_chat streams. Do not call tf_qwen4_prime
+// between the call and its result. Fails (error "Qwen4NoToolCall") when the last message is not a reply.
+int tf_qwen4_tool_result(TFQwen4Session *session, const char *text, size_t text_len, size_t max_new,
+                         float temperature, TFQwen4Piece piece, void *user, TFQwen4Stats *stats);
 // Optional, after tf_qwen4_open, tf_qwen4_reset or a turn: prefills what the next turn starts with whatever the user
 // says (the system message TF_QWEN4_SYSTEM of a new conversation, the closing ids of the last reply, the opening of
 // the user message), so that turn prefills only the user's message. Returns 0 on success, also when there was
