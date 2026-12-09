@@ -230,6 +230,7 @@ test "Qwen4 PLE source: maintained CUDA body, packed weight products and exact F
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, metal, "[[max_total_threads_per_threadgroup(256)]]"));
     try std.testing.expect(std.mem.indexOf(u8, metal, "constexpr int D = 256;") != null);
     try std.testing.expect(std.mem.indexOf(u8, metal, "float(bfloat(yb * bsig(yb)))") == null);
+    try std.testing.expect(std.mem.indexOf(u8, metal, "metal::sign(") == null);
 }
 
 test "Qwen4 PLE rejects conflicting and repeated preceding-line reservations" {
