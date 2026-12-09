@@ -68,23 +68,30 @@ fn span(ck: anytype, name: []const u8) !fsr.reader.Span {
 }
 
 /// Header-only spans of every expert's two stored runs (codes, scales). A slot lays each run out as the first
-/// expert stores it; an expert stored the same way is one span, one cut by a shard boundary a Split of its pieces.
-pub fn catalog(a: std.mem.Allocator, ck: anytype, prefix: []const u8, layers: usize, experts: usize) !struct { spans: []Expert, strides: [components]usize, layout: Layout, splits: []Split } {
+/// expert stores it; an expert stored the same way is one span, one cut by a shard boundary or stored in another
+/// order a Split of its pieces.
+/// `extra`: one more layer of experts after the model's, each expert's tensors named `extra` + its number + "." +
+/// projection + "." + suffix (the MTP head's 4-bit experts, mtp_experts.zig); its keys follow the last layer's.
+pub fn catalog(a: std.mem.Allocator, ck: anytype, prefix: []const u8, layers: usize, experts: usize, extra: ?[]const u8) !struct { spans: []Expert, strides: [components]usize, layout: Layout, splits: []Split } {
     if (layers == 0 or experts == 0) return error.InvalidPoolShape;
     const per = keysPerLayer(experts);
-    const spans = try a.alloc(Expert, layers * per);
+    const all = layers + @intFromBool(extra != null);
+    const spans = try a.alloc(Expert, all * per);
     errdefer a.free(spans);
     var splits: std.ArrayList(Split) = .empty;
     errdefer splits.deinit(a);
     var layout: ?Layout = null;
     var name: [320]u8 = undefined;
     const virtual = ck.files.items.len;
-    for (0..layers) |layer| {
+    for (0..all) |layer| {
         for (0..experts) |expert| {
             const key = layer * per + expert;
             var parts: [2][3]fsr.reader.Span = undefined;
             for (projections, 0..) |projection, p| for (suffixes, 0..) |suffix, c| {
-                const s = try span(ck, try std.fmt.bufPrint(&name, "{s}layers.{d}.mlp.experts.{d}.{s}.{s}", .{ prefix, layer, expert, projection, suffix }));
+                const s = try span(ck, if (layer < layers)
+                    try std.fmt.bufPrint(&name, "{s}layers.{d}.mlp.experts.{d}.{s}.{s}", .{ prefix, layer, expert, projection, suffix })
+                else
+                    try std.fmt.bufPrint(&name, "{s}{d}.{s}.{s}", .{ extra.?, expert, projection, suffix }));
                 if (s.length == 0) return error.BadExpertTensor;
                 parts[c][p] = s;
             };
@@ -204,6 +211,8 @@ pub fn Cache(comptime B: type) type {
         ns_drain: u64 = 0,
         ns_demand: u64 = 0,
         ns_forecast: u64 = 0,
+        /// The layer after the model's whose experts come from the extra file (`open`), or null.
+        extra_layer: ?usize = null,
         /// The rows of a decode forward: 1, or 2 while a drafted token rides with every decode token (mtp_gpu.zig).
         /// A demand of up to this many rows is split and its read-ahead is chosen like one row's.
         pair_rows: usize = 1,
@@ -212,10 +221,13 @@ pub fn Cache(comptime B: type) type {
         second_chance: u32 = 100,
 
         /// `buffers` and `map` come from the caller's tracked allocations (shared storage) and outlive the cache.
-        pub fn open(a: std.mem.Allocator, ck: anytype, prefix: []const u8, layers: usize, experts: usize, topk: usize, p: Plan, buffers: [components]B.Buffer, globals: [projections.len]B.Buffer, map: B.Buffer) !*Self {
+        /// `extra` (see `catalog`): a layer of keys after the model's `model_layers`, demanded as layer
+        /// `model_layers`; the plan and the map are for the layers with it.
+        pub fn open(a: std.mem.Allocator, ck: anytype, prefix: []const u8, model_layers: usize, experts: usize, topk: usize, p: Plan, buffers: [components]B.Buffer, globals: [projections.len]B.Buffer, map: B.Buffer, extra: ?[]const u8) !*Self {
             const out = try a.create(Self);
             errdefer a.destroy(out);
-            const cat = try catalog(a, ck, prefix, layers, experts);
+            const cat = try catalog(a, ck, prefix, model_layers, experts, extra);
+            const layers = model_layers + @intFromBool(extra != null);
             errdefer a.free(cat.spans);
             errdefer a.free(cat.splits);
             const files = try a.alloc(fsr.file.File, ck.files.items.len);
@@ -274,9 +286,10 @@ pub fn Cache(comptime B: type) type {
                 .every = trace.statsEvery(),
                 .forecast_width = ahead.widthFromEnv(),
                 .fail_layer = env.failLayer(),
+                .extra_layer = if (extra != null) model_layers else null,
             };
             if (heat.len != 0) out.arena.clock.heat = .{ .of = heat, .per = keysPerLayer(experts), .groups = layers };
-            lat.init(layers);
+            lat.init(model_layers);
             std.debug.print("QWEN4_EXPERT_CACHE slots={d} ({d:.1} per layer) slab_mb={d:.1} expert_kb={d:.1} requested_mb={d} split_runs={d} readers={d} policy={s} nocache={d} thread_qos={d} forecast_min={d} forecast_src={s} ahead_join={d} ahead_hostk={d} ahead_qos={d}\n", .{ p.slots, @as(f64, @floatFromInt(p.slots)) / @as(f64, @floatFromInt(layers)), mb(p.slabs), @as(f64, @floatFromInt(p.stride)) / 1024.0, p.requested >> 20, cat.splits.len, readers.threads.len, if (heat.len != 0) "lfu" else "clock", @intFromBool(nocache), @intFromBool(read_pool.qosFromEnv()), least, @tagName(ahead.source()), @intFromBool(ahead.joined()), @intFromBool(ahead.hostTopK()), @intFromBool(read_pool.aheadQosFromEnv()) });
             return out;
         }
@@ -331,7 +344,9 @@ pub fn Cache(comptime B: type) type {
         /// until the next demand.
         pub fn demand(s: *Self, layer: usize, picks: []const u32, rows: usize, stride: usize, topk: usize) !void {
             if (rows * topk > s.keys.len or picks.len < rows * stride) return error.Qwen4ExpertCacheUnion;
-            lat.forward(rows);
+            // the extra layer's demand comes between forwards: it is none of the latency log's
+            const logged = lat.on and layer != s.extra_layer;
+            if (layer != s.extra_layer) lat.forward(rows);
             if (s.fail_layer == layer) return error.ShortRead;
             var n: usize = 0;
             const base = layer * keysPerLayer(s.experts);
@@ -350,7 +365,7 @@ pub fn Cache(comptime B: type) type {
             }
             const misses = s.arena.demand_misses;
             if (s.split) |*x| if (rows <= s.pair_rows) x.before(&s.arena.clock, s.keys[0..n]);
-            if (lat.on) lat.routed(layer, rows, s.arena.aheadState(s.keys[0..n]));
+            if (logged) lat.routed(layer, rows, s.arena.aheadState(s.keys[0..n]));
             try s.arena.demand(s.keys[0..n]);
             s.arena.clock.passed(base, keysPerLayer(s.experts));
             if (s.odds) |*o| o.settle(layer, s.keys[0..n]);
@@ -661,7 +676,7 @@ test "Qwen4 expert cache: sentinel keys stay absent, runs merge per expert, plan
     };
     var files = [_]FakeFile{file};
     const ck = .{ .files = .{ .items = files[0..] } };
-    const cat = try catalog(a, &ck, "m.", 2, 3);
+    const cat = try catalog(a, &ck, "m.", 2, 3, null);
     defer a.free(cat.spans);
     defer a.free(cat.splits);
     try std.testing.expectEqual(@as(usize, 0), cat.splits.len);
@@ -678,4 +693,59 @@ test "Qwen4 expert cache: sentinel keys stay absent, runs merge per expert, plan
     try std.testing.expectError(error.ExpertPoolTooSmall, plan(216, cat.strides, 2, 3, 2));
     try std.testing.expectEqual(@as(usize, 48), mapBytes(2, 3));
     _ = @import("expert_split.zig");
+}
+
+test "expert cache: an extra layer stored a projection at a time in its own file is read as pieces of the slot layout" {
+    const Entry = struct { begin: usize, end: usize };
+    const FakeFile = struct {
+        names: std.StringHashMapUnmanaged(Entry) = .empty,
+        data: usize,
+    };
+    const a = std.testing.allocator;
+    var files = [_]FakeFile{ .{ .data = 100 }, .{ .data = 8 } };
+    defer for (&files) |*f| {
+        var it = f.names.keyIterator();
+        while (it.next()) |k| a.free(k.*);
+        f.names.deinit(a);
+    };
+    // the model's file: an expert's codes (down, gate, up) together, then its scales together
+    var at: usize = 0;
+    for (0..2) |expert| for (suffixes) |suffix| for ([_][]const u8{ "down_proj", "gate_proj", "up_proj" }) |projection| {
+        const len: usize = if (std.mem.eql(u8, suffix, "weight")) 64 else 8;
+        try files[0].names.put(a, try std.fmt.allocPrint(a, "m.layers.0.mlp.experts.{d}.{s}.{s}", .{ expert, projection, suffix }), .{ .begin = at, .end = at + len });
+        at += len;
+    };
+    // the extra file: an expert's projections in turn (gate, up, down), each its codes, its scales and a scalar
+    at = 0;
+    for (0..2) |expert| for (projections) |projection| {
+        try files[1].names.put(a, try std.fmt.allocPrint(a, "x.{d}.{s}.weight", .{ expert, projection }), .{ .begin = at, .end = at + 64 });
+        try files[1].names.put(a, try std.fmt.allocPrint(a, "x.{d}.{s}.weight_scale", .{ expert, projection }), .{ .begin = at + 64, .end = at + 72 });
+        at += 76;
+    };
+    const ck = .{ .files = .{ .items = files[0..] } };
+    const cat = try catalog(a, &ck, "m.", 1, 2, "x.");
+    defer a.free(cat.spans);
+    defer a.free(cat.splits);
+    try std.testing.expectEqual(@as(usize, 2 * keysPerLayer(2)), cat.spans.len);
+    try std.testing.expectEqualSlices(usize, &.{ 192, 24 }, &cat.strides);
+    // the model's experts are one span a run; the extra layer's are a split a run, named by the virtual file
+    try std.testing.expectEqual(@as(usize, 0), cat.spans[1][0].file);
+    try std.testing.expectEqual(@as(usize, 4), cat.splits.len);
+    const codes = cat.spans[keysPerLayer(2) + 1][0];
+    try std.testing.expectEqual(@as(usize, 2), codes.file);
+    try std.testing.expectEqual(@as(usize, 192), codes.length);
+    const sp = cat.splits[@intCast(codes.offset >> split_shift)];
+    try std.testing.expectEqual(@as(usize, 3), sp.count);
+    // in slot order: down at 0, gate at 64, up at 128; expert 1 starts 228 bytes into the extra file's data
+    try std.testing.expectEqual(Piece{ .file = 1, .offset = 8 + 228 + 152, .length = 64, .slot_offset = 0 }, sp.pieces[0]);
+    try std.testing.expectEqual(Piece{ .file = 1, .offset = 8 + 228, .length = 64, .slot_offset = 64 }, sp.pieces[1]);
+    try std.testing.expectEqual(Piece{ .file = 1, .offset = 8 + 228 + 76, .length = 64, .slot_offset = 128 }, sp.pieces[2]);
+    const scales = cat.splits[@intCast(cat.spans[keysPerLayer(2) + 1][1].offset >> split_shift)];
+    try std.testing.expectEqual(Piece{ .file = 1, .offset = 8 + 228 + 152 + 64, .length = 8, .slot_offset = 0 }, scales.pieces[0]);
+    // a model without the extra layer catalogs as before
+    const plain = try catalog(a, &ck, "m.", 1, 2, null);
+    defer a.free(plain.spans);
+    defer a.free(plain.splits);
+    try std.testing.expectEqual(@as(usize, keysPerLayer(2)), plain.spans.len);
+    try std.testing.expectEqual(@as(usize, 0), plain.splits.len);
 }

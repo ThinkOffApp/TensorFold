@@ -14,6 +14,11 @@ pub const Reader = struct {
     stats: weights.Stats,
     /// The checkpoint maps tensors one at a time on first use (`lazyMaps`), never a whole file.
     lazy: bool = false,
+    /// The MTP head's 4-bit experts file (mtp_experts.zig) once it was looked for: one of the checkpoint's files
+    /// now, not there, or there and unusable.
+    head_experts: ?HeadExperts = null,
+
+    pub const HeadExperts = union(enum) { none, attached, failed: anyerror };
 
     /// TF_QWEN4_LAZY_MAPS=1/0 forces it; by default only on iOS, whose apps (without the extended virtual
     /// addressing entitlement) have far less address space than the 44 GB of shards the whole-file maps take.

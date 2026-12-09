@@ -105,14 +105,18 @@ pub fn Placed(comptime B: type) type {
                 strides[0] += first.w_stride;
                 strides[1] += first.s_stride;
             }
-            const plan = try ec.plan(requested, strides, c.layers, c.experts, c.top_k);
+            // With a drafting head whose experts come at 4 bit (mtp_experts.zig), those are one more layer of keys
+            // in the same slots.
+            const head = @import("mtp_gpu.zig").on() and @import("mtp_experts.zig").attach(self.reader, c) == .attached;
+            const layers = c.layers + @intFromBool(head);
+            const plan = try ec.plan(requested, strides, layers, c.experts, c.top_k);
             var buffers: [ec.components]B.Buffer = undefined;
             for (&buffers, strides) |*buffer, stride| buffer.* = try self.allocate(try std.math.mul(usize, plan.slots, stride));
             var globals: [ec.projections.len]B.Buffer = undefined;
             for (&globals) |*buffer| buffer.* = try self.allocate(try std.math.mul(usize, plan.slots, 4));
-            const map = try self.allocate(ec.mapBytes(c.layers, c.experts));
+            const map = try self.allocate(ec.mapBytes(layers, c.experts));
             if (self.dry) return;
-            const cache = try Cache.open(self.a, &self.reader.checkpoint, self.reader.namespace.prefix(), c.layers, c.experts, c.top_k, plan, buffers, globals, map);
+            const cache = try Cache.open(self.a, &self.reader.checkpoint, self.reader.namespace.prefix(), c.layers, c.experts, c.top_k, plan, buffers, globals, map, if (head) @import("mtp_experts.zig").stem else null);
             self.expert_cache = cache;
             self.slot_map = map;
             for (0..c.layers) |layer| for (ec.projections, 0..) |projection, p| {

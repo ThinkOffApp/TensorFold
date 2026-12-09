@@ -609,7 +609,7 @@ pub fn Ops(comptime G: type) type {
         }
         /// The expert ids reach the host (one drain per layer), then every row block's experts are made resident in
         /// the bounded slots before the same kernels read them through the layer's slot map.
-        fn routedDrained(o: *Self, layer: usize, r: Model.Routed, pools: Model.Pools, x: Tensor, picks: Tensor, pick: Tensor, weight: Tensor, out: Tensor, predicted: bool) !void {
+        pub fn routedDrained(o: *Self, layer: usize, r: Model.Routed, pools: Model.Pools, x: Tensor, picks: Tensor, pick: Tensor, weight: Tensor, out: Tensor, predicted: bool) !void {
             const c = o.model.c;
             const rows = x.rows;
             const topk = c.top_k;

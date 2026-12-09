@@ -332,7 +332,7 @@ fn openSession(dir: []const u8, context: usize, stats: *Stats) !*Session {
             if (std.c.getenv("TF_QWEN4_MTP_CHECK")) |raw| if (!std.mem.eql(u8, std.mem.span(raw), "0")) {
                 s.draft_check = .{ 0, 0, 0 };
             };
-            if (std.c.getenv("TF_QWEN4_MEM_REPORT") != null) std.debug.print("QWEN4_MTP_MEMORY head_weights_mb={d:.1} head_cache_and_logits_mb={d:.1} streams_tap_mb={d:.1} state_frames_added=0\n", .{ mib(d.weight_bytes), mib(d.state_bytes), mib(context * s.e.c.wide() * 2) });
+            if (std.c.getenv("TF_QWEN4_MEM_REPORT") != null) std.debug.print("QWEN4_MTP_MEMORY head_weights_mb={d:.1} head_cache_and_logits_mb={d:.1} streams_tap_mb={d:.1} state_frames_added=0 experts={s}\n", .{ mib(d.weight_bytes), mib(d.state_bytes), mib(context * s.e.c.wide() * 2), if (d.pools != null) "cache" else "bf16" });
         } else |err| std.debug.print("QWEN4_MTP off: {s}\n", .{@errorName(err)});
     } else if (F.mtp_measure.on()) {
         const m = try F.mtp_measure.Measure.open(a, &s.e.reader, &s.e.c);

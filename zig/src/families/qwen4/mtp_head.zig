@@ -67,9 +67,18 @@ pub const Weights = struct {
             .inject = if (inject) try bf16(r, root ++ "." ++ stem ++ ".block_inject_weight.weight", .{}, &.{ c.streams, c.wide() }) else null,
         };
     }
+    /// What `openParts` takes beside the head's dense tensors; a part left out is an empty slice.
+    pub const Parts = struct {
+        /// The BF16 experts (not with the 4-bit ones: mtp_experts.zig).
+        experts: bool = true,
+    };
+
+    pub fn open(r: *Reader, c: *const cfg.Config) !Weights {
+        return openParts(r, c, .{});
+    }
     /// Names and shapes are the main model's indexed-attention layer under `mtp.layers.0`; a checkpoint whose head
     /// is shaped otherwise (or is not BF16) is refused by the tensor's name.
-    pub fn open(r: *Reader, c: *const cfg.Config) !Weights {
+    pub fn openParts(r: *Reader, c: *const cfg.Config, parts: Parts) !Weights {
         if (r.lazy) return error.Qwen4MtpNeedsMappedCheckpoint;
         if (c.mtp_layers != 1 or !c.routed()) return error.Qwen4MtpLayout;
         const d = c.hidden;
@@ -96,8 +105,8 @@ pub const Weights = struct {
             .shared_gate_proj = try bf16(r, l ++ "mlp.shared_expert.gate_proj.weight", .{}, &.{ c.shared_intermediate, d }),
             .shared_up = try bf16(r, l ++ "mlp.shared_expert.up_proj.weight", .{}, &.{ c.shared_intermediate, d }),
             .shared_down = try bf16(r, l ++ "mlp.shared_expert.down_proj.weight", .{}, &.{ d, c.shared_intermediate }),
-            .gate_up = try bf16(r, l ++ "mlp.experts.gate_up_proj", .{}, &.{ c.experts, 2 * c.moe_intermediate, d }),
-            .down = try bf16(r, l ++ "mlp.experts.down_proj", .{}, &.{ c.experts, d, c.moe_intermediate }),
+            .gate_up = if (parts.experts) try bf16(r, l ++ "mlp.experts.gate_up_proj", .{}, &.{ c.experts, 2 * c.moe_intermediate, d }) else &.{},
+            .down = if (parts.experts) try bf16(r, l ++ "mlp.experts.down_proj", .{}, &.{ c.experts, d, c.moe_intermediate }) else &.{},
         };
     }
 };

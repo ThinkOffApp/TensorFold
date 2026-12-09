@@ -10,8 +10,11 @@
 //! runs through the main model's own operators (gpu_ops.zig) on a one-layer model of its weights: the
 //! hyper-connections, the attention with its own key/value cache (the indexer included), the output head, which is
 //! the main model's. Its own are the input (two norms on the host, two projections and a sum on the device) and the
-//! routed feed-forward: the experts stay BF16 as shipped, resident, an expert a buffer, picked on the host from
-//! the device's router logits (one drain a guess).
+//! routed feed-forward, whose experts come one of two ways:
+//!   at 4 bit from a file beside the checkpoint (mtp_experts.zig), as one more layer of the expert cache: routed on
+//!     the device, made resident in the cache's slots and computed by the main expert kernels (one drain a guess);
+//!   else BF16 as the checkpoint ships them, all resident (1.5 GiB), an expert a buffer, picked on the host from
+//!     the device's router logits (one drain a guess).
 //!
 //! One head row stands for one position of the main stream and needs that position's residual streams
 //! (streams_tap.zig) and the token after it. Rows whose next token is already known when they reach the head only
@@ -24,6 +27,7 @@ const cfg = @import("config.zig");
 const layout_ = @import("state_layout.zig");
 const math = @import("mtp_math.zig");
 const host = @import("mtp_head.zig");
+const experts_file = @import("mtp_experts.zig");
 
 pub fn on() bool {
     const raw = std.c.getenv("TF_QWEN4_MTP") orelse return false;
@@ -89,7 +93,11 @@ pub fn Draft(comptime G: type) type {
         router: Model.Matrix,
         shared_gate: Model.Matrix,
         shared: Model.Dense,
+        /// The BF16 experts; empty with `pools`.
         experts: []Expert,
+        /// The 4-bit experts: the expert cache's slots as the main layers' pools name them, with the head's
+        /// own part of the slot map (the layer after the model's last).
+        pools: ?Model.Pools = null,
         cache: Cache,
         /// The first row's logits of a two-row forward.
         first: B.Buffer,
@@ -116,7 +124,17 @@ pub fn Draft(comptime G: type) type {
             const c = &e.c;
             if (e.streams_tap != null) return error.Qwen4StreamsTapOpen;
             if (c.top_k > host.max_top_k or c.streams > 8) return error.Qwen4MtpLayout;
-            const w = try host.Weights.open(&e.reader, c);
+            // The experts at 4 bit when the cache holds them as a layer; a file that was named or found but
+            // cannot be used fails the head (mtp_experts.zig says why not BF16 then).
+            switch (e.reader.head_experts orelse .none) {
+                .failed => |err| return err,
+                else => {},
+            }
+            const pooled: ?usize = if (comptime @TypeOf(e.weights).cacheable) (if (e.weights.expert_cache) |ec| ec.extra_layer else null) else null;
+            if (pooled == null) if (std.c.getenv("TF_QWEN4_MTP_EXPERTS")) |raw| {
+                if (std.mem.span(raw).len != 0) return error.Qwen4MtpExpertsNeedCache;
+            };
+            const w = try host.Weights.openParts(&e.reader, c, .{ .experts = pooled == null });
             const d = try a.create(Self);
             errdefer a.destroy(d);
             d.* = .{ .a = a, .e = e, .model = undefined, .fc_embedding = undefined, .fc_hidden = undefined, .norm_embedding = w.norm_embedding, .norm_hidden = w.norm_hidden, .router = undefined, .shared_gate = undefined, .shared = undefined, .experts = &.{}, .cache = undefined, .first = undefined, .waiting = &.{} };
@@ -134,14 +152,33 @@ pub fn Draft(comptime G: type) type {
             d.router = try d.matrix(w.router, c.experts, hidden);
             d.shared_gate = try d.matrix(w.shared_gate, 1, hidden);
             d.shared = .{ .gate = try d.matrix(w.shared_gate_proj, c.shared_intermediate, hidden), .up = try d.matrix(w.shared_up, c.shared_intermediate, hidden), .down = try d.matrix(w.shared_down, hidden, c.shared_intermediate) };
-            d.experts = try mem.alloc(Expert, c.experts);
-            const gu = 2 * moe * hidden * 2;
-            const dn = hidden * moe * 2;
-            for (d.experts, 0..) |*x, i| x.* = .{
-                // an expert's gate rows, then its up rows: one projection gives both halves
-                .gate_up = try d.matrix(w.gate_up[i * gu ..][0..gu], 2 * moe, hidden),
-                .down = try d.matrix(w.down[i * dn ..][0..dn], hidden, moe),
-            };
+            if (pooled) |layer| {
+                if (comptime !@TypeOf(e.weights).cacheable) unreachable;
+                const ec = e.weights.expert_cache.?;
+                // every layer's pools name the cache's slabs alike; the head's differ in their part of the map
+                var pools: Model.Pools = for (e.model.layers) |main| {
+                    if (main.routed) |r| if (r.pools) |p| break p;
+                } else return error.Qwen4MtpLayout;
+                if (pools.cache != ec) return error.Qwen4MtpLayout;
+                pools.map_offset = ec.mapOffset(layer);
+                const scales = try a.alloc(f32, c.experts);
+                defer a.free(scales);
+                for (0..@import("expert_cache.zig").projections.len) |p| {
+                    try experts_file.globals(&e.reader, p, scales);
+                    try ec.setGlobals(layer, p, scales);
+                }
+                d.pools = pools;
+                d.experts = &.{};
+            } else {
+                d.experts = try mem.alloc(Expert, c.experts);
+                const gu = 2 * moe * hidden * 2;
+                const dn = hidden * moe * 2;
+                for (d.experts, 0..) |*x, i| x.* = .{
+                    // an expert's gate rows, then its up rows: one projection gives both halves
+                    .gate_up = try d.matrix(w.gate_up[i * gu ..][0..gu], 2 * moe, hidden),
+                    .down = try d.matrix(w.down[i * dn ..][0..dn], hidden, moe),
+                };
+            }
             const l = "mtp.layers.0.self_attn.";
             const index = (try e.reader.checkpoint.expect(l ++ "indexer.index_qk_proj.weight", .bf16, &.{ (c.index_heads + 1) * c.index_dim, hidden })).bytes;
             const iqn = (try e.reader.checkpoint.expect(l ++ "indexer.q_layernorm.weight", .bf16, &.{c.index_dim})).bytes;
@@ -375,6 +412,17 @@ pub fn Draft(comptime G: type) type {
             const moe = c.moe_intermediate;
             const sc = &e.scratch;
             const out = try sc.take(1, c.hidden, .bf16);
+            if (d.pools) |pools| {
+                // The main model's pooled pass as it runs without the pipe: route on the device, the ids to the
+                // host (the drain), the experts into the cache's slots, the expert kernels, shared, combine.
+                const logits = try sc.take(1, c.experts + 1, .f32);
+                const pick = try sc.take(1, slots, .f32);
+                const weight = try sc.take(1, slots, .f32);
+                try e.gpu.routerLogits(d.router, d.shared_gate, x, logits);
+                try e.gpu.moeRoute(logits, pick, weight, c.experts, topk);
+                try o.routedDrained(pools.cache.?.extra_layer.?, .{ .router = d.router, .shared_gate = d.shared_gate, .shared = d.shared, .experts = &.{} }, pools, x, pick, pick, weight, out, false);
+                return out;
+            }
             const ys = try sc.take(slots, c.hidden, .bf16);
             const weights = try sc.take(1, slots, .f32);
             const logits = try sc.take(1, c.experts + 1, .f32);
