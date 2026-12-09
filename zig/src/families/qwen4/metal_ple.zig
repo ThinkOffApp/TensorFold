@@ -26,6 +26,8 @@ pub fn from(a: std.mem.Allocator, c: *const cfg.Config, original: []const u8, co
     body = try edit.once(mem, body, "constexpr int TAPS = 4;", try std.fmt.allocPrint(mem, "constexpr int TAPS = {d};", .{c.ple_conv}));
     body = try edit.once(mem, body, "constexpr int DIL = 3;", try std.fmt.allocPrint(mem, "constexpr int DIL = {d};", .{c.ngram}));
     gate = try edit.once(mem, gate, "float(bfloat(gd)) / float(bfloat(metal::precise::sqrt(float(D))))", "float(bfloat(gd)) / metal::precise::sqrt(float(D))");
+    // Avoid metal::sign() on a bfloat-converted float, which can be miscompiled on newer Apple Silicon GPUs / Metal backends for negative inputs.
+    gate = try edit.once(mem, gate, "metal::sign(g1) * root", "(g1 > 0.0f ? root : (g1 < 0.0f ? -root : 0.0f))");
     // torch SiLU reads the BF16 convolution result and rounds the activation once.
     body = try edit.once(mem, body, "float(bfloat(yb * bsig(yb)))", "float(bfloat(yb >= 0.0f ? yb / (1.0f + metal::precise::exp(-yb)) : (yb * metal::precise::exp(yb)) / (1.0f + metal::precise::exp(yb))))");
     return std.mem.concat(a, u8, &.{ "#include <metal_stdlib>\nusing namespace metal;\ntypedef bfloat bfloat16_t;\n", try edit.function(original, "inline float bsig("), "\n", gate, "\n", body, "\n" });
