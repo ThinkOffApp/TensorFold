@@ -1,0 +1,3 @@
+shaders/spv/
+out/
+*.o
