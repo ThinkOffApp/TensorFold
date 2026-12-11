@@ -532,10 +532,36 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
                 }
             }
             var n_tiles: usize = 0;
+            const use_ane_moe = (comptime @hasDecl(G, "runMoeAneJobs")) and !prof_detail and n >= 512 and blk_am: {
+                const raw_am = std.c.getenv("TF_WO_ANE_MOE") orelse break :blk_am false;
+                break :blk_am !std.mem.eql(u8, std.mem.span(raw_am), "0");
+            };
+            const ane_m_tile: usize = if (n >= 2048) 128 else 64;
+            const ane_quota: usize = if (use_ane_moe) blk_q: {
+                if (std.c.getenv("TF_WO_ANE_MOE_EXP")) |ptr| {
+                    break :blk_q std.fmt.parseInt(usize, std.mem.span(ptr), 10) catch 128;
+                }
+                break :blk_q 128;
+            } else 0;
+            const MoeJob = if (comptime @hasDecl(G, "MoeAneJob")) G.MoeAneJob else struct { eid: u32, count: u32, rows: []const u32, out_idx: []const u32 };
+            var ane_jobs_buf: [256]MoeJob = undefined;
+            var n_ane_jobs: usize = 0;
+
             var base_pair: usize = 0;
             for (0..c.experts) |eid| {
                 const cnt: usize = exp_counts[eid];
                 var p_off: usize = 0;
+                if (use_ane_moe and n_ane_jobs < ane_quota and cnt >= 32) {
+                    const ane_take = @min(ane_m_tile, cnt);
+                    ane_jobs_buf[n_ane_jobs] = .{
+                        .eid = @intCast(eid),
+                        .count = @intCast(ane_take),
+                        .rows = sorted_rows[base_pair..][0..ane_take],
+                        .out_idx = sorted_slots[base_pair..][0..ane_take],
+                    };
+                    n_ane_jobs += 1;
+                    p_off = ane_take;
+                }
                 while (p_off < cnt) : (p_off += 32) {
                     const take = @min(32, cnt - p_off);
                     var tile: ExpertTile = .{ .eid = @intCast(eid), .count = @intCast(take), .row = @splat(0), .out_idx = @splat(0) };
@@ -548,15 +574,24 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
                 }
                 base_pair += cnt;
             }
-            try e.backend.write(buf, tiles_offset, std.mem.sliceAsBytes(tiles_host[0..n_tiles]));
+            if (n_tiles > 0) try e.backend.write(buf, tiles_offset, std.mem.sliceAsBytes(tiles_host[0..n_tiles]));
 
-            // 2. Full-macro fused Gate+Up+SwiGLU and Down simdgroup_matrix GEMM across all N tokens.
+            // 2. Full-macro fused Gate+Up+SwiGLU and Down simdgroup_matrix GEMM across GPU tiles.
             const t_gu = if (prof_detail) @TypeOf(ec.*).now() else 0;
-            try e.gpu.moeExpertsGateUpActSg(pools, mix_all, buf, tiles_offset, n_tiles, act_all);
+            if (n_tiles > 0) try e.gpu.moeExpertsGateUpActSg(pools, mix_all, buf, tiles_offset, n_tiles, act_all);
             if (prof_detail) { try e.gpu.submit(); try e.backend.drain(); ns_p2_gu += @TypeOf(ec.*).now() - t_gu; try e.gpu.begin(); }
             const t_dn = if (prof_detail) @TypeOf(ec.*).now() else 0;
-            try e.gpu.moeExpertsDownSg(pools, act_all, buf, tiles_offset, n_tiles, ys_all);
+            if (n_tiles > 0) try e.gpu.moeExpertsDownSg(pools, act_all, buf, tiles_offset, n_tiles, ys_all);
             if (prof_detail) { try e.gpu.submit(); try e.backend.drain(); ns_p2_dn += @TypeOf(ec.*).now() - t_dn; try e.gpu.begin(); }
+
+            if (n_ane_jobs > 0) {
+                // Submit GPU's routed MoE tiles asynchronously, then run ANE's disjoint expert jobs concurrently on CPU+ANE!
+                try e.gpu.submit();
+                const ane_ok = e.gpu.runMoeAneJobs(pools, mix_all, ys_all, ane_jobs_buf[0..n_ane_jobs], ane_m_tile);
+                try e.backend.drain();
+                try e.gpu.begin();
+                if (!ane_ok) return error.Qwen4RoutedShape;
+            }
 
             // 3. Shared expert in 1024-token chunks (hits MPSMatrixMultiplication / sg64) into y_all.
             const t_sh = if (prof_detail) @TypeOf(ec.*).now() else 0;

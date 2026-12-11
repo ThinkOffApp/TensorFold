@@ -490,6 +490,29 @@ pub fn Gpu(comptime M: type) type {
         pub fn hasMoeSgGemm(g: *const Self) bool {
             return if (g.experts) |ex| ex.hasSgGemm() else false;
         }
+        pub const MoeAneJob = if (@hasDecl(M, "ane_matmul")) M.ane_matmul.MoeJob else struct { eid: u32, count: u32, rows: []const u32, out_idx: []const u32 };
+        pub fn runMoeAneJobs(g: *Self, pools: Model.Pools, mix_all: Tensor, ys_all: Tensor, jobs: []const MoeAneJob, m_tile: usize) bool {
+            if (comptime !@hasDecl(M, "ane_matmul")) return false;
+            _ = g;
+            const gate = pools.gate;
+            const up = pools.up;
+            const down = pools.down;
+            const mix_ptr: [*]const u16 = @ptrCast(@alignCast(mix_all.buffer.contents() + mix_all.offset));
+            const ys_ptr: [*]u16 = @ptrCast(@alignCast(ys_all.buffer.contents() + ys_all.offset));
+            const map_ptr: [*]const u32 = @ptrCast(@alignCast(pools.slot_map.contents() + pools.map_offset));
+            return M.ane_matmul.runMoeJobs(
+                jobs,
+                m_tile,
+                gate.k,
+                gate.n,
+                mix_ptr,
+                ys_ptr,
+                map_ptr,
+                .{ .w = gate.weight.contents() + gate.w_offset, .s = gate.scales.contents() + gate.s_offset, .gs = @ptrCast(@alignCast(gate.globals.contents())), .w_stride = gate.w_stride, .s_stride = gate.s_stride, .q2 = gate.q2 },
+                .{ .w = up.weight.contents() + up.w_offset, .s = up.scales.contents() + up.s_offset, .gs = @ptrCast(@alignCast(up.globals.contents())), .w_stride = up.w_stride, .s_stride = up.s_stride, .q2 = up.q2 },
+                .{ .w = down.weight.contents() + down.w_offset, .s = down.scales.contents() + down.s_offset, .gs = @ptrCast(@alignCast(down.globals.contents())), .w_stride = down.w_stride, .s_stride = down.s_stride, .q2 = down.q2 },
+            );
+        }
         pub fn moeExpertsGateUpActSg(g: *Self, pools: Model.Pools, x: Tensor, tiles: M.Buffer, tiles_offset: usize, n_tiles: usize, act: Tensor) !void {
             const gate = pools.gate;
             const up = pools.up;
