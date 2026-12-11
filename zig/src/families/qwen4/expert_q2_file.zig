@@ -6,8 +6,9 @@
 //! open (beside it as NAME.part, renamed when complete); without it a missing or mismatched file fails the open.
 //! Layout: a header page, then key k's slot codes (`stride` bytes, the cache's 2-bit codes stride) at
 //! `header_len + k * stride`. The header names the key count, the stride and a fingerprint of the checkpoint's
-//! expert layout (every key's FP4 run, the split pieces, the files' sizes), so a file made from another checkpoint,
-//! or with another set of keys (an MTP head's experts), is refused.
+//! expert layout (every key's FP4 run, the split pieces, the files' sizes), so a file made from another checkpoint
+//! is refused. A file may hold fewer keys than the cache has: the keys after its own (an MTP head's experts, one
+//! more layer after the model's, mtp_experts.zig) are converted as they are read.
 const std = @import("std");
 const builtin = @import("builtin");
 const fsr = @import("core").fsr;
@@ -46,7 +47,10 @@ pub fn resolve(buf: []u8, name: []const u8, beside: []const u8) ![:0]const u8 {
     return std.fmt.bufPrintSentinel(buf, "{s}/{s}", .{ dir, name }, 0);
 }
 
-pub fn fingerprint(files: []const fsr.file.File, runs: []const fsr.reader.Span, splits: []const source.Split, stride: usize) u64 {
+/// What the file's keys were made from: `files[0..own]` are the checkpoint's own files (an attached MTP experts
+/// file after them is not), the virtual split file is `files.len`, and `runs` are the file's keys' FP4 runs (the
+/// first keys of the cache's). The same value with or without an attached file after the checkpoint's own.
+pub fn fingerprint(files: []const fsr.file.File, own: usize, runs: []const fsr.reader.Span, splits: []const source.Split, stride: usize) u64 {
     var h = std.hash.Wyhash.init(0x7146_3471_3271);
     const put = struct {
         fn f(x: *std.hash.Wyhash, v: u64) void {
@@ -56,13 +60,15 @@ pub fn fingerprint(files: []const fsr.file.File, runs: []const fsr.reader.Span, 
     put(&h, version);
     put(&h, stride);
     put(&h, runs.len);
-    for (files) |f| put(&h, f.size);
+    for (files[0..own]) |f| put(&h, f.size);
     for (runs) |r| {
-        put(&h, r.file);
+        put(&h, if (r.file == files.len) own else r.file);
         put(&h, r.offset);
         put(&h, r.length);
     }
+    // the checkpoint's own splits (the catalog cuts them before an attached file's, which are left out)
     for (splits) |sp| for (sp.pieces[0..sp.count]) |p| {
+        if (p.file >= own) continue;
         put(&h, p.file);
         put(&h, p.offset);
         put(&h, p.length);
@@ -119,15 +125,21 @@ pub fn write(a: std.mem.Allocator, path: [:0]const u8, src: source.Source, keys:
     if (!builtin.is_test) std.debug.print("QWEN4_EXPERT_Q2_FILE wrote {s} keys={d} stride={d} bytes={d} ({d:.2} GiB) fp4_read_mb={d:.1} in {d:.1} s\n", .{ path, keys, stride, total, @as(f64, @floatFromInt(total)) / 1073741824.0, @as(f64, @floatFromInt(stats.bytes)) / 1048576.0, s });
 }
 
-/// Opens `path` for the cache's reads (uncached unless `cached`) after checking its header and size.
-pub fn open(path: [:0]const u8, keys: usize, stride: usize, print_fp: u64, cached: bool) !fsr.file.File {
+/// The cache's keys and how they were cataloged, to check a file against (see `fingerprint`).
+pub const Layout = struct { files: []const fsr.file.File, own: usize, runs: []const fsr.reader.Span, splits: []const source.Split, stride: usize };
+
+/// Opens `path` for the cache's reads (uncached unless `cached`) after checking its header and size against the
+/// first `keys` of `l` (the file's own count, at most all of them).
+pub fn open(path: [:0]const u8, l: Layout, cached: bool) !struct { file: fsr.file.File, keys: usize } {
     const f = (if (cached) fsr.file.File.openCached(path) else fsr.file.File.open(path)) catch return error.Qwen4ExpertQ2FileMissing;
     errdefer f.close();
     var h: Header = undefined;
     if (try f.readAt(0, std.mem.asBytes(&h), 0) != @sizeOf(Header)) return error.Qwen4ExpertQ2FileMismatch;
-    if (!std.mem.eql(u8, &h.magic, &magic) or h.version != version or h.keys != keys or h.stride != stride or h.fingerprint != print_fp) return error.Qwen4ExpertQ2FileMismatch;
-    if (f.size != header_len + @as(u64, keys) * stride) return error.Qwen4ExpertQ2FileMismatch;
-    return f;
+    if (!std.mem.eql(u8, &h.magic, &magic) or h.version != version or h.stride != l.stride or h.keys == 0 or h.keys > l.runs.len) return error.Qwen4ExpertQ2FileMismatch;
+    const keys: usize = @intCast(h.keys);
+    if (h.fingerprint != fingerprint(l.files, l.own, l.runs[0..keys], l.splits, l.stride)) return error.Qwen4ExpertQ2FileMismatch;
+    if (f.size != header_len + @as(u64, keys) * l.stride) return error.Qwen4ExpertQ2FileMismatch;
+    return .{ .file = f, .keys = keys };
 }
 
 fn nowNs() u64 {
@@ -162,13 +174,16 @@ test "expert q2 file: written once, read back as the on-the-fly 2-bit reads, ref
     const pool = try read_pool.Pool.create(t.allocator, 2, 600);
     defer pool.destroy();
     const fly: source.Source = .{ .files = &files, .splits = &splits, .q2_runs = &runs, .pool = pool };
-    const fp = fingerprint(&files, &runs, &splits, stride);
+    const fp = fingerprint(&files, files.len, &runs, &splits, stride);
     try write(t.allocator, out, fly, runs.len, stride, fp);
-    const pre = try open(out, runs.len, stride, fp, true);
+    const layout: Layout = .{ .files = &files, .own = files.len, .runs = &runs, .splits = &splits, .stride = stride };
+    const opened = try open(out, layout, true);
+    const pre = opened.file;
+    try t.expectEqual(runs.len, opened.keys);
     var all = [_]fsr.file.File{ files[0], pre };
     defer pre.close();
     try t.expectEqual(header_len + runs.len * stride, pre.size);
-    const from_file: source.Source = .{ .files = &files, .splits = &splits, .q2_runs = &runs, .pre_files = &all, .pool = pool };
+    const from_file: source.Source = .{ .files = &files, .splits = &splits, .q2_runs = &runs, .pre_files = &all, .pre_keys = runs.len, .pool = pool };
     var stats: fsr.reader.Stats = .{};
     for (0..runs.len) |key| {
         var want: [stride]u8 = undefined;
@@ -189,7 +204,36 @@ test "expert q2 file: written once, read back as the on-the-fly 2-bit reads, ref
     try t.expectEqualSlices(u8, &want_b, &got_b);
     // another layout (a run moved), another key count or stride: refused
     const moved = [_]fsr.reader.Span{ runs[0], runs[1], .{ .file = 0, .offset = 1300, .length = 600 } };
-    try t.expectError(error.Qwen4ExpertQ2FileMismatch, open(out, runs.len, stride, fingerprint(&files, &moved, &splits, stride), true));
-    try t.expectError(error.Qwen4ExpertQ2FileMismatch, open(out, runs.len + 1, stride, fp, true));
-    try t.expectError(error.Qwen4ExpertQ2FileMissing, open(".zig-cache/tmp/tf-no-such-file.q2", runs.len, stride, fp, true));
+    var l2 = layout;
+    l2.runs = &moved;
+    try t.expectError(error.Qwen4ExpertQ2FileMismatch, open(out, l2, true));
+    l2 = layout;
+    l2.runs = runs[0..2];
+    try t.expectError(error.Qwen4ExpertQ2FileMismatch, open(out, l2, true));
+    l2 = layout;
+    l2.stride = stride + 2;
+    try t.expectError(error.Qwen4ExpertQ2FileMismatch, open(out, l2, true));
+    try t.expectError(error.Qwen4ExpertQ2FileMissing, open(".zig-cache/tmp/tf-no-such-file.q2", layout, true));
+    // a cache with one more key after the file's (an MTP head's layer): the file covers its own keys, the new one
+    // is converted as it is read
+    const more = [_]fsr.reader.Span{ runs[0], runs[1], runs[2], .{ .file = 0, .offset = 2400, .length = 600 } };
+    var l3 = layout;
+    l3.runs = &more;
+    const prefix = try open(out, l3, true);
+    defer prefix.file.close();
+    try t.expectEqual(runs.len, prefix.keys);
+    var all3 = [_]fsr.file.File{ files[0], prefix.file };
+    const mixed: source.Source = .{ .files = &files, .splits = &splits, .q2_runs = &more, .pre_files = &all3, .pre_keys = prefix.keys, .pool = pool };
+    var want3: [stride]u8 = undefined;
+    q2.transcodeTable(&want3, bytes[2400..3000]);
+    var got3: [stride]u8 = undefined;
+    var got0: [stride]u8 = undefined;
+    var want0: [stride]u8 = undefined;
+    q2.transcodeTable(&want0, bytes[100..700]);
+    try mixed.readMany(&.{
+        .{ .span = .{ .file = source.q2File(files.len), .offset = 3 << source.split_shift, .length = stride }, .destination = &got3 },
+        .{ .span = .{ .file = source.q2File(files.len), .offset = 0, .length = stride }, .destination = &got0 },
+    }, &stats);
+    try t.expectEqualSlices(u8, &want3, &got3);
+    try t.expectEqualSlices(u8, &want0, &got0);
 }

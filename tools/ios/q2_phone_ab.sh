@@ -16,6 +16,12 @@
 #   the cache's reader pool cold, then again, then shuffled; QWEN4_FLASH lines with GB/s);
 #   LAT (default 1): TF_QWEN4_LAT=1, the per-token time split (QWEN4_LAT_SUMMARY). Every run also sets
 #   TF_QWEN4_EXPERT_READ_TIME=1: the readers' pread and 4-to-2-bit conversion times (QWEN4_EXPERT_READ_TIME).
+#   SEQ=mtp: instead, the MTP A/B with the 2-bit file in every run (Q2_FILE, default
+#   Qwen4-35B-A3B-NVFP4.experts_q2, in the model folder; the MTP head's 4-bit experts are
+#   mtp_experts_nvfp4.safetensors in the model folder): a forced 400-token decode, then the same greedy chat turn
+#   (MTP_PROMPT) with MTP off, on (TF_QWEN4_MTP=1, one token drafted a forward), off, on. MTP needs the model's own
+#   tokens, so its runs are chat turns, not forced ids. Each turn prints QWEN4_DECODE (TF_QWEN4_DECODE_LOG=1):
+#   tokens a forward, decode tok/s, GPU ms a forward (and a token, computed); the replies must be the same.
 # Output: OUT_DIR/<run>.log (the app's console) and OUT_DIR/summary.txt.
 set -u
 dev=${1:?DEVICE}; out=${2:?OUT_DIR}
@@ -101,6 +107,37 @@ ids_of() { $G -E '^TFQ4 autogreedy ids ' "$out/$1.log" | tail -1 | sed 's/^TFQ4 
 
 say "q2 phone A/B on $dev, $bundle, cache $cache_mb MB, $(date '+%Y-%m-%d %H:%M:%S %Z')"
 forced='"TF_QWEN4_AUTOGREEDY":"400","TF_QWEN4_FORCED_IDS":"forced400.bin"'
+
+# One chat turn's decode line: tokens a forward, tok/s, GPU ms a forward and a token.
+report_decode() {
+  local d=$($G -E '^QWEN4_DECODE ' "$out/$1.log" | tail -1)
+  local tpp=$(kv "$d" tokens_per_pass) gpp=$(kv "$d" gpu_ms_per_pass)
+  say "   decode: fed $(kv "$d" fed) passes $(kv "$d" passes) tokens_per_forward $tpp accepted $(kv "$d" accepted) tok_s $(kv "$d" tok_s) gpu_ms_per_forward $gpp gpu_ms_per_token $(awk -v g="${gpp:-0}" -v t="${tpp:-0}" 'BEGIN{ if (t > 0) printf "%.2f", g / t; else print "?" }') ms_one_row $(kv "$d" ms_one_row) ms_two_row $(kv "$d" ms_two_row) ms_head $(kv "$d" ms_head) demand_ms_per_forward $(kv "$d" demand_ms_per_pass)"
+  $G -E '^QWEN4_MTP' "$out/$1.log" | sed 's/^/   /' | tee -a "$summary"
+}
+reply_of() { awk '/^TFQ4 reply: /{on=1; sub(/^TFQ4 reply: /,"")} /^TFQ4 rc /{on=0} on' "$out/$1.log"; }
+
+if [[ ${SEQ:-q2} == mtp ]]; then
+  q2_file=${Q2_FILE:-Qwen4-35B-A3B-NVFP4.experts_q2}
+  file_env=",\"TF_QWEN4_EXPERT_Q2_FILE\":$(json_str "$q2_file"),\"TF_QWEN4_DECODE_LOG\":\"1\""
+  mtp_prompt=${MTP_PROMPT:-Explain how a refrigerator works, step by step, in about 300 words.}
+  chat="\"TF_QWEN4_AUTOCHAT\":$(json_str "$mtp_prompt")"
+  launch forced_q2f 1 "$forced$file_env" || exit $?
+  report_forced forced_q2f
+  for name m in chat_mtp0a 0 chat_mtp1a 1 chat_mtp0b 0 chat_mtp1b 1; do
+    sleep $gap
+    launch $name 1 "$chat$file_env,\"TF_QWEN4_MTP\":\"$m\"" || exit $?
+    say "   TF_QWEN4_MTP=$m"
+    report_chat $name
+    report_decode $name
+  done
+  ref=$(reply_of chat_mtp0a)
+  for name in chat_mtp1a chat_mtp0b chat_mtp1b; do
+    [[ "$(reply_of $name)" == "$ref" ]] && say "reply $name: same as chat_mtp0a" || say "reply $name: DIFFERS from chat_mtp0a"
+  done
+  say "done $(date '+%H:%M:%S'); logs in $out"
+  exit 0
+fi
 if [[ ${FLASH:-1} == 1 ]]; then
   launch flash 0 '"TF_QWEN4_AUTOFLASH":"1"' || exit $?
   $G -E '^QWEN4_FLASH|^TFQ4 autoflash' "$out/flash.log" | sed 's/^/   /' | tee -a "$summary"
