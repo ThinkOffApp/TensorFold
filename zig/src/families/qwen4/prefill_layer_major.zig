@@ -264,16 +264,23 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
         var off: usize = 0;
         if (p1_wide) {
             if (layer.ple) {
-                while (off < n) : (off += chunk) {
-                    const len = @min(chunk, n - off);
+                const ple_step = if (state.lean) chunk_p1 else chunk;
+                while (off < n) : (off += ple_step) {
+                    const len = @min(ple_step, n - off);
                     const src_frame: usize = if (state.lean) 2 else len + 1;
                     state.base_pos = start_pos + off;
                     state.pos = start_pos + off;
                     state.rows = len;
                     state.recorded[i] = false;
-                    try e.scratch.rewind(0);
-                    ops.hc_normed = null;
-                    _ = try ops.ple(i, state, tokens[off..][0..len], rowsOf(h_all, off, len));
+                    if (state.lean) {
+                        try p1_scratch.rewind(base_sg);
+                        ops_p1.hc_normed = null;
+                        _ = try ops_p1.ple(i, state, tokens[off..][0..len], rowsOf(h_all, off, len));
+                    } else {
+                        try e.scratch.rewind(0);
+                        ops.hc_normed = null;
+                        _ = try ops.ple(i, state, tokens[off..][0..len], rowsOf(h_all, off, len));
+                    }
                     try copyLayerRange(e.backend, state, src_frame, l.ple);
                 }
             }
