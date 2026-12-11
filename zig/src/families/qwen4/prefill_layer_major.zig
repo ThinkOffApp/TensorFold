@@ -250,6 +250,10 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
     var ns_qsa_proj: u64 = 0;
     var ns_qsa_kern: u64 = 0;
     var ns_post: u64 = 0;
+    var ns_p2_gu: u64 = 0;
+    var ns_p2_dn: u64 = 0;
+    var ns_p2_sh: u64 = 0;
+    var ns_p2_wb: u64 = 0;
 
     const p1_avail = act_bytes + ys_bytes;
     const p1_wide = moe_sg and p1WideEnabled() and n >= 64 and p1_avail >= 6 * 1024 * 1024;
@@ -545,11 +549,16 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
             try e.backend.write(buf, tiles_offset, std.mem.sliceAsBytes(tiles_host[0..n_tiles]));
 
             // 2. Full-macro fused Gate+Up+SwiGLU and Down simdgroup_matrix GEMM across all N tokens.
+            const t_gu = if (prof_detail) @TypeOf(ec.*).now() else 0;
             try e.gpu.moeExpertsGateUpActSg(pools, mix_all, buf, tiles_offset, n_tiles, act_all);
+            if (prof_detail) { try e.gpu.submit(); try e.backend.drain(); ns_p2_gu += @TypeOf(ec.*).now() - t_gu; try e.gpu.begin(); }
+            const t_dn = if (prof_detail) @TypeOf(ec.*).now() else 0;
             try e.gpu.moeExpertsDownSg(pools, act_all, buf, tiles_offset, n_tiles, ys_all);
+            if (prof_detail) { try e.gpu.submit(); try e.backend.drain(); ns_p2_dn += @TypeOf(ec.*).now() - t_dn; try e.gpu.begin(); }
 
-            // 3. Shared expert in 256-token chunks (hits tf_wo_mlx8_gemm_sg64) into y_all.
-            const sh_chunk: usize = 256;
+            // 3. Shared expert in 512-token chunks (hits tf_wo_mlx8_gemm_sg64) into y_all.
+            const t_sh = if (prof_detail) @TypeOf(ec.*).now() else 0;
+            const sh_chunk: usize = 512;
             off = 0;
             while (off < n) : (off += sh_chunk) {
                 const len = @min(sh_chunk, n - off);
@@ -563,17 +572,20 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
                 try e.gpu.swiglu(sg, su, sa);
                 try e.gpu.project(r.shared.down, sa, y_s);
             }
+            if (prof_detail) { try e.gpu.submit(); try e.backend.drain(); ns_p2_sh += @TypeOf(ec.*).now() - t_sh; try e.gpu.begin(); }
 
-            // 4. Combine routed + shared and writeback into h_all.
+            // 4. Combine routed + shared and writeback into h_all (batched up to 2048 rows).
+            const t_wb = if (prof_detail) @TypeOf(ec.*).now() else 0;
             try e.gpu.moeCombineShared(ys_all, weights_all, y_all, c.top_k);
             off = 0;
-            while (off < n) : (off += chunk) {
-                const len = @min(chunk, n - off);
+            while (off < n) : (off += 2048) {
+                const len = @min(@as(usize, 2048), n - off);
                 try e.scratch.rewind(0);
                 ops.hc_normed = null;
                 _ = try ops.writeback(rowsOf(h_all, off, len), rowsOf(y_all, off, len), rowsOf(inj_all, off, len));
                 try ops.flushWriteback();
             }
+            if (prof_detail) { try e.gpu.submit(); try e.backend.drain(); ns_p2_wb += @TypeOf(ec.*).now() - t_wb; try e.gpu.begin(); }
         } else {
             off = 0;
             while (off < n) : (off += chunk) {
@@ -608,6 +620,12 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
                 @as(f64, @floatFromInt(ns_qsa_proj)) / 1e6,
                 @as(f64, @floatFromInt(ns_qsa_kern)) / 1e6,
                 @as(f64, @floatFromInt(ns_post)) / 1e6,
+            });
+            std.debug.print("QWEN4_P2_DETAIL gate_up={d:.1} down={d:.1} shared={d:.1} comb_wb={d:.1}\n", .{
+                @as(f64, @floatFromInt(ns_p2_gu)) / 1e6,
+                @as(f64, @floatFromInt(ns_p2_dn)) / 1e6,
+                @as(f64, @floatFromInt(ns_p2_sh)) / 1e6,
+                @as(f64, @floatFromInt(ns_p2_wb)) / 1e6,
             });
         }
     }
