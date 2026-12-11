@@ -602,6 +602,46 @@ struct Qwen4CombineArgs {
     out[r * ulong(a.hidden) + j] = tf_wo_round(acc);
 }
 
+struct Qwen4CombineWbArgs {
+    int hidden;
+    int topk;
+    int streams;
+    int round_mid;
+};
+
+// Bit-exact fusion of qwen4_combine (shared_in_out=1) + qwen4_hc_pointwise (op=0 branch writeback).
+// Eliminates intermediate y_all write/read, 3x 64-bit integer divisions per element, and one full dispatch.
+[[kernel]] void qwen4_combine_writeback(
+    device const ushort* y [[buffer(0)]],
+    device const float* weight [[buffer(1)]],
+    device const ushort* shared [[buffer(2)]],
+    device const ushort* inj [[buffer(3)]],
+    device ushort* h [[buffer(4)]],
+    constant Qwen4CombineWbArgs& a [[buffer(5)]],
+    uint2 g [[thread_position_in_grid]]) {
+    const ulong r = g.y;
+    const ulong j = g.x;
+    if (int(j) >= a.hidden) return;
+    const ulong stride = ulong(a.topk + 1);
+    const ulong hidden = ulong(a.hidden);
+    float acc = 0.0f;
+    for (int k = 0; k < a.topk; k++) {
+        const float yk = tf_wo_bf(y[(r * stride + ulong(k)) * hidden + j]);
+        acc = fma(yk, weight[r * stride + ulong(k)], acc);
+    }
+    const float sh = tf_wo_bf(shared[r * hidden + j]);
+    acc = fma(sh, weight[r * stride + ulong(a.topk)], acc);
+    const float bx = tf_wo_bf(tf_wo_round(acc));
+    device ushort* hr = h + r * ulong(a.streams) * hidden + j;
+    const device ushort* injr = inj + r * ulong(a.streams);
+    for (int s = 0; s < a.streams; s++) {
+        const ulong off = ulong(s) * hidden;
+        const float g_val = tf_wo_bf(injr[s]);
+        const float res = tf_wo_bf(hr[off]);
+        hr[off] = tf_wo_round(a.round_mid ? (res + tf_wo_bf(tf_wo_round(bx * g_val))) : fma(bx, g_val, res));
+    }
+}
+
 // ============================================================================
 // Full-macro expert-grouped NVFP4 simdgroup_matrix GEMM kernels for prefill.
 // ============================================================================

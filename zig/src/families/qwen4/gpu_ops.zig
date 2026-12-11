@@ -238,8 +238,8 @@ pub fn Ops(comptime G: type) type {
             o.enter();
             defer o.leave(.writeback);
             // The residual is the only live input after its boundary, so this is the declared exact in-place view.
-            if (comptime fusing) if (o.fuses() and h.rows == 1) {
-                // Decode: the next boundary's norm applies it (hcNorm), in the same dispatch.
+            if (comptime fusing) if (o.fuses() and h.rows <= 2048) {
+                // Fuse writeback into the next boundary's hcNorm (qwen4_hc_wb_norm) in one dispatch.
                 try o.flushWriteback();
                 o.pending_wb = .{ .h = h, .branch = branch, .injection = injection };
                 return h;

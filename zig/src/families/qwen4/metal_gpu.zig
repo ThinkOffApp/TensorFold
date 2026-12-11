@@ -379,6 +379,20 @@ pub fn Gpu(comptime M: type) type {
             if (ys.rows != out.rows * (topk + 1) or ys.width != out.width or weight.rows != out.rows or weight.width != topk + 1) return error.Qwen4RoutedShape;
             try g.experts.?.encodeCombine(try g.encoder(), .{ .buffer = ys.buffer, .offset = ys.offset }, .{ .buffer = weight.buffer, .offset = weight.offset }, .{ .buffer = out.buffer, .offset = out.offset }, out.rows, .{ .hidden = @intCast(out.width), .topk = @intCast(topk), .shared_in_out = 1 });
         }
+        /// Bit-exact fusion of moeCombineShared + branch writeback into h.
+        pub fn moeCombineWriteback(g: *Self, ys: Tensor, weight: Tensor, shared: Tensor, inj: Tensor, h: Tensor, topk: usize) !void {
+            if (ys.rows != shared.rows * (topk + 1) or ys.width != shared.width or weight.rows != shared.rows or weight.width != topk + 1 or h.rows != shared.rows or h.width != g.c.wide() or inj.rows != shared.rows or inj.width != g.c.streams) return error.Qwen4RoutedShape;
+            try g.experts.?.encodeCombineWriteback(
+                try g.encoder(),
+                .{ .buffer = ys.buffer, .offset = ys.offset },
+                .{ .buffer = weight.buffer, .offset = weight.offset },
+                .{ .buffer = shared.buffer, .offset = shared.offset },
+                .{ .buffer = inj.buffer, .offset = inj.offset },
+                .{ .buffer = h.buffer, .offset = h.offset },
+                shared.rows,
+                .{ .hidden = @intCast(shared.width), .topk = @intCast(topk), .streams = @intCast(g.c.streams), .round_mid = @intFromEnum(g.rounding) },
+            );
+        }
         pub fn hasMoeSgGemm(g: *const Self) bool {
             return if (g.experts) |ex| ex.hasSgGemm() else false;
         }

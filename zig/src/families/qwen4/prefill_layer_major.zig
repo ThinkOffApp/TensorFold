@@ -575,16 +575,20 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
             }
             if (prof_detail) { try e.gpu.submit(); try e.backend.drain(); ns_p2_sh += @TypeOf(ec.*).now() - t_sh; try e.gpu.begin(); }
 
-            // 4. Combine routed + shared and writeback into h_all (batched up to 2048 rows).
+            // 4. Fused combine (routed + shared) and branch writeback into h_all in one dispatch.
             const t_wb = if (prof_detail) @TypeOf(ec.*).now() else 0;
-            try e.gpu.moeCombineShared(ys_all, weights_all, y_all, c.top_k);
-            off = 0;
-            while (off < n) : (off += 2048) {
-                const len = @min(@as(usize, 2048), n - off);
-                try e.scratch.rewind(0);
-                ops.hc_normed = null;
-                _ = try ops.writeback(rowsOf(h_all, off, len), rowsOf(y_all, off, len), rowsOf(inj_all, off, len));
-                try ops.flushWriteback();
+            if (comptime @hasDecl(G, "moeCombineWriteback")) {
+                try e.gpu.moeCombineWriteback(ys_all, weights_all, y_all, inj_all, h_all, c.top_k);
+            } else {
+                try e.gpu.moeCombineShared(ys_all, weights_all, y_all, c.top_k);
+                off = 0;
+                while (off < n) : (off += 2048) {
+                    const len = @min(@as(usize, 2048), n - off);
+                    try e.scratch.rewind(0);
+                    ops.hc_normed = null;
+                    _ = try ops.writeback(rowsOf(h_all, off, len), rowsOf(y_all, off, len), rowsOf(inj_all, off, len));
+                    try ops.flushWriteback();
+                }
             }
             if (prof_detail) { try e.gpu.submit(); try e.backend.drain(); ns_p2_wb += @TypeOf(ec.*).now() - t_wb; try e.gpu.begin(); }
         } else {

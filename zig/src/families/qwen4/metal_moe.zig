@@ -60,6 +60,13 @@ pub const CombineArgs = extern struct {
     pad: i32 = 0,
 };
 
+pub const CombineWbArgs = extern struct {
+    hidden: i32,
+    topk: i32,
+    streams: i32,
+    round_mid: i32,
+};
+
 pub const ExpertTile = extern struct {
     eid: u32,
     count: u32,
@@ -136,6 +143,7 @@ pub fn Kernels(comptime metal: type) type {
         group_buf: metal.Buffer,
         route: metal.Pipeline,
         combine: metal.Pipeline,
+        combine_wb: metal.Pipeline,
         /// TF_QWEN4_EXPERT_Q2: the fast forms over 2-bit codes (`loadQ2`); the reference form has none.
         q2: ?Q2 = null,
 
@@ -194,6 +202,8 @@ pub fn Kernels(comptime metal: type) type {
             errdefer route.deinit();
             const combine = try metal.Pipeline.init(device, lib, "qwen4_combine", false);
             errdefer combine.deinit();
+            const combine_wb = try metal.Pipeline.init(device, lib, "qwen4_combine_writeback", false);
+            errdefer combine_wb.deinit();
             if (experts.maxThreads() < 128 or experts.simdWidth() != 32) return error.Qwen4MoeThreads;
             if (experts_fast.maxThreads() < 128 or experts_fast.simdWidth() != 32) return error.Qwen4MoeThreads;
             if (experts_serial.maxThreads() < 128) return error.Qwen4MoeThreads;
@@ -213,6 +223,7 @@ pub fn Kernels(comptime metal: type) type {
                 .group_buf = group_buf,
                 .route = route,
                 .combine = combine,
+                .combine_wb = combine_wb,
             };
         }
 
@@ -251,6 +262,7 @@ pub fn Kernels(comptime metal: type) type {
 
         pub fn deinit(self: *Self) void {
             if (self.q2) |*q| q.deinit();
+            self.combine_wb.deinit();
             self.combine.deinit();
             self.route.deinit();
             self.group_buf.deinit();
@@ -474,6 +486,31 @@ pub fn Kernels(comptime metal: type) type {
             e.setBytes(std.mem.asBytes(&args), 3);
             const hidden: usize = @intCast(args.hidden);
             e.dispatchThreads(metal.Size.of(hidden, rows, 1), metal.Size.of(@min(hidden, 256), 1, 1));
+        }
+
+        /// Bit-exact fusion of encodeCombine(shared_in_out=1) + branch writeback into h.
+        pub fn encodeCombineWriteback(
+            self: *const Self,
+            e: metal.ComputeEncoder,
+            y: Buf,
+            weight: Buf,
+            shared: Buf,
+            inj: Buf,
+            h: Buf,
+            rows: usize,
+            args: CombineWbArgs,
+        ) !void {
+            if (rows == 0 or args.hidden <= 0 or args.topk <= 0 or args.streams <= 0) return error.InvalidQwen4MoeArgs;
+            e.setPipeline(self.combine_wb);
+            e.setBuffer(y.buffer, y.offset, 0);
+            e.setBuffer(weight.buffer, weight.offset, 1);
+            e.setBuffer(shared.buffer, shared.offset, 2);
+            e.setBuffer(inj.buffer, inj.offset, 3);
+            e.setBuffer(h.buffer, h.offset, 4);
+            e.setBytes(std.mem.asBytes(&args), 5);
+            const hidden: usize = @intCast(args.hidden);
+            e.dispatchThreads(metal.Size.of(hidden, rows, 1), metal.Size.of(@min(hidden, 256), 1, 1));
+            e.barrier();
         }
     };
 }
