@@ -315,18 +315,29 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
                         defer if (@hasField(G, "gdn_last_only")) {
                             e.gpu.gdn_last_only = prev_last_only;
                         };
-                        var sub: usize = 0;
-                        while (sub < len) : (sub += chunk) {
-                            const slen = @min(chunk, len - sub);
-                            const src_frame: usize = if (state.lean) 2 else slen + 1;
-                            state.base_pos = start_pos + off + sub;
-                            state.pos = start_pos + off + sub;
-                            state.rows = slen;
+                        if (state.lean) {
+                            state.base_pos = start_pos + off;
+                            state.pos = start_pos + off;
+                            state.rows = len;
                             state.recorded[i] = false;
-                            try e.gpu.delta(w, state, i, rowsOf(input, sub, slen), rowsOf(out, sub, slen), rowsOf(sums, sub, slen));
+                            try e.gpu.delta(w, state, i, input, out, sums);
                             try state.captured(i);
-                            try copyLayerRange(e.backend, state, src_frame, l.conv);
-                            try copyLayerRange(e.backend, state, src_frame, l.recurrent);
+                            try copyLayerRange(e.backend, state, 2, l.conv);
+                            try copyLayerRange(e.backend, state, 2, l.recurrent);
+                        } else {
+                            var sub: usize = 0;
+                            while (sub < len) : (sub += chunk) {
+                                const slen = @min(chunk, len - sub);
+                                const src_frame: usize = slen + 1;
+                                state.base_pos = start_pos + off + sub;
+                                state.pos = start_pos + off + sub;
+                                state.rows = slen;
+                                state.recorded[i] = false;
+                                try e.gpu.delta(w, state, i, rowsOf(input, sub, slen), rowsOf(out, sub, slen), rowsOf(sums, sub, slen));
+                                try state.captured(i);
+                                try copyLayerRange(e.backend, state, src_frame, l.conv);
+                                try copyLayerRange(e.backend, state, src_frame, l.recurrent);
+                            }
                         }
                         try e.gpu.project(w.out, out, rowsOf(y_all, off, len));
                     },
