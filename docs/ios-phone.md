@@ -79,6 +79,26 @@ With routed experts and an expert cache that holds at least one layer's 256 expe
 | `TF_QWEN4_EXPERT_FORECAST_PREFILL` | off | `1` restores next-layer read-ahead during multi-token prompt reading (for comparison) |
 | `TF_QWEN4_PREFILL_STATS` | off | `1` prints per-window and whole-prompt counters: unique experts, misses, MB read, wall, GPU and read time |
 
+The faster prompt-reading kernels are opt-in, because their sums are not added in the same order as the scalar path and the replies can differ from the reference. With none of them set, the engine reads prompts exactly as the reference replies were made (`REFERENCE ALL MATCH` below).
+
+| Switch | Default | Role (not exact) |
+| --- | --- | --- |
+| `TF_WO_MLX8_SG` / `TF_WO_MLX8_SG64` | off | simdgroup-matrix GEMMs for the 8-bit and 4-bit resident weights (32- and 64-row tiles) |
+| `TF_WO_BF16_SG` | off | simdgroup-matrix GEMMs for BF16 weights |
+| `TF_QWEN4_ROUTER_SG` | off | simdgroup-matrix router logits |
+| `TF_QWEN4_QSA_FLASH16` | off | 16-row flash attention |
+| `TF_QWEN4_PREFILL_MOE_SG` / `TF_QWEN4_PREFILL_P1_WIDE` | off | simdgroup-matrix routed-expert GEMMs, and the wide first pass of them |
+| `TF_QWEN4_PREFILL_PREFETCH` | off | reads the next layer's experts while the current layer computes |
+| `TF_QWEN4_PREFILL_MACRO` | `512` | tokens per layer-major pass; the app's fast mode uses `4096` |
+| `TF_WO_ANE_GEMM` / `TF_WO_MPS_GEMM` | off | the resident projections on the Neural Engine (Core ML) or through MPS |
+
+The iPhone app (`tensorfold-iphone`) sets every one of these at each model load: on in its fast mode (MPS off), off in its exact mode (macro `512`). Its fast mode also uses 4-bit resident weights, the 2-bit expert file, `TF_QWEN4_GEMV4_LANES=1`, `TF_QWEN4_Q2_WIDE=3` and `TF_QWEN4_EXPERT_FORECAST=4`. Measured with that fast mode on 11 Dec 2026 (forced 400-token decode):
+
+| Phone | Decode, 2560 MB cache | Decode, 3008 MB cache | Prompt reading |
+| --- | --- | --- | --- |
+| iPhone 18 Pro (A20 Pro) | 23.41, 22.91 tok/s | 25.35 tok/s | 374.6 tok/s (MPS path), 361.6 tok/s (Core ML, Neural Engine) |
+| iPhone 16 Pro Max (8 GB) | 11.11, 11.12 tok/s | 11.62 tok/s | 229.4 tok/s (Core ML, Neural Engine) |
+
 ---
 
 ## What Is Included in This Branch

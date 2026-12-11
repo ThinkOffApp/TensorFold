@@ -155,8 +155,9 @@ pub fn Adapter(comptime wo: type, comptime mtl: type) type {
                     const k_u: usize = @intCast(p.k);
                     const rows_u: usize = @intCast(p.rows);
                     const use_sg = rows_u >= 16 and blk: {
+                        // Opt-in (not bit-exact with the scalar path): unset keeps the reference replies.
                         const raw = std.c.getenv("TF_WO_BF16_SG");
-                        break :blk if (raw) |ptr| !std.mem.eql(u8, std.mem.span(ptr), "0") else true;
+                        break :blk if (raw) |ptr| !std.mem.eql(u8, std.mem.span(ptr), "0") else false;
                     };
                     if (use_sg) {
                         if (rows_u >= 32) if (k.bf16_gemm_sg32) |pipe| {
@@ -252,13 +253,14 @@ pub fn Adapter(comptime wo: type, comptime mtl: type) type {
                             }
                         }
                         const use_sg = rows_u >= 16 and blk: {
+                            // Opt-in (not bit-exact with the scalar path): unset keeps the reference replies.
                             const raw = std.c.getenv("TF_WO_MLX8_SG");
-                            break :blk if (raw) |ptr| !std.mem.eql(u8, std.mem.span(ptr), "0") else true;
+                            break :blk if (raw) |ptr| !std.mem.eql(u8, std.mem.span(ptr), "0") else false;
                         };
                         if (use_sg) {
                             const use_sg64 = rows_u >= 64 and blk64: {
                                 const raw64 = std.c.getenv("TF_WO_MLX8_SG64");
-                                break :blk64 if (raw64) |ptr| !std.mem.eql(u8, std.mem.span(ptr), "0") else true;
+                                break :blk64 if (raw64) |ptr| !std.mem.eql(u8, std.mem.span(ptr), "0") else false;
                             };
                             if (use_sg64) if (if (four) k.mlx4_gemm_sg64 else k.mlx8_gemm_sg64) |pipe| {
                                 enc.setPipeline(pipe);

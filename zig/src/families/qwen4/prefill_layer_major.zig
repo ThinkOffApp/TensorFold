@@ -5,9 +5,10 @@ const cfg = @import("config.zig");
 const graph = @import("graph.zig");
 const shared = @import("hybrid_graph");
 
-/// Default cap per macro-block so temporary device buffers stay <= ~41 MB even on multi-thousand-token prompts
-/// while keeping prompts up to 2048 tokens in a single layer-major pass over flash.
-pub const max_macro_tokens: usize = 2048;
+/// Default cap per macro-block so temporary device buffers stay <= ~10.5 MB even on multi-thousand-token prompts.
+/// TF_QWEN4_PREFILL_MACRO=N raises it (the phone app's fast mode uses 4096: fewer passes over flash, not exact);
+/// unset keeps the 512-token passes the reference replies were made with.
+pub const max_macro_tokens: usize = 512;
 
 pub fn maxMacroTokens() usize {
     const raw = std.c.getenv("TF_QWEN4_PREFILL_MACRO") orelse return max_macro_tokens;
@@ -16,17 +17,17 @@ pub fn maxMacroTokens() usize {
 }
 
 pub fn prefetchEnabled() bool {
-    const raw = std.c.getenv("TF_QWEN4_PREFILL_PREFETCH") orelse return true;
+    const raw = std.c.getenv("TF_QWEN4_PREFILL_PREFETCH") orelse return false;
     return !std.mem.eql(u8, std.mem.span(raw), "0");
 }
 
 pub fn moeSgEnabled() bool {
-    const raw = std.c.getenv("TF_QWEN4_PREFILL_MOE_SG") orelse return true;
+    const raw = std.c.getenv("TF_QWEN4_PREFILL_MOE_SG") orelse return false;
     return !std.mem.eql(u8, std.mem.span(raw), "0");
 }
 
 pub fn p1WideEnabled() bool {
-    const raw = std.c.getenv("TF_QWEN4_PREFILL_P1_WIDE") orelse return true;
+    const raw = std.c.getenv("TF_QWEN4_PREFILL_P1_WIDE") orelse return false;
     return !std.mem.eql(u8, std.mem.span(raw), "0");
 }
 

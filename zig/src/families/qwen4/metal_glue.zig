@@ -322,8 +322,9 @@ pub fn Kernels(comptime metal: type) type {
             try fits(logits, rows * (experts + 1) * 4);
             const a: RouterArgs = .{ .k = @intCast(width), .experts = @intCast(experts), .rows = @intCast(rows) };
             const use_sg = rows >= 32 and width % 64 == 0 and blk: {
+                // Opt-in (not bit-exact with the scalar router): unset keeps the reference replies.
                 const raw = std.c.getenv("TF_QWEN4_ROUTER_SG");
-                break :blk if (raw) |ptr| !std.mem.eql(u8, std.mem.span(ptr), "0") else true;
+                break :blk if (raw) |ptr| !std.mem.eql(u8, std.mem.span(ptr), "0") else false;
             };
             if (use_sg) if (k.router_sg32) |pipe| {
                 e.setPipeline(pipe);

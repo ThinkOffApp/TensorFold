@@ -160,8 +160,9 @@ pub fn Kernels(comptime metal: type) type {
             }
             const scale: f32 = 0.0625;
             const use_flash16 = !any_sparse and p.rows >= 16 and k.flash16_sg != null and blk_f: {
+                // Opt-in (not bit-exact with the scalar attention): unset keeps the reference replies.
                 const raw_f = std.c.getenv("TF_QWEN4_QSA_FLASH16");
-                break :blk_f if (raw_f) |ptr| !std.mem.eql(u8, std.mem.span(ptr), "0") else true;
+                break :blk_f if (raw_f) |ptr| !std.mem.eql(u8, std.mem.span(ptr), "0") else false;
             };
             if (use_flash16) {
                 const Flash16Args = extern struct { rows: i32, scale: f32 };
