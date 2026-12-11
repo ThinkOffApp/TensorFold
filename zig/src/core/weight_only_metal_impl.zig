@@ -42,6 +42,8 @@ pub fn Adapter(comptime wo: type, comptime mtl: type) type {
             mlx4_wide: ?mtl.Pipeline = null,
             mlx4_deepk: ?mtl.Pipeline = null,
             mlx4_wide_4r: ?mtl.Pipeline = null,
+            mlx4_gemm_sg: ?mtl.Pipeline = null,
+            mlx4_gemm_sg32: ?mtl.Pipeline = null,
             pub fn load(device: mtl.Device, text: []const u8, controls: bool) !Kernels {
                 const lib = try mtl.Library.fromSource(device, text, mtl.CompileOptions.mlx());
                 defer lib.deinit();
@@ -95,10 +97,18 @@ pub fn Adapter(comptime wo: type, comptime mtl: type) type {
                 if (mtl.Pipeline.init(device, lib, "tf_wo_mlx4_gemm_wide_4r", false)) |p| {
                     if (p.maxThreads() >= 128 and p.simdWidth() == 32) out.mlx4_wide_4r = p else p.deinit();
                 } else |_| {}
+                if (mtl.Pipeline.init(device, lib, "tf_wo_mlx4_gemm_sg", false)) |p| {
+                    if (p.maxThreads() >= 128 and p.simdWidth() == 32) out.mlx4_gemm_sg = p else p.deinit();
+                } else |_| {}
+                if (mtl.Pipeline.init(device, lib, "tf_wo_mlx4_gemm_sg32", false)) |p| {
+                    if (p.maxThreads() >= 128 and p.simdWidth() == 32) out.mlx4_gemm_sg32 = p else p.deinit();
+                } else |_| {}
                 return out;
             }
             /// The owner must drain its command buffers before releasing these pipelines.
             pub fn deinit(k: *Kernels) void {
+                if (k.mlx4_gemm_sg32) |p| p.deinit();
+                if (k.mlx4_gemm_sg) |p| p.deinit();
                 if (k.mlx4_wide_4r) |p| p.deinit();
                 if (k.mlx4_deepk) |p| p.deinit();
                 if (k.mlx4_wide) |p| p.deinit();
@@ -231,12 +241,12 @@ pub fn Adapter(comptime wo: type, comptime mtl: type) type {
                                 return;
                             }
                         }
-                        const use_sg = !four and rows_u >= 16 and blk: {
+                        const use_sg = rows_u >= 16 and blk: {
                             const raw = std.c.getenv("TF_WO_MLX8_SG");
                             break :blk if (raw) |ptr| !std.mem.eql(u8, std.mem.span(ptr), "0") else true;
                         };
                         if (use_sg) {
-                            if (rows_u >= 32) if (k.mlx8_gemm_sg32) |pipe| {
+                            if (rows_u >= 32) if (if (four) k.mlx4_gemm_sg32 else k.mlx8_gemm_sg32) |pipe| {
                                 enc.setPipeline(pipe);
                                 for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
                                 enc.setBytes(std.mem.asBytes(&p), 5);
@@ -245,7 +255,7 @@ pub fn Adapter(comptime wo: type, comptime mtl: type) type {
                                 enc.barrier();
                                 return;
                             };
-                            if (k.mlx8_gemm_sg) |pipe| {
+                            if (if (four) k.mlx4_gemm_sg else k.mlx8_gemm_sg) |pipe| {
                                 enc.setPipeline(pipe);
                                 for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
                                 enc.setBytes(std.mem.asBytes(&p), 5);
