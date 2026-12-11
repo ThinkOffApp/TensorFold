@@ -266,7 +266,8 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
     }
     var ops_p1 = ops;
     ops_p1.scratch = &p1_scratch;
-    const mps_on = if (std.c.getenv("TF_WO_MPS_GEMM")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else false;
+    const mps_on = (if (std.c.getenv("TF_WO_MPS_GEMM")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else false) or
+        (if (std.c.getenv("TF_WO_ANE_GEMM")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else false);
     const chunk_p1: usize = if (mps_on and n >= 1024 and p1_avail >= 96 * 1024 * 1024) 1024 else if (n >= 512 and p1_avail >= 48 * 1024 * 1024) 512 else if (n >= 256 and p1_avail >= 24 * 1024 * 1024) 256 else if (n >= 128 and p1_avail >= 12 * 1024 * 1024) 128 else 64;
 
     for (geometry.layers, 0..) |layer, i| {

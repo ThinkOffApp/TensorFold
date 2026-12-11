@@ -153,6 +153,36 @@ pub fn Gpu(comptime M: type) type {
             var p = w.params;
             p.rows = @intCast(x.rows);
             if (y.rows != x.rows or y.width != w.params.n) return error.Qwen4ProjectionShape;
+            if (comptime @hasDecl(M, "ane_matmul")) {
+                const use_ane = x.rows >= 256 and (p.format == .mlx4 or p.format == .mlx8) and p.group == 64 and p.scale_kind == .bf16 and @rem(p.k, 64) == 0 and p.n >= 1024 and p.k >= 1024 and @as(usize, @intCast(p.n)) * @as(usize, @intCast(p.k)) >= 4 * 1024 * 1024 and blk_a: {
+                    const raw_a = std.c.getenv("TF_WO_ANE_GEMM") orelse break :blk_a false;
+                    break :blk_a !std.mem.eql(u8, std.mem.span(raw_a), "0");
+                };
+                if (use_ane and g.moe != null) {
+                    const m_u: usize = x.rows;
+                    const n_u: usize = @intCast(p.n);
+                    const k_u: usize = @intCast(p.k);
+                    if (M.ane_matmul.bucketM(m_u)) |m_pad| {
+                        if (M.ane_matmul.prepare(g.backend.device, m_pad, n_u, k_u)) |prep| {
+                            const moe = &g.moe.?;
+                            const enc1 = try g.encoder();
+                            if (moe.encodeBf16ToF16(enc1, x.buffer, x.offset, prep.x_buf, 0, m_u * k_u) and
+                                moe.encodeDequantToF16(enc1, p.format == .mlx4, w.weight, w.scales, w.biases, prep.w_buf, 0, n_u, k_u))
+                            {
+                                try g.submit();
+                                try g.backend.drain();
+                                const ok = M.ane_matmul.execute(prep);
+                                try g.begin();
+                                if (ok) {
+                                    const enc2 = try g.encoder();
+                                    _ = moe.encodeF16ToBf16(enc2, prep.y_buf, 0, y.buffer, y.offset, m_u * n_u);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if (comptime @hasDecl(M, "mps_matmul")) {
                 const use_mps = x.rows >= 256 and (p.format == .mlx4 or p.format == .mlx8) and p.group == 64 and p.scale_kind == .bf16 and @rem(p.k, 64) == 0 and p.n >= 256 and p.k >= 256 and blk_m: {
                     const raw_m = std.c.getenv("TF_WO_MPS_GEMM") orelse break :blk_m false;

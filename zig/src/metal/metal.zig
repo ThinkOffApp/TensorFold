@@ -34,6 +34,7 @@ pub const pass_metrics = @import("pass_metrics.zig");
 pub const counters = @import("counters.zig");
 pub const ane = @import("ane.zig");
 pub const mps_matmul = @import("mps_matmul.zig");
+pub const ane_matmul = @import("ane_matmul.zig");
 pub const metal4 = @import("metal4.zig");
 
 test {
