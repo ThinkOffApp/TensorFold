@@ -1076,3 +1076,16 @@ pub export fn tf_qwen4_close(s: *Session) void {
     s.arena.deinit();
     s.a.destroy(s);
 }
+
+/// The flash read speed the expert cache sees, with no GPU work and no model load (expert_flash_bench.zig): prints
+/// QWEN4_FLASH lines (a cold pass, the same bytes again, a shuffled pass). Returns 0 on success; on failure
+/// `stats.error_name` holds the Zig error name.
+pub export fn tf_qwen4_flash_bench(dir: [*:0]const u8, stats: *Stats) c_int {
+    stats.* = .{};
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    F.expert_flash_bench.run(split.allocator, threaded.io(), std.mem.span(dir)) catch |err| {
+        setError(stats, err);
+        return 1;
+    };
+    return 0;
+}

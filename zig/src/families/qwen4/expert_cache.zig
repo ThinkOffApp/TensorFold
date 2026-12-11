@@ -53,6 +53,7 @@ pub fn mapBytes(layers: usize, experts: usize) usize {
 }
 
 const source = @import("expert_source.zig");
+const q2_file = @import("expert_q2_file.zig");
 pub const Piece = source.Piece;
 pub const Split = source.Split;
 pub const Source = source.Source;
@@ -184,6 +185,8 @@ pub fn Cache(comptime B: type) type {
         /// TF_QWEN4_EXPERT_Q2: every key's FP4 codes run as cataloged; its span in `spans` names the slot's 2-bit
         /// codes (expert_source.zig q2File). Empty: the slots hold the codes as stored.
         q2_runs: []fsr.reader.Span = &.{},
+        /// TF_QWEN4_EXPERT_Q2_FILE: `files` and then the pre-converted 2-bit file (its last); empty: none.
+        pre_files: []fsr.file.File = &.{},
         arena: Arena,
         /// codes and scales: one slot per expert, `plan.slots` slots; `globals` per projection: a float per slot.
         buffers: [components]B.Buffer,
@@ -283,13 +286,31 @@ pub fn Cache(comptime B: type) type {
             // a 2-bit read's FP4 codes go through a reader's scratch: one whole run of them
             const readers = try read_pool.Pool.create(a, read_pool.threadsFromEnv(), if (q2) cat.strides[0] else 0);
             errdefer readers.destroy();
+            // TF_QWEN4_EXPERT_Q2_FILE: the codes already at 2 bits (written here first with TF_QWEN4_EXPERT_Q2_WRITE=1)
+            var pre_files: []fsr.file.File = &.{};
+            errdefer if (pre_files.len != 0) {
+                pre_files[files.len].close();
+                a.free(pre_files);
+            };
+            if (q2) if (q2_file.pathFromEnv()) |name| {
+                var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const path = try q2_file.resolve(&path_buf, name, ck.files.items[0].path);
+                const fp = q2_file.fingerprint(files, q2_runs, cat.splits, strides[0]);
+                if (q2_file.writeFromEnv()) try q2_file.write(a, path, .{ .files = files, .splits = cat.splits, .q2_runs = q2_runs, .pool = readers }, cat.spans.len, strides[0], fp);
+                const pre = try q2_file.open(path, cat.spans.len, strides[0], fp, !nocache);
+                errdefer pre.close();
+                pre_files = try a.alloc(fsr.file.File, files.len + 1);
+                @memcpy(pre_files[0..files.len], files);
+                pre_files[files.len] = pre;
+            };
             out.* = .{
                 .a = a,
                 .files = files,
                 .spans = cat.spans,
                 .splits = cat.splits,
                 .q2_runs = q2_runs,
-                .arena = try Arena.initMapped(a, .{ .files = files, .splits = cat.splits, .q2_runs = q2_runs, .pool = readers }, cat.spans, strides, slabs, m[0..n_keys]),
+                .pre_files = pre_files,
+                .arena = try Arena.initMapped(a, .{ .files = files, .splits = cat.splits, .q2_runs = q2_runs, .pre_files = pre_files, .pool = readers }, cat.spans, strides, slabs, m[0..n_keys]),
                 .buffers = buffers,
                 .globals = .{ @ptrCast(@alignCast(globals[0].contents())), @ptrCast(@alignCast(globals[1].contents())), @ptrCast(@alignCast(globals[2].contents())) },
                 .host_globals = host_globals,
@@ -311,7 +332,7 @@ pub fn Cache(comptime B: type) type {
             lat.init(model_layers);
             // fast mode: how many slots the same request gives at 4 bits, beside the 2-bit count
             var tail: [64]u8 = undefined;
-            const q2_text = if (!q2) "" else std.fmt.bufPrint(&tail, " q2=1 slots_4bit={d}", .{if (plan(p.requested, cat.strides, layers, experts, topk)) |four| four.slots else |_| 0}) catch "";
+            const q2_text = if (!q2) "" else std.fmt.bufPrint(&tail, " q2=1 slots_4bit={d} q2_file={d}", .{ if (plan(p.requested, cat.strides, layers, experts, topk)) |four| four.slots else |_| 0, @intFromBool(pre_files.len != 0) }) catch "";
             std.debug.print("QWEN4_EXPERT_CACHE slots={d} ({d:.1} per layer) slab_mb={d:.1} expert_kb={d:.1} requested_mb={d} split_runs={d} readers={d} policy={s} nocache={d} thread_qos={d} forecast_min={d} forecast_src={s} ahead_join={d} ahead_hostk={d} ahead_qos={d}{s}\n", .{ p.slots, @as(f64, @floatFromInt(p.slots)) / @as(f64, @floatFromInt(layers)), mb(p.slabs), @as(f64, @floatFromInt(p.stride)) / 1024.0, p.requested >> 20, cat.splits.len, readers.threads.len, if (heat.len != 0) "lfu" else "clock", @intFromBool(nocache), @intFromBool(read_pool.qosFromEnv()), least, @tagName(ahead.source()), @intFromBool(ahead.joined()), @intFromBool(ahead.hostTopK()), @intFromBool(read_pool.aheadQosFromEnv()), q2_text });
             return out;
         }
@@ -324,6 +345,7 @@ pub fn Cache(comptime B: type) type {
                 s.pipe = null;
             }
             s.report("close");
+            if (s.readers.times) |t| t.print();
             lat.summary();
             @import("gpu_stages.zig").summary();
             s.arena.deinit();
@@ -337,6 +359,10 @@ pub fn Cache(comptime B: type) type {
             s.a.free(s.spans);
             s.a.free(s.splits);
             s.a.free(s.q2_runs);
+            if (s.pre_files.len != 0) {
+                s.pre_files[s.files.len].close();
+                s.a.free(s.pre_files);
+            }
             s.a.free(s.keys);
             s.a.destroy(s);
         }
@@ -717,6 +743,7 @@ test "Qwen4 expert cache: sentinel keys stay absent, runs merge per expert, plan
     try std.testing.expectEqual(@as(usize, 48), mapBytes(2, 3));
     _ = @import("expert_split.zig");
     _ = @import("expert_q2.zig");
+    _ = @import("expert_q2_file.zig");
     _ = source;
 }
 

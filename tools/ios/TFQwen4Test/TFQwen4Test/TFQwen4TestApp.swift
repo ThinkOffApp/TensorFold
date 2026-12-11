@@ -88,11 +88,11 @@ func setProfile() {
 /// Headless runs refuse to start at this thermal state or above (TF_QWEN4_STOP_THERMAL, default 3 = critical).
 func thermalStop() -> Int { Int(ProcessInfo.processInfo.environment["TF_QWEN4_STOP_THERMAL"] ?? "") ?? 3 }
 
-/// A headless launch (TF_QWEN4_AUTOCHAT or TF_QWEN4_AUTOGREEDY) prints the thermal state before it loads anything
+/// A headless launch (TF_QWEN4_AUTOCHAT, TF_QWEN4_AUTOGREEDY or TF_QWEN4_AUTOFLASH) prints the thermal state before it loads anything
 /// and exits with status 3 at or above thermalStop(), so a run script can stop there (tools/ios/q2_phone_ab.sh).
 func headlessThermalGate() {
     let env = ProcessInfo.processInfo.environment
-    guard env["TF_QWEN4_AUTOCHAT"] != nil || env["TF_QWEN4_AUTOGREEDY"] != nil else { return }
+    guard env["TF_QWEN4_AUTOCHAT"] != nil || env["TF_QWEN4_AUTOGREEDY"] != nil || env["TF_QWEN4_AUTOFLASH"] != nil else { return }
     // The engine's own lines (QWEN4_EXPERT_CACHE totals and the like) go to stderr: send them where stdout goes, so
     // `devicectl ... --console` shows both, in order.
     setvbuf(stdout, nil, _IOLBF, 0)
@@ -110,6 +110,21 @@ func headlessThermalGate() {
 func resolveForcedIds() {
     guard let v = ProcessInfo.processInfo.environment["TF_QWEN4_FORCED_IDS"], !v.isEmpty, !v.contains("/") else { return }
     if let p = Bundle.main.path(forResource: v, ofType: nil) { setenv("TF_QWEN4_FORCED_IDS", p, 1) }
+}
+
+/// Headless flash read test: `TF_QWEN4_AUTOFLASH=1` reads every routed expert through the expert cache's reader
+/// pool with no model load and no GPU work (tf_qwen4_flash_bench: a cold pass, the same bytes again, a shuffled
+/// pass), prints the QWEN4_FLASH lines and the thermal state, and exits.
+func autoFlash(_ dir: URL) {
+    DispatchQueue.global(qos: .userInitiated).async {
+        var stats = TFQwen4Stats()
+        let rc = dir.path.withCString { tf_qwen4_flash_bench($0, &stats) }
+        if rc != 0 { print("TFQ4 autoflash error: \(errorName(stats))") }
+        print("TFQ4 autoflash rc \(rc) peak \(gib(footprint().peak)) thermal_end \(ProcessInfo.processInfo.thermalState.rawValue)")
+        fflush(stdout)
+        fflush(stderr)
+        exit(rc == 0 ? 0 : 1)
+    }
 }
 
 /// Headless decode check: `TF_QWEN4_AUTOGREEDY=N` runs tf_qwen4_greedy for N tokens after prompt [9419] (teacher
@@ -191,6 +206,11 @@ struct ChatMessage: Identifiable {
         print("TFQ4 before load: \(status), footprint \(gib(footprint().now)), cache \(expertCacheMB()) MB, thermal \(ProcessInfo.processInfo.thermalState.rawValue)")
         headlessThermalGate()
         setProfile()
+        if ProcessInfo.processInfo.environment["TF_QWEN4_AUTOFLASH"] == "1" {
+            status = "headless flash read test"
+            autoFlash(dir)
+            return
+        }
         if let raw = ProcessInfo.processInfo.environment["TF_QWEN4_AUTOGREEDY"], let n = Int(raw), n > 0 {
             status = "headless greedy check, \(n) tokens"
             autoGreedy(dir, n)

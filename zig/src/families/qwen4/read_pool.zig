@@ -50,6 +50,43 @@ pub fn raiseQos() void {
     if (qosFromEnv()) _ = pthread_set_qos_class_self_np(0x21, 0);
 }
 
+/// TF_QWEN4_EXPERT_READ_TIME=1 (diagnostic, default off): the reader threads add up how long their preads took and,
+/// for 2-bit reads, how long the 4-to-2-bit conversion took (thread time, summed over the threads); the cache prints
+/// them at close (QWEN4_EXPERT_READ_TIME). Off, each read pays one untaken branch.
+pub fn timeFromEnv() bool {
+    const raw = std.c.getenv("TF_QWEN4_EXPERT_READ_TIME") orelse return false;
+    return std.mem.eql(u8, std.mem.span(raw), "1");
+}
+
+/// What TF_QWEN4_EXPERT_READ_TIME adds up: [0] plain reads, [1] 2-bit reads (their FP4 preads); `convert_ns` the
+/// 2-bit reads' conversion; `items` reads (or pieces) handled, `bytes` the bytes read from files.
+pub const Times = struct {
+    io_ns: [2]std.atomic.Value(u64) = .{ .init(0), .init(0) },
+    convert_ns: std.atomic.Value(u64) = .init(0),
+    items: [2]std.atomic.Value(u64) = .{ .init(0), .init(0) },
+    bytes: [2]std.atomic.Value(u64) = .{ .init(0), .init(0) },
+    fn add(t: *Times, kind: usize, io: u64, convert: u64, bytes: u64) void {
+        _ = t.io_ns[kind].fetchAdd(io, .monotonic);
+        _ = t.convert_ns.fetchAdd(convert, .monotonic);
+        _ = t.items[kind].fetchAdd(1, .monotonic);
+        _ = t.bytes[kind].fetchAdd(bytes, .monotonic);
+    }
+    pub fn print(t: *const Times) void {
+        const ms = struct {
+            fn f(v: *const std.atomic.Value(u64)) f64 {
+                return @as(f64, @floatFromInt(v.load(.monotonic))) / 1e6;
+            }
+        }.f;
+        const mb = struct {
+            fn f(v: *const std.atomic.Value(u64)) f64 {
+                return @as(f64, @floatFromInt(v.load(.monotonic))) / 1048576.0;
+            }
+        }.f;
+        const n1 = @max(1, t.items[1].load(.monotonic));
+        std.debug.print("QWEN4_EXPERT_READ_TIME plain_io_ms={d:.1} plain_reads={d} plain_mb={d:.1} q2_io_ms={d:.1} q2_convert_ms={d:.1} q2_reads={d} q2_fp4_mb={d:.1} q2_convert_us_per_read={d:.1} (thread time, summed over the readers)\n", .{ ms(&t.io_ns[0]), t.items[0].load(.monotonic), mb(&t.bytes[0]), ms(&t.io_ns[1]), ms(&t.convert_ns), t.items[1].load(.monotonic), mb(&t.bytes[1]), @as(f64, @floatFromInt(t.convert_ns.load(.monotonic))) / 1e3 / @as(f64, @floatFromInt(n1)) });
+    }
+};
+
 fn nowNs() u64 {
     var t: std.c.timespec = undefined;
     _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &t);
@@ -76,12 +113,20 @@ pub const Pool = struct {
     device_free_ns: u64 = 0, // under mu: when the emulated device finishes its queued bytes
     /// A thread's buffer for the FP4 codes of a 2-bit read (`create`'s `scratch` bytes each; none without it).
     scratch: [][]u8 = &.{},
+    /// TF_QWEN4_EXPERT_READ_TIME: the readers' summed times; null: off.
+    times: ?*Times = null,
 
     /// `scratch`: the longest 2-bit read's FP4 bytes (a longer one is read in pieces of this size), or 0.
     pub fn create(a: std.mem.Allocator, n: usize, scratch: usize) !*Pool {
         const p = try a.create(Pool);
         errdefer a.destroy(p);
         p.* = .{ .a = a, .rate = emulatedRate(), .chunk = chunkFromEnv() };
+        if (timeFromEnv()) {
+            const t = try a.create(Times);
+            t.* = .{};
+            p.times = t;
+        }
+        errdefer if (p.times) |t| a.destroy(t);
         if (n == 0) return p;
         if (scratch != 0) {
             p.scratch = try a.alloc([]u8, n);
@@ -120,6 +165,7 @@ pub const Pool = struct {
         p.shutdown(p.threads.len);
         if (p.threads.len > 0) p.a.free(p.threads);
         p.freeScratch();
+        if (p.times) |t| p.a.destroy(t);
         p.a.destroy(p);
     }
 
@@ -142,7 +188,12 @@ pub const Pool = struct {
                 until = p.device_free_ns;
             }
             _ = std.c.pthread_mutex_unlock(&p.mu);
-            const ok = if (item.q2) (if (readQ2(item.fd, item.request, if (p.scratch.len != 0) p.scratch[index] else &.{})) true else |_| false) else if (readAll(item.fd, item.request)) true else |_| false;
+            var spent: [2]u64 = .{ 0, 0 };
+            const t0 = if (p.times != null and !item.q2) nowNs() else 0;
+            const ok = if (item.q2) (if (readQ2(item.fd, item.request, if (p.scratch.len != 0) p.scratch[index] else &.{}, if (p.times != null) &spent else null)) true else |_| false) else if (readAll(item.fd, item.request)) true else |_| false;
+            if (p.times) |t| {
+                if (item.q2) t.add(1, spent[0], spent[1], item.request.span.length) else t.add(0, nowNs() - t0, 0, item.request.span.length);
+            }
             if (until != 0) {
                 const t = nowNs();
                 if (t < until) {
@@ -177,7 +228,8 @@ pub const Pool = struct {
 
     /// A 2-bit read: the span's FP4 codes, through `scratch` a piece at a time (a scratch buffer of the read's
     /// own when `scratch` is empty), written to the destination at half their length.
-    fn readQ2(fd: c_int, request: fsr.reader.Request, scratch: []u8) !void {
+    /// `spent`: when given, [0] += the preads' time and [1] += the conversion's (ns).
+    fn readQ2(fd: c_int, request: fsr.reader.Request, scratch: []u8, spent: ?*[2]u64) !void {
         const span = request.span;
         if (span.length != 2 * request.destination.len) return error.InvalidTensorSpan;
         const own: []u8 = if (scratch.len < 2) try std.heap.page_allocator.alloc(u8, span.length) else &.{};
@@ -186,8 +238,14 @@ pub const Pool = struct {
         var at: usize = 0;
         while (at < span.length) {
             const n = @min(buf.len & ~@as(usize, 1), span.length - at);
+            const t0 = if (spent != null) nowNs() else 0;
             try readAll(fd, .{ .span = .{ .file = span.file, .offset = span.offset + at, .length = n }, .destination = buf[0..n] });
+            const t1 = if (spent != null) nowNs() else 0;
             q2.transcode(request.destination[at / 2 ..][0 .. n / 2], buf[0..n]);
+            if (spent) |sp| {
+                sp[0] += t1 - t0;
+                sp[1] += nowNs() - t1;
+            }
             at += n;
         }
     }
@@ -230,7 +288,7 @@ pub const Pool = struct {
         if (p.threads.len == 0) {
             for (requests, 0..) |request, i| {
                 const fd = files[request.span.file].fd;
-                if (q2s != null and q2s.?[i]) try readQ2(fd, request, &.{}) else try readAll(fd, request);
+                if (q2s != null and q2s.?[i]) try readQ2(fd, request, &.{}, null) else try readAll(fd, request);
             }
         } else {
             var batch: Batch = .{ .left = 0 };

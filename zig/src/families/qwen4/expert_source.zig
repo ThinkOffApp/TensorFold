@@ -4,6 +4,7 @@ const std = @import("std");
 const fsr = @import("core").fsr;
 const read_pool = @import("read_pool.zig");
 const lat = @import("expert_lat.zig");
+const q2_file = @import("expert_q2_file.zig");
 
 /// One stored piece of a split run: `length` bytes of `file` at `offset` go `slot_offset` bytes into the slot.
 pub const Piece = struct { file: usize, offset: u64, length: usize, slot_offset: usize };
@@ -24,6 +25,9 @@ pub const Source = struct {
     splits: []const Split = &.{},
     /// TF_QWEN4_EXPERT_Q2: every key's FP4 codes run, read at 2 bits into the slot (see `q2File`); empty: off.
     q2_runs: []const fsr.reader.Span = &.{},
+    /// TF_QWEN4_EXPERT_Q2_FILE: `files` and then the pre-converted 2-bit file (expert_q2_file.zig), whose key k's
+    /// codes a 2-bit run reads as they are; empty: 2-bit runs are read as FP4 and converted.
+    pre_files: []const fsr.file.File = &.{},
     pool: ?*read_pool.Pool = null,
     ahead: bool = false,
     pub const batch_width = 64;
@@ -86,6 +90,14 @@ pub const Source = struct {
                 if (at >= s.q2_runs.len) return error.InvalidTensorSpan;
                 run = s.q2_runs[at];
                 if (run.length != 2 * r.destination.len) return error.InvalidTensorSpan;
+                if (s.pre_files.len != 0) {
+                    // already at 2 bits: key `at`'s codes, read as they are
+                    if (n == expanded.len) return error.InvalidExpertComponents;
+                    expanded[n] = .{ .span = .{ .file = s.files.len, .offset = q2_file.header_len + @as(u64, at) * r.destination.len, .length = r.destination.len }, .destination = r.destination };
+                    q2s[n] = false;
+                    n += 1;
+                    continue;
+                }
                 any_q2 = true;
                 if (run.file != s.files.len) {
                     if (n == expanded.len) return error.InvalidExpertComponents;
@@ -109,10 +121,11 @@ pub const Source = struct {
                 n += 1;
             }
         }
-        if (s.pool) |p| return p.readKinds(s.files, expanded[0..n], if (any_q2) q2s[0..n] else null, stats, s.ahead);
+        const io = if (s.pre_files.len != 0) s.pre_files else s.files;
+        if (s.pool) |p| return p.readKinds(io, expanded[0..n], if (any_q2) q2s[0..n] else null, stats, s.ahead);
         if (any_q2) return error.Qwen4ExpertQ2NeedsReadPool;
         var at: usize = 0;
-        while (at < n) : (at += batch_width) try fsr.io_macos.readManyWide(batch_width, s.files, expanded[at..@min(n, at + batch_width)], stats);
+        while (at < n) : (at += batch_width) try fsr.io_macos.readManyWide(batch_width, io, expanded[at..@min(n, at + batch_width)], stats);
     }
 };
 

@@ -9,7 +9,13 @@
 # Locked phone: the launch fails; with WAIT_UNLOCK_S > 0 the script retries every 3 s for that long. It never unlocks.
 # usage: TFQWEN4_BUNDLE_ID=your.bundle.id tools/ios/q2_phone_ab.sh DEVICE OUT_DIR
 #   GAP_S (default 20) pause between launches; RUN_MAX_S (default 1200) stops a launch that runs longer;
-#   CHAT_PROMPT (default "Explain in three sentences why the sky is blue.").
+#   CHAT_PROMPT (default "Explain in three sentences why the sky is blue.");
+#   Q2_FILE: a pre-converted 2-bit expert file in the app's Documents (TF_QWEN4_EXPERT_Q2_FILE, a bare name); when
+#   set, a forced run and a chat turn with it follow the Q2=1 ones;
+#   FLASH (default 1): first a flash read test, no GPU work (TF_QWEN4_AUTOFLASH=1: every routed expert read through
+#   the cache's reader pool cold, then again, then shuffled; QWEN4_FLASH lines with GB/s);
+#   LAT (default 1): TF_QWEN4_LAT=1, the per-token time split (QWEN4_LAT_SUMMARY). Every run also sets
+#   TF_QWEN4_EXPERT_READ_TIME=1: the readers' pread and 4-to-2-bit conversion times (QWEN4_EXPERT_READ_TIME).
 # Output: OUT_DIR/<run>.log (the app's console) and OUT_DIR/summary.txt.
 set -u
 dev=${1:?DEVICE}; out=${2:?OUT_DIR}
@@ -26,7 +32,9 @@ say() { print -r -- "$*" | tee -a "$summary"; }
 base='"TF_QWEN4_ROUTED":"1","TF_QWEN4_RESIDENT_Q8":"1","TF_QWEN4_GPU_WARM":"1","TF_QWEN4_GPU_WARM_GAP_US":"1000",'
 base+='"TF_QWEN4_EXPERT_SPLIT":"1","TF_QWEN4_EXPERT_FORECAST_SRC":"1","TF_QWEN4_EXPERT_FORECAST":"2",'
 base+='"TF_QWEN4_TG32":"3","TF_QWEN4_MOE_SERIAL":"3","TF_QWEN4_MOE_SERIAL_T":"1",'
-base+="\"TF_QWEN4_EXPERT_CACHE_MB\":\"$cache_mb\",\"TF_QWEN4_STOP_THERMAL\":\"3\""
+base+="\"TF_QWEN4_EXPERT_CACHE_MB\":\"$cache_mb\",\"TF_QWEN4_STOP_THERMAL\":\"3\",\"TF_QWEN4_EXPERT_READ_TIME\":\"1\""
+[[ ${LAT:-1} == 1 ]] && base+=',"TF_QWEN4_LAT":"1"'
+q2_file=${Q2_FILE:-}
 
 json_str() { /usr/bin/python3 -I -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1"; }
 
@@ -71,6 +79,12 @@ report_forced() {
   misses=$(kv "$c" misses)
   say "   $(print -r -- "$line" | sed -E 's/^TFQ4 autogreedy //')"
   say "   slots $(slots "$log")  hit_rate $(kv "$c" hit_rate)  misses $misses ($(awk -v m="${misses:-0}" -v t="${tok:-0}" 'BEGIN{ if (t > 0) printf "%.1f", m / t; else print "?" }') per token)  read_mb $(kv "$c" read_mb)  reads $(kv "$c" reads)"
+  timing "$log"
+}
+
+# Where the time went: the cache's host waits, the readers' pread and conversion time, the per-token split.
+timing() {
+  $G -E '^QWEN4_EXPERT_CACHE_TIME close|^QWEN4_EXPERT_READ_TIME|^QWEN4_DECODE_GPU_S|^QWEN4_LAT_SUMMARY per_token' "$1" | sed 's/^/   /' | tee -a "$summary"
 }
 
 report_chat() {
@@ -78,6 +92,7 @@ report_chat() {
   c=$(cache_close "$log")
   say "   $($G -E '^TFQ4 rc ' "$log" | tail -1 | sed 's/^TFQ4 //')"
   say "   slots $(slots "$log")  hit_rate $(kv "$c" hit_rate)  misses $(kv "$c" misses)  read_mb $(kv "$c" read_mb)"
+  $G -E '^QWEN4_EXPERT_READ_TIME' "$log" | sed 's/^/   /' | tee -a "$summary"
   say "   reply:"
   awk '/^TFQ4 reply: /{on=1; sub(/^TFQ4 reply: /,"")} /^TFQ4 rc /{on=0} on' "$log" | sed 's/^/     /' | tee -a "$summary"
 }
@@ -86,16 +101,28 @@ ids_of() { $G -E '^TFQ4 autogreedy ids ' "$out/$1.log" | tail -1 | sed 's/^TFQ4 
 
 say "q2 phone A/B on $dev, $bundle, cache $cache_mb MB, $(date '+%Y-%m-%d %H:%M:%S %Z')"
 forced='"TF_QWEN4_AUTOGREEDY":"400","TF_QWEN4_FORCED_IDS":"forced400.bin"'
+if [[ ${FLASH:-1} == 1 ]]; then
+  launch flash 0 '"TF_QWEN4_AUTOFLASH":"1"' || exit $?
+  $G -E '^QWEN4_FLASH|^TFQ4 autoflash' "$out/flash.log" | sed 's/^/   /' | tee -a "$summary"
+  sleep $gap
+fi
+file_env=""
+[[ -n $q2_file ]] && file_env=",\"TF_QWEN4_EXPERT_Q2_FILE\":$(json_str "$q2_file")"
+runs=(forced_q0a 0 "" forced_q1 1 "")
+[[ -n $q2_file ]] && runs+=(forced_q2f 1 "$file_env")
+runs+=(forced_q0b 0 "")
 first=1
-for name q in forced_q0a 0 forced_q1 1 forced_q0b 0; do
+for name q extra in "${runs[@]}"; do
   (( first )) || sleep $gap; first=0
-  launch $name $q "$forced" || exit $?
+  launch $name $q "$forced$extra" || exit $?
   report_forced $name
 done
 chat="\"TF_QWEN4_AUTOCHAT\":$(json_str "$chat_prompt")"
-for name q in chat_q0 0 chat_q1 1; do
+runs=(chat_q0 0 "" chat_q1 1 "")
+[[ -n $q2_file ]] && runs+=(chat_q2f 1 "$file_env")
+for name q extra in "${runs[@]}"; do
   sleep $gap
-  launch $name $q "$chat" || exit $?
+  launch $name $q "$chat$extra" || exit $?
   report_chat $name
 done
 
@@ -103,4 +130,8 @@ done
 a=(${=$(ids_of forced_q0a)}); b=(${=$(ids_of forced_q1)}); c=(${=$(ids_of forced_q0b)})
 same() { local -a x y; x=(${(P)1}); y=(${(P)2}); local n=0 i; (( ${#x} )) || { print "?"; return; }; for i in {1..${#x}}; do [[ ${x[i]} == ${y[i]:-} ]] && n=$((n + 1)); done; print "$n/${#x}"; }
 say "top-1 agreement: q1 vs q0a $(same b a), q0b vs q0a $(same c a)"
+if [[ -n $q2_file ]]; then
+  f=(${=$(ids_of forced_q2f)})
+  say "2-bit file vs on-the-fly 2-bit (same slot bytes, expect all): $(same f b)"
+fi
 say "done $(date '+%H:%M:%S'); logs in $out"
