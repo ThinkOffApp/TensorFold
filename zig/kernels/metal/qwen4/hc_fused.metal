@@ -258,6 +258,7 @@ constant constexpr int QWEN4_HC_S = TF_QWEN4_HC_STREAMS, QWEN4_HC_D = TF_QWEN4_H
   const int g = int(sg & 7u);
   threadgroup float part[NT][8][S];
   threadgroup float block[NT][S];
+  ushort h_reg[NP][S];
   for (int i = 0; i < NP; i++) {
     const int d = i * 1024 + int(t);
     const int j = i * 4 + int(t >> 8);
@@ -269,6 +270,7 @@ constant constexpr int QWEN4_HC_S = TF_QWEN4_HC_STREAMS, QWEN4_HC_D = TF_QWEN4_H
         bits = tf_hc_branch(bits, BR[r * D + d], INJ[r * S + s], f.round_mid);
         H[r * W + e] = bits;
       }
+      h_reg[i][s] = bits;
       const float hv = tf_wo_bf(bits);
       ss[s] = simd_sum(hv * hv);
     }
@@ -293,7 +295,7 @@ constant constexpr int QWEN4_HC_S = TF_QWEN4_HC_STREAMS, QWEN4_HC_D = TF_QWEN4_H
     const int d = i * 1024 + int(t);
     for (int s = 0; s < S; s++) {
       const int e = s * D + d;
-      NORMED[size_t(r) * W + e] = bfloat((tf_wo_bf(H[r * W + e]) * rv[s]) * NW[e]);
+      NORMED[size_t(r) * W + e] = bfloat((tf_wo_bf(h_reg[i][s]) * rv[s]) * NW[e]);
     }
   }
 }

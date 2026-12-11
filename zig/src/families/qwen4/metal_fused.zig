@@ -178,7 +178,7 @@ pub fn Kernels(comptime metal: type) type {
             if (branch) |b| try k.fits(b, rows * k.hidden * 2);
             if (injection) |i| try k.fits(i, rows * k.streams * 2);
             const f: WbNorm = .{ .writeback = @intFromBool(branch != null), .round_mid = @intFromBool(round_mid), .eps = eps };
-            const wide_tg = if (deep(2)) k.wb_norm_wide else null;
+            const wide_tg = if (rows >= 32 or deep(2)) k.wb_norm_wide else null;
             e.setPipeline(wide_tg orelse k.wb_norm);
             e.setBuffer(h.buffer, h.offset, 0);
             const bv = branch orelse h;
