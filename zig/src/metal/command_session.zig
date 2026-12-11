@@ -46,6 +46,12 @@ pub fn Session(comptime M: type) type {
             if (s.stage) |h| s.encoding = h.open(cb, s.encoding, s.side) else if (s.encoding == null) s.encoding = cb.compute(if (s.side) .concurrent else .serial);
             return s.encoding.?;
         }
+        pub fn commandBufferForMps(s: *Self) !M.CommandBuffer {
+            if (s.failed) return error.MetalDeviceFailed;
+            const cb = s.active orelse return error.MetalCommandMissing;
+            s.endCompute();
+            return cb;
+        }
         /// From `true` to `false` the dispatches encoded are independent: none reads what another of them writes, so
         /// the GPU may run them side by side. A pass ends at both calls: the group sees every earlier write, and
         /// what follows sees the group's.

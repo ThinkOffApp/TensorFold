@@ -149,6 +149,58 @@ pub const text =
     \\  if (gid.x >= a.cols || gid.y >= a.rows) return;
     \\  dst[size_t(gid.y) * a.dst_stride + a.dst_col + gid.x] = src[size_t(gid.y) * a.cols + gid.x];
     \\}
+    \\[[kernel]] void qwen4_bf16_to_f16(
+    \\    const device ushort* src [[buffer(0)]],
+    \\    device half* dst [[buffer(1)]],
+    \\    constant uint& n [[buffer(2)]],
+    \\    uint i [[thread_position_in_grid]]) {
+    \\  if (i < n) dst[i] = half(as_type<float>(uint(src[i]) << 16));
+    \\}
+    \\[[kernel]] void qwen4_f16_to_bf16(
+    \\    const device half* src [[buffer(0)]],
+    \\    device ushort* dst [[buffer(1)]],
+    \\    constant uint& n [[buffer(2)]],
+    \\    uint i [[thread_position_in_grid]]) {
+    \\  if (i < n) {
+    \\    const uint bits = as_type<uint>(float(src[i]));
+    \\    dst[i] = ushort((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+    \\  }
+    \\}
+    \\struct DequantArgs { uint n, k; };
+    \\[[kernel]] void qwen4_dequant_mlx4_f16(
+    \\    const device uchar* w [[buffer(0)]],
+    \\    const device ushort* sc [[buffer(1)]],
+    \\    const device ushort* bi [[buffer(2)]],
+    \\    device half* out [[buffer(3)]],
+    \\    constant DequantArgs& a [[buffer(4)]],
+    \\    uint2 gid [[thread_position_in_grid]]) {
+    \\  const uint b = gid.x, row = gid.y;
+    \\  const uint half_k = a.k >> 1;
+    \\  if (b >= half_k || row >= a.n) return;
+    \\  const uint k = b << 1;
+    \\  const uint g = k >> 6;
+    \\  const uint G = a.k >> 6;
+    \\  const float s = as_type<float>(uint(sc[size_t(row) * G + g]) << 16);
+    \\  const float bv = as_type<float>(uint(bi[size_t(row) * G + g]) << 16);
+    \\  const uchar byte = w[size_t(row) * half_k + b];
+    \\  out[size_t(row) * a.k + k + 0] = half(fma(float(byte & 15u), s, bv));
+    \\  out[size_t(row) * a.k + k + 1] = half(fma(float(byte >> 4), s, bv));
+    \\}
+    \\[[kernel]] void qwen4_dequant_mlx8_f16(
+    \\    const device uchar* w [[buffer(0)]],
+    \\    const device ushort* sc [[buffer(1)]],
+    \\    const device ushort* bi [[buffer(2)]],
+    \\    device half* out [[buffer(3)]],
+    \\    constant DequantArgs& a [[buffer(4)]],
+    \\    uint2 gid [[thread_position_in_grid]]) {
+    \\  const uint k = gid.x, row = gid.y;
+    \\  if (k >= a.k || row >= a.n) return;
+    \\  const uint g = k >> 6;
+    \\  const uint G = a.k >> 6;
+    \\  const float s = as_type<float>(uint(sc[size_t(row) * G + g]) << 16);
+    \\  const float bv = as_type<float>(uint(bi[size_t(row) * G + g]) << 16);
+    \\  out[size_t(row) * a.k + k] = half(fma(float(w[size_t(row) * a.k + k]), s, bv));
+    \\}
 ;
 
 pub fn Kernels(comptime metal: type) type {
@@ -158,11 +210,16 @@ pub fn Kernels(comptime metal: type) type {
         const Args = extern struct { hidden: u32, slots: u32 };
         const RouterArgs = extern struct { k: u32, experts: u32, rows: u32 };
         const CopyStridedArgs = extern struct { rows: u32, cols: u32, dst_stride: u32, dst_col: u32 };
+        const DequantArgs = extern struct { n: u32, k: u32 };
         device: metal.Device,
         combine: metal.Pipeline,
         router: metal.Pipeline,
         router_sg32: ?metal.Pipeline = null,
         copy_strided: ?metal.Pipeline = null,
+        bf16_to_f16: ?metal.Pipeline = null,
+        f16_to_bf16: ?metal.Pipeline = null,
+        dequant_mlx4: ?metal.Pipeline = null,
+        dequant_mlx8: ?metal.Pipeline = null,
         pub fn load(device: metal.Device) !Self {
             const lib = try metal.Library.fromSource(device, text, metal.CompileOptions.mlx());
             defer lib.deinit();
@@ -179,9 +236,27 @@ pub fn Kernels(comptime metal: type) type {
             if (metal.Pipeline.init(device, lib, "qwen4_copy_strided_bf16", false)) |p| {
                 copy_strided = p;
             } else |_| {}
-            return .{ .device = device, .combine = combine, .router = router, .router_sg32 = router_sg32, .copy_strided = copy_strided };
+            const bf16_to_f16 = metal.Pipeline.init(device, lib, "qwen4_bf16_to_f16", false) catch null;
+            const f16_to_bf16 = metal.Pipeline.init(device, lib, "qwen4_f16_to_bf16", false) catch null;
+            const dequant_mlx4 = metal.Pipeline.init(device, lib, "qwen4_dequant_mlx4_f16", false) catch null;
+            const dequant_mlx8 = metal.Pipeline.init(device, lib, "qwen4_dequant_mlx8_f16", false) catch null;
+            return .{
+                .device = device,
+                .combine = combine,
+                .router = router,
+                .router_sg32 = router_sg32,
+                .copy_strided = copy_strided,
+                .bf16_to_f16 = bf16_to_f16,
+                .f16_to_bf16 = f16_to_bf16,
+                .dequant_mlx4 = dequant_mlx4,
+                .dequant_mlx8 = dequant_mlx8,
+            };
         }
         pub fn deinit(k: *Self) void {
+            if (k.dequant_mlx8) |p| p.deinit();
+            if (k.dequant_mlx4) |p| p.deinit();
+            if (k.f16_to_bf16) |p| p.deinit();
+            if (k.bf16_to_f16) |p| p.deinit();
             if (k.copy_strided) |p| p.deinit();
             if (k.router_sg32) |p| p.deinit();
             k.router.deinit();
@@ -254,6 +329,42 @@ pub fn Kernels(comptime metal: type) type {
             e.setBuffer(dst.buffer, dst.offset, 1);
             e.setBytes(std.mem.asBytes(&a), 2);
             e.dispatchThreads(metal.Size.of(cols, rows, 1), metal.Size.of(64, 4, 1));
+            e.barrier();
+            return true;
+        }
+        pub fn encodeBf16ToF16(k: *const Self, e: metal.ComputeEncoder, src: metal.Buffer, src_off: usize, dst: metal.Buffer, dst_off: usize, count: usize) bool {
+            const pipe = k.bf16_to_f16 orelse return false;
+            const n: u32 = @intCast(count);
+            e.setPipeline(pipe);
+            e.setBuffer(src, src_off, 0);
+            e.setBuffer(dst, dst_off, 1);
+            e.setBytes(std.mem.asBytes(&n), 2);
+            e.dispatchThreads(metal.Size.of(count, 1, 1), metal.Size.of(256, 1, 1));
+            e.barrier();
+            return true;
+        }
+        pub fn encodeF16ToBf16(k: *const Self, e: metal.ComputeEncoder, src: metal.Buffer, src_off: usize, dst: metal.Buffer, dst_off: usize, count: usize) bool {
+            const pipe = k.f16_to_bf16 orelse return false;
+            const n: u32 = @intCast(count);
+            e.setPipeline(pipe);
+            e.setBuffer(src, src_off, 0);
+            e.setBuffer(dst, dst_off, 1);
+            e.setBytes(std.mem.asBytes(&n), 2);
+            e.dispatchThreads(metal.Size.of(count, 1, 1), metal.Size.of(256, 1, 1));
+            e.barrier();
+            return true;
+        }
+        pub fn encodeDequantToF16(k: *const Self, e: metal.ComputeEncoder, four_bit: bool, w: metal.Buffer, sc: metal.Buffer, bi: metal.Buffer, dst: metal.Buffer, dst_off: usize, n: usize, k_dim: usize) bool {
+            const pipe = (if (four_bit) k.dequant_mlx4 else k.dequant_mlx8) orelse return false;
+            const a: DequantArgs = .{ .n = @intCast(n), .k = @intCast(k_dim) };
+            e.setPipeline(pipe);
+            e.setBuffer(w, 0, 0);
+            e.setBuffer(sc, 0, 1);
+            e.setBuffer(bi, 0, 2);
+            e.setBuffer(dst, dst_off, 3);
+            e.setBytes(std.mem.asBytes(&a), 4);
+            const x_threads = if (four_bit) k_dim / 2 else k_dim;
+            e.dispatchThreads(metal.Size.of(x_threads, n, 1), metal.Size.of(64, 4, 1));
             e.barrier();
             return true;
         }

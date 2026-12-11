@@ -57,6 +57,7 @@ pub fn Gpu(comptime M: type) type {
         early: ?M.SharedEvent = null,
         /// TF_QWEN4_EXPERT_FORECAST_SRC=1: the mixer's predicted picks, a row a layer, and the event their buffer sets.
         ahead: ?struct { picks: M.Buffer, told: M.SharedEvent } = null,
+        mps_scratch: ?M.Buffer = null,
         pub fn load(a: std.mem.Allocator, b: *B, c: *const cfg.Config, p: *cfg.Problem, rounding: core.hc_pointwise.Rounding) !Self {
             const session = b.commands orelse return error.Qwen4CommandSessionMissing;
             if (comptime staged) if (@TypeOf(session) == *M.CommandSession) Stages.init(session, b.device);
@@ -108,6 +109,7 @@ pub fn Gpu(comptime M: type) type {
             if (comptime staged) Stages.deinit();
             inline for (.{ "narrow", "fused", "experts", "moe", "lexical", "attention", "gdn", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.deinit();
             if (g.rope) |b| g.backend.release(b);
+            if (g.mps_scratch) |b| g.backend.release(b);
             if (g.ahead) |a| {
                 a.told.deinit();
                 g.backend.release(a.picks);
@@ -149,6 +151,38 @@ pub fn Gpu(comptime M: type) type {
             var p = w.params;
             p.rows = @intCast(x.rows);
             if (y.rows != x.rows or y.width != w.params.n) return error.Qwen4ProjectionShape;
+            if (comptime @hasDecl(M, "mps_matmul")) {
+                const use_mps = x.rows >= 256 and (p.format == .mlx4 or p.format == .mlx8) and p.group == 64 and p.scale_kind == .bf16 and @rem(p.k, 64) == 0 and p.n >= 256 and p.k >= 256 and blk_m: {
+                    const raw_m = std.c.getenv("TF_WO_MPS_GEMM") orelse break :blk_m false;
+                    break :blk_m !std.mem.eql(u8, std.mem.span(raw_m), "0");
+                };
+                if (use_mps and g.moe != null) {
+                    const m_u: usize = x.rows;
+                    const n_u: usize = @intCast(p.n);
+                    const k_u: usize = @intCast(p.k);
+                    const x_bytes = (m_u * k_u * 2 + 255) & ~@as(usize, 255);
+                    const w_bytes = (n_u * k_u * 2 + 255) & ~@as(usize, 255);
+                    const y_bytes = (m_u * n_u * 2 + 255) & ~@as(usize, 255);
+                    const need = x_bytes + w_bytes + y_bytes;
+                    if (g.mps_scratch == null or g.mps_scratch.?.length() < need) {
+                        if (g.mps_scratch) |old| g.backend.release(old);
+                        g.mps_scratch = try g.backend.allocate(need);
+                    }
+                    const sb = g.mps_scratch.?;
+                    const moe = &g.moe.?;
+                    const enc1 = try g.encoder();
+                    if (moe.encodeBf16ToF16(enc1, x.buffer, x.offset, sb, 0, m_u * k_u) and
+                        moe.encodeDequantToF16(enc1, p.format == .mlx4, w.weight, w.scales, w.biases, sb, x_bytes, n_u, k_u))
+                    {
+                        const cb = try (g.backend.commands orelse return error.Qwen4CommandSessionMissing).commandBufferForMps();
+                        if (M.mps_matmul.encodeFp16TransposeRight(g.backend.device, cb, sb, 0, sb, x_bytes, sb, x_bytes + w_bytes, m_u, n_u, k_u)) {
+                            const enc2 = try g.encoder();
+                            _ = moe.encodeF16ToBf16(enc2, sb, x_bytes + w_bytes, y.buffer, y.offset, m_u * n_u);
+                            return;
+                        }
+                    }
+                }
+            }
             if (tg32.bits() & 1 != 0) if (g.narrow) |*k| {
                 if (try k.project(try g.encoder(), p, try view(Tg32.View, x), raw(Tg32.View, w.weight), raw(Tg32.View, w.scales), raw(Tg32.View, w.biases), try view(Tg32.View, y), g.decode_rows == 2)) return;
             };

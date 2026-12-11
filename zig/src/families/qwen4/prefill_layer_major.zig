@@ -266,7 +266,8 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
     }
     var ops_p1 = ops;
     ops_p1.scratch = &p1_scratch;
-    const chunk_p1: usize = if (n >= 512 and p1_avail >= 48 * 1024 * 1024) 512 else if (n >= 256 and p1_avail >= 24 * 1024 * 1024) 256 else if (n >= 128 and p1_avail >= 12 * 1024 * 1024) 128 else 64;
+    const mps_on = if (std.c.getenv("TF_WO_MPS_GEMM")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else false;
+    const chunk_p1: usize = if (mps_on and n >= 1024 and p1_avail >= 96 * 1024 * 1024) 1024 else if (n >= 512 and p1_avail >= 48 * 1024 * 1024) 512 else if (n >= 256 and p1_avail >= 24 * 1024 * 1024) 256 else if (n >= 128 and p1_avail >= 12 * 1024 * 1024) 128 else 64;
 
     for (geometry.layers, 0..) |layer, i| {
         const tp1 = if (profile) @TypeOf(ec.*).now() else 0;
@@ -556,9 +557,9 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
             try e.gpu.moeExpertsDownSg(pools, act_all, buf, tiles_offset, n_tiles, ys_all);
             if (prof_detail) { try e.gpu.submit(); try e.backend.drain(); ns_p2_dn += @TypeOf(ec.*).now() - t_dn; try e.gpu.begin(); }
 
-            // 3. Shared expert in 512-token chunks (hits tf_wo_mlx8_gemm_sg64) into y_all.
+            // 3. Shared expert in 1024-token chunks (hits MPSMatrixMultiplication / sg64) into y_all.
             const t_sh = if (prof_detail) @TypeOf(ec.*).now() else 0;
-            const sh_chunk: usize = 512;
+            const sh_chunk: usize = if (mps_on and n >= 1024) 1024 else 512;
             off = 0;
             while (off < n) : (off += sh_chunk) {
                 const len = @min(sh_chunk, n - off);
