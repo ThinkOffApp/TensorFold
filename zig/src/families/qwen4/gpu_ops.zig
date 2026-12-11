@@ -297,7 +297,10 @@ pub fn Ops(comptime G: type) type {
             }
             for (matrices) |m| {
                 const y = try o.project(m, x);
-                for (0..x.rows) |r| try o.scratch.backend.copy(out.buffer, out.offset + (r * width + col) * 2, y.buffer, y.offset + r * y.width * 2, y.width * 2);
+                const used_compute = if (comptime @hasDecl(G, "copyStridedBf16")) try o.gpu.copyStridedBf16(y, out, col) else false;
+                if (!used_compute) {
+                    for (0..x.rows) |r| try o.scratch.backend.copy(out.buffer, out.offset + (r * width + col) * 2, y.buffer, y.offset + r * y.width * 2, y.width * 2);
+                }
                 col += y.width;
                 try o.scratch.rewind(mark);
             }

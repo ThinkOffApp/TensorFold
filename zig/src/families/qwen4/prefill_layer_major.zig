@@ -238,9 +238,18 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
     const last_only_marker: [1]usize = .{0};
     ops.head_rows = &last_only_marker;
 
-    const profile = std.c.getenv("TF_QWEN4_PREFILL_PROFILE") != null;
+    const profile_raw = std.c.getenv("TF_QWEN4_PREFILL_PROFILE");
+    const profile = profile_raw != null;
+    const prof_detail = if (profile_raw) |pr| std.mem.eql(u8, std.mem.span(pr), "2") else false;
     var ns_pass1: u64 = 0;
     var ns_pass2: u64 = 0;
+    var ns_ple: u64 = 0;
+    var ns_attnhc: u64 = 0;
+    var ns_gdn_proj: u64 = 0;
+    var ns_gdn_kern: u64 = 0;
+    var ns_qsa_proj: u64 = 0;
+    var ns_qsa_kern: u64 = 0;
+    var ns_post: u64 = 0;
 
     const p1_avail = act_bytes + ys_bytes;
     const p1_wide = moe_sg and p1WideEnabled() and n >= 64 and p1_avail >= 6 * 1024 * 1024;
@@ -253,7 +262,7 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
     }
     var ops_p1 = ops;
     ops_p1.scratch = &p1_scratch;
-    const chunk_p1: usize = if (n >= 128 and p1_avail >= 12 * 1024 * 1024) 128 else 64;
+    const chunk_p1: usize = if (n >= 512 and p1_avail >= 48 * 1024 * 1024) 512 else if (n >= 256 and p1_avail >= 24 * 1024 * 1024) 256 else if (n >= 128 and p1_avail >= 12 * 1024 * 1024) 128 else 64;
 
     for (geometry.layers, 0..) |layer, i| {
         const tp1 = if (profile) @TypeOf(ec.*).now() else 0;
@@ -264,8 +273,9 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
         // Pass 1: PLE + Attention + MLP HC + Router across all tokens for layer i.
         var off: usize = 0;
         if (p1_wide) {
+            const t_ple = if (prof_detail) blk_t: { try e.gpu.submit(); try e.backend.drain(); try e.gpu.begin(); break :blk_t @TypeOf(ec.*).now(); } else 0;
             if (layer.ple) {
-                const ple_step = if (state.lean) chunk_p1 else chunk;
+                const ple_step = if (state.lean) @min(chunk_p1, @as(usize, 128)) else chunk;
                 while (off < n) : (off += ple_step) {
                     const len = @min(ple_step, n - off);
                     const src_frame: usize = if (state.lean) 2 else len + 1;
@@ -285,8 +295,10 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
                     try copyLayerRange(e.backend, state, src_frame, l.ple);
                 }
             }
+            if (prof_detail) { try e.gpu.submit(); try e.backend.drain(); ns_ple += @TypeOf(ec.*).now() - t_ple; try e.gpu.begin(); }
 
             // 1b. Attention HC in chunk_p1 batches (hits simdgroup_matrix GEMM).
+            const t_ahc = if (prof_detail) @TypeOf(ec.*).now() else 0;
             off = 0;
             while (off < n) : (off += chunk_p1) {
                 const len = @min(chunk_p1, n - off);
@@ -298,6 +310,7 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
                 try e.backend.copy(mix_c.buffer, mix_c.offset, attn.mixed.buffer, attn.mixed.offset, len * c.hidden * 2);
                 try e.backend.copy(inj_c.buffer, inj_c.offset, attn.injection.?.buffer, attn.injection.?.offset, len * c.streams * 2);
             }
+            if (prof_detail) { try e.gpu.submit(); try e.backend.drain(); ns_attnhc += @TypeOf(ec.*).now() - t_ahc; try e.gpu.begin(); }
 
             // 1c. Attention / GDN: batched input/output Q8 GEMM (chunk_p1), recurrence/attention in chunk=16 sub-chunks.
             off = 0;
@@ -308,7 +321,10 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
                 const x_p = rowsOf(mix_all, off, len);
                 switch (e.model.layers[i].mixer) {
                     .linear => |w| {
+                        const t0 = if (prof_detail) @TypeOf(ec.*).now() else 0;
                         const input = try ops_p1.pack(x_p, &.{ w.qkv, w.z, w.b, w.a });
+                        if (prof_detail) { try e.gpu.submit(); try e.backend.drain(); ns_gdn_proj += @TypeOf(ec.*).now() - t0; try e.gpu.begin(); }
+                        const t1 = if (prof_detail) @TypeOf(ec.*).now() else 0;
                         const out = try p1_scratch.take(len, c.valueWidth(), .bf16);
                         const sums = try p1_scratch.take(len, c.valueWidth() / 32, .f32);
                         const prev_last_only = if (@hasField(G, "gdn_last_only")) e.gpu.gdn_last_only else false;
@@ -317,14 +333,18 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
                             e.gpu.gdn_last_only = prev_last_only;
                         };
                         if (state.lean) {
-                            state.base_pos = start_pos + off;
-                            state.pos = start_pos + off;
-                            state.rows = len;
-                            state.recorded[i] = false;
-                            try e.gpu.delta(w, state, i, input, out, sums);
-                            try state.captured(i);
-                            try copyLayerRange(e.backend, state, 2, l.conv);
-                            try copyLayerRange(e.backend, state, 2, l.recurrent);
+                            var sub: usize = 0;
+                            while (sub < len) : (sub += 128) {
+                                const slen = @min(@as(usize, 128), len - sub);
+                                state.base_pos = start_pos + off + sub;
+                                state.pos = start_pos + off + sub;
+                                state.rows = slen;
+                                state.recorded[i] = false;
+                                try e.gpu.delta(w, state, i, rowsOf(input, sub, slen), rowsOf(out, sub, slen), rowsOf(sums, sub, slen));
+                                try state.captured(i);
+                                try copyLayerRange(e.backend, state, 2, l.conv);
+                                try copyLayerRange(e.backend, state, 2, l.recurrent);
+                            }
                         } else {
                             var sub: usize = 0;
                             while (sub < len) : (sub += chunk) {
@@ -340,10 +360,16 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
                                 try copyLayerRange(e.backend, state, src_frame, l.recurrent);
                             }
                         }
+                        if (prof_detail) { try e.gpu.submit(); try e.backend.drain(); ns_gdn_kern += @TypeOf(ec.*).now() - t1; try e.gpu.begin(); }
+                        const t2 = if (prof_detail) @TypeOf(ec.*).now() else 0;
                         try e.gpu.project(w.out, out, rowsOf(y_all, off, len));
+                        if (prof_detail) { try e.gpu.submit(); try e.backend.drain(); ns_gdn_proj += @TypeOf(ec.*).now() - t2; try e.gpu.begin(); }
                     },
                     .indexed => |w| {
+                        const t0 = if (prof_detail) @TypeOf(ec.*).now() else 0;
                         const input = try ops_p1.pack(x_p, &.{ w.q, w.k, w.v, w.index });
+                        if (prof_detail) { try e.gpu.submit(); try e.backend.drain(); ns_qsa_proj += @TypeOf(ec.*).now() - t0; try e.gpu.begin(); }
+                        const t1 = if (prof_detail) @TypeOf(ec.*).now() else 0;
                         const out = try p1_scratch.take(len, c.heads * c.head_dim, .bf16);
                         var sub: usize = 0;
                         while (sub < len) : (sub += chunk) {
@@ -356,12 +382,16 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
                             try e.gpu.indexed(&e.scratch, w, state, i, rowsOf(input, sub, slen), rowsOf(out, sub, slen));
                             try state.captured(i);
                         }
+                        if (prof_detail) { try e.gpu.submit(); try e.backend.drain(); ns_qsa_kern += @TypeOf(ec.*).now() - t1; try e.gpu.begin(); }
+                        const t2 = if (prof_detail) @TypeOf(ec.*).now() else 0;
                         try e.gpu.project(w.out, out, rowsOf(y_all, off, len));
+                        if (prof_detail) { try e.gpu.submit(); try e.backend.drain(); ns_qsa_proj += @TypeOf(ec.*).now() - t2; try e.gpu.begin(); }
                     },
                 }
             }
 
             // 1d. Writeback + MLP HC + Router in chunk_p1 batches.
+            const t_post = if (prof_detail) @TypeOf(ec.*).now() else 0;
             off = 0;
             while (off < n) : (off += chunk_p1) {
                 const len = @min(chunk_p1, n - off);
@@ -378,6 +408,7 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
                 try e.gpu.routerLogits(r.router, r.shared_gate, mlp.mixed, logits);
                 try e.gpu.moeRoute(logits, rowsOf(picks_all, off, len), rowsOf(weights_all, off, len), c.experts, c.top_k);
             }
+            if (prof_detail) { try e.gpu.submit(); try e.backend.drain(); ns_post += @TypeOf(ec.*).now() - t_post; try e.gpu.begin(); }
         } else {
             while (off < n) : (off += chunk) {
                 const len = @min(chunk, n - off);
@@ -565,6 +596,17 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
             @as(f64, @floatFromInt(ns_pass1)) / 1e6,
             @as(f64, @floatFromInt(ns_pass2)) / 1e6,
         });
+        if (prof_detail) {
+            std.debug.print("QWEN4_P1_DETAIL ple={d:.1} attnhc={d:.1} gdn_proj={d:.1} gdn_kern={d:.1} qsa_proj={d:.1} qsa_kern={d:.1} post={d:.1}\n", .{
+                @as(f64, @floatFromInt(ns_ple)) / 1e6,
+                @as(f64, @floatFromInt(ns_attnhc)) / 1e6,
+                @as(f64, @floatFromInt(ns_gdn_proj)) / 1e6,
+                @as(f64, @floatFromInt(ns_gdn_kern)) / 1e6,
+                @as(f64, @floatFromInt(ns_qsa_proj)) / 1e6,
+                @as(f64, @floatFromInt(ns_qsa_kern)) / 1e6,
+                @as(f64, @floatFromInt(ns_post)) / 1e6,
+            });
+        }
     }
 
     // Every row's streams after the last layer (the readout below norms the last row alone).

@@ -169,7 +169,7 @@ pub fn Kernels(comptime metal: type) type {
         /// hidden], injection [rows, streams]); sums [rows, hidden / 256 * streams] f32; normed [rows, wide] bf16.
         pub fn encodeWbNorm(k: *const Self, e: metal.ComputeEncoder, rows: usize, h: View, branch: ?View, injection: ?View, weight: View, sums: View, normed: View, eps: f32, round_mid: bool) !void {
             if (e.deviceId() != k.device.id) return error.Qwen4FusedContext;
-            if (rows == 0 or rows > 128 or (branch == null) != (injection == null) or !std.math.isFinite(eps) or eps <= 0) return error.Qwen4FusedShape;
+            if (rows == 0 or rows > 2048 or (branch == null) != (injection == null) or !std.math.isFinite(eps) or eps <= 0) return error.Qwen4FusedShape;
             const wide = k.hidden * k.streams;
             try k.fits(h, rows * wide * 2);
             try k.fits(weight, wide * 4);

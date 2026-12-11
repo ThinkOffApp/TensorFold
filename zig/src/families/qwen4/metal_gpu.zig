@@ -215,6 +215,10 @@ pub fn Gpu(comptime M: type) type {
             const p: core.hc_pointwise.Params = .{ .rows = @intCast(x.rows), .hidden = @intCast(g.c.hidden), .streams = @intCast(g.c.streams), .op = .branch, .round_mid = g.rounding };
             try g.pointwise.?.encode(try g.encoder(), p, .{ try view(Pointwise.View, x), try view(Pointwise.View, branch), try view(Pointwise.View, injection), try view(Pointwise.View, y) });
         }
+        pub fn copyStridedBf16(g: *Self, src: Tensor, dst: Tensor, dst_col: usize) !bool {
+            if (g.moe == null) return false;
+            return try g.moe.?.encodeCopyStridedBf16(try g.encoder(), src.rows, src.width, dst.width, dst_col, try view(Moe.View, src), try view(Moe.View, dst));
+        }
         /// The host's copy of a tensor: submits and drains the queued work, then opens a new command buffer.
         pub fn read(g: *Self, t: Tensor, out: []u8) !void {
             const n = try t.bytes();

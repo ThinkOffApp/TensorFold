@@ -118,6 +118,15 @@ pub const text =
     \\    for (uint j = 0; j < 16; ++j) if (col0 + out_col + j < N) dst[j] = Cs[out_row][out_col + j];
     \\  }
     \\}
+    \\struct CopyStridedArgs { uint rows, cols, dst_stride, dst_col; };
+    \\[[kernel]] void qwen4_copy_strided_bf16(
+    \\    const device ushort* src [[buffer(0)]],
+    \\    device ushort* dst [[buffer(1)]],
+    \\    constant CopyStridedArgs& a [[buffer(2)]],
+    \\    uint2 gid [[thread_position_in_grid]]) {
+    \\  if (gid.x >= a.cols || gid.y >= a.rows) return;
+    \\  dst[size_t(gid.y) * a.dst_stride + a.dst_col + gid.x] = src[size_t(gid.y) * a.cols + gid.x];
+    \\}
 ;
 
 pub fn Kernels(comptime metal: type) type {
@@ -126,10 +135,12 @@ pub fn Kernels(comptime metal: type) type {
         pub const View = struct { buffer: metal.Buffer, offset: usize = 0, len: usize };
         const Args = extern struct { hidden: u32, slots: u32 };
         const RouterArgs = extern struct { k: u32, experts: u32, rows: u32 };
+        const CopyStridedArgs = extern struct { rows: u32, cols: u32, dst_stride: u32, dst_col: u32 };
         device: metal.Device,
         combine: metal.Pipeline,
         router: metal.Pipeline,
         router_sg32: ?metal.Pipeline = null,
+        copy_strided: ?metal.Pipeline = null,
         pub fn load(device: metal.Device) !Self {
             const lib = try metal.Library.fromSource(device, text, metal.CompileOptions.mlx());
             defer lib.deinit();
@@ -142,9 +153,14 @@ pub fn Kernels(comptime metal: type) type {
             if (metal.Pipeline.init(device, lib, "qwen4_router_sg32", false)) |p| {
                 if (p.maxThreads() >= 128 and p.simdWidth() == 32) router_sg32 = p else p.deinit();
             } else |_| {}
-            return .{ .device = device, .combine = combine, .router = router, .router_sg32 = router_sg32 };
+            var copy_strided: ?metal.Pipeline = null;
+            if (metal.Pipeline.init(device, lib, "qwen4_copy_strided_bf16", false)) |p| {
+                copy_strided = p;
+            } else |_| {}
+            return .{ .device = device, .combine = combine, .router = router, .router_sg32 = router_sg32, .copy_strided = copy_strided };
         }
         pub fn deinit(k: *Self) void {
+            if (k.copy_strided) |p| p.deinit();
             if (k.router_sg32) |p| p.deinit();
             k.router.deinit();
             k.combine.deinit();
@@ -198,6 +214,26 @@ pub fn Kernels(comptime metal: type) type {
             e.setBuffer(logits.buffer, logits.offset, 3);
             e.setBytes(std.mem.asBytes(&a), 4);
             e.dispatchGroups(metal.Size.of(experts + 1, rows, 1), metal.Size.of(32, 1, 1));
+        }
+        pub fn encodeCopyStridedBf16(k: *const Self, e: metal.ComputeEncoder, rows: usize, cols: usize, dst_stride: usize, dst_col: usize, src: View, dst: View) !bool {
+            const pipe = k.copy_strided orelse return false;
+            if (e.deviceId() != k.device.id) return error.Qwen4MoeContext;
+            if (rows == 0 or cols == 0) return true;
+            try fits(src, rows * cols * 2);
+            try fits(dst, rows * dst_stride * 2);
+            const a: CopyStridedArgs = .{
+                .rows = @intCast(rows),
+                .cols = @intCast(cols),
+                .dst_stride = @intCast(dst_stride),
+                .dst_col = @intCast(dst_col),
+            };
+            e.setPipeline(pipe);
+            e.setBuffer(src.buffer, src.offset, 0);
+            e.setBuffer(dst.buffer, dst.offset, 1);
+            e.setBytes(std.mem.asBytes(&a), 2);
+            e.dispatchThreads(metal.Size.of(cols, rows, 1), metal.Size.of(64, 4, 1));
+            e.barrier();
+            return true;
         }
     };
 }

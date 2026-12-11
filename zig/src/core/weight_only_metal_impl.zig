@@ -39,11 +39,13 @@ pub fn Adapter(comptime wo: type, comptime mtl: type) type {
             mlx8_wide_4r: ?mtl.Pipeline = null,
             mlx8_gemm_sg: ?mtl.Pipeline = null,
             mlx8_gemm_sg32: ?mtl.Pipeline = null,
+            mlx8_gemm_sg64: ?mtl.Pipeline = null,
             mlx4_wide: ?mtl.Pipeline = null,
             mlx4_deepk: ?mtl.Pipeline = null,
             mlx4_wide_4r: ?mtl.Pipeline = null,
             mlx4_gemm_sg: ?mtl.Pipeline = null,
             mlx4_gemm_sg32: ?mtl.Pipeline = null,
+            mlx4_gemm_sg64: ?mtl.Pipeline = null,
             pub fn load(device: mtl.Device, text: []const u8, controls: bool) !Kernels {
                 const lib = try mtl.Library.fromSource(device, text, mtl.CompileOptions.mlx());
                 defer lib.deinit();
@@ -88,6 +90,9 @@ pub fn Adapter(comptime wo: type, comptime mtl: type) type {
                 if (mtl.Pipeline.init(device, lib, "tf_wo_mlx8_gemm_sg32", false)) |p| {
                     if (p.maxThreads() >= 128 and p.simdWidth() == 32) out.mlx8_gemm_sg32 = p else p.deinit();
                 } else |_| {}
+                if (mtl.Pipeline.init(device, lib, "tf_wo_mlx8_gemm_sg64", false)) |p| {
+                    if (p.maxThreads() >= 256 and p.simdWidth() == 32) out.mlx8_gemm_sg64 = p else p.deinit();
+                } else |_| {}
                 if (mtl.Pipeline.init(device, lib, "tf_wo_mlx4_gemv_wide", false)) |p| {
                     if (p.maxThreads() >= 128 and p.simdWidth() == 32) out.mlx4_wide = p else p.deinit();
                 } else |_| {}
@@ -103,15 +108,20 @@ pub fn Adapter(comptime wo: type, comptime mtl: type) type {
                 if (mtl.Pipeline.init(device, lib, "tf_wo_mlx4_gemm_sg32", false)) |p| {
                     if (p.maxThreads() >= 128 and p.simdWidth() == 32) out.mlx4_gemm_sg32 = p else p.deinit();
                 } else |_| {}
+                if (mtl.Pipeline.init(device, lib, "tf_wo_mlx4_gemm_sg64", false)) |p| {
+                    if (p.maxThreads() >= 256 and p.simdWidth() == 32) out.mlx4_gemm_sg64 = p else p.deinit();
+                } else |_| {}
                 return out;
             }
             /// The owner must drain its command buffers before releasing these pipelines.
             pub fn deinit(k: *Kernels) void {
+                if (k.mlx4_gemm_sg64) |p| p.deinit();
                 if (k.mlx4_gemm_sg32) |p| p.deinit();
                 if (k.mlx4_gemm_sg) |p| p.deinit();
                 if (k.mlx4_wide_4r) |p| p.deinit();
                 if (k.mlx4_deepk) |p| p.deinit();
                 if (k.mlx4_wide) |p| p.deinit();
+                if (k.mlx8_gemm_sg64) |p| p.deinit();
                 if (k.mlx8_gemm_sg32) |p| p.deinit();
                 if (k.mlx8_gemm_sg) |p| p.deinit();
                 if (k.mlx8_wide_4r) |p| p.deinit();
@@ -246,6 +256,19 @@ pub fn Adapter(comptime wo: type, comptime mtl: type) type {
                             break :blk if (raw) |ptr| !std.mem.eql(u8, std.mem.span(ptr), "0") else true;
                         };
                         if (use_sg) {
+                            const use_sg64 = rows_u >= 64 and blk64: {
+                                const raw64 = std.c.getenv("TF_WO_MLX8_SG64");
+                                break :blk64 if (raw64) |ptr| !std.mem.eql(u8, std.mem.span(ptr), "0") else true;
+                            };
+                            if (use_sg64) if (if (four) k.mlx4_gemm_sg64 else k.mlx8_gemm_sg64) |pipe| {
+                                enc.setPipeline(pipe);
+                                for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
+                                enc.setBytes(std.mem.asBytes(&p), 5);
+                                enc.setBytes(std.mem.asBytes(&repetition), 6);
+                                enc.dispatchGroups(mtl.Size.of((n_u + 63) / 64, (rows_u + 63) / 64, 1), mtl.Size.of(256, 1, 1));
+                                enc.barrier();
+                                return;
+                            };
                             if (rows_u >= 32) if (if (four) k.mlx4_gemm_sg32 else k.mlx8_gemm_sg32) |pipe| {
                                 enc.setPipeline(pipe);
                                 for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
