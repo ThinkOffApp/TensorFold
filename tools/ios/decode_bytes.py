@@ -44,14 +44,15 @@ def headers(d):
     return out
 
 
-def resident_bytes(name, dtype, shape, stored):
+def resident_bytes(name, dtype, shape, stored, q4=False):
     if dtype == "BF16" and len(shape) == 2 and shape[1] % 64 == 0 and shape[0] * shape[1] >= MIB:
         if not (name.endswith(".mlp.gate.weight") or name.endswith(".mlp.shared_expert_gate.weight")):
-            return shape[0] * shape[1] * 17 // 16
+            # 8-bit: a byte a weight; 4-bit (TF_QWEN4_RESIDENT_Q4=1): half; both with a BF16 scale and bias per 64
+            return shape[0] * shape[1] * (9 if q4 else 17) // 16
     return stored
 
 
-def stage_bytes(d, ctx):
+def stage_bytes(d, ctx, q4=False):
     cfg = json.loads((d / "config.json").read_text())
     tc = cfg.get("text_config", cfg)
     t = headers(d)
@@ -68,7 +69,7 @@ def stage_bytes(d, ctx):
             continue
         if "embed_tokens" in name:
             continue  # one row, looked up on the host (not placed as 8-bit)
-        r = resident_bytes(name, dt, sh, n)
+        r = resident_bytes(name, dt, sh, n, q4)
         if r != n:
             q8 += r
         m = re.search(r"layers\.(\d+)\.", name)
@@ -130,9 +131,12 @@ def main(argv):
         print(__doc__)
         return 2
     d = Path(args[0]).expanduser()
-    b, q8, layers, top_k = stage_bytes(d, int(opts.get("ctx", 400)))
-    print(f"resident Q8 bytes: {q8 / MIB:.1f} MiB (the engine's QWEN4_RESIDENT_Q8 q8_mb), {layers} layers, top-{top_k}")
     s, k = stages_of(args[1]) if len(args) > 1 else ({}, {})
+    # TF_QWEN4_RESIDENT_Q4=1: the log's QWEN4_RESIDENT_Q8 line says four_bit=N (N > 0); --q4 says so without a log.
+    q4 = "q4" in argv or "--q4" in argv or (len(args) > 1 and re.search(r"^QWEN4_RESIDENT_Q8 .*four_bit=[1-9]", Path(args[1]).read_text(errors="replace"), re.M) is not None)
+    b, q8, layers, top_k = stage_bytes(d, int(opts.get("ctx", 400)), q4)
+    bits = 4 if q4 else 8
+    print(f"resident {bits}-bit bytes: {q8 / MIB:.1f} MiB (the engine's QWEN4_RESIDENT_Q8 q8_mb), {layers} layers, top-{top_k}")
     # Rows: name, bytes, measured us (level 3 kernels when there, else the stage).
     def kern(stage, *idx):
         v = [k.get((stage, i)) for i in idx]
@@ -150,22 +154,33 @@ def main(argv):
         ("ahead (next layer's mlp mixer + router)", b.get("ahead", 0), s.get("ahead")),
         ("shared expert", b.get("shared", 0), s.get("shared")),
     ]
-    if k:
+    head_last = max((i for (st, i) in k if st == "head"), default=None)
+    if k and ("early", 3) in k:
         rows += [
             ("routed gate (2-bit, 8 x layers)", b["routed_gate"], both(0)),
             ("routed up (2-bit, 8 x layers)", b["routed_up"], both(1)),
             ("routed SwiGLU", 0, both(2)),
             ("routed down (2-bit, 8 x layers)", b["routed_down"], both(3)),
             ("routed combine", 0, kern("late", 4)),
-            ("readout mixer", b.get("readout", 0), kern("head", 0, 1, 2)),
-            ("lm_head (Q8)", b.get("lm_head", 0), kern("head", 3)),
+        ]
+    elif k:  # TF_QWEN4_Q2_WIDE=3: gate and up are one dispatch
+        rows += [
+            ("routed gate+up (2-bit, one dispatch)", b["routed_gate"] + b["routed_up"], both(0)),
+            ("routed SwiGLU", 0, both(1)),
+            ("routed down (2-bit, 8 x layers)", b["routed_down"], both(2)),
+            ("routed combine", 0, kern("late", 3)),
+        ]
+    if k:
+        rows += [
+            ("readout mixer", b.get("readout", 0), kern("head", *range(head_last))),
+            (f"lm_head ({bits}-bit)", b.get("lm_head", 0), kern("head", head_last)),
         ]
     else:
         routed = b["routed_gate"] + b["routed_up"] + b["routed_down"]
         er = (s.get("early") or 0) + (s.get("late") or 0) if ("early" in s or "late" in s) else None
         rows += [
             ("routed experts (2-bit, 8 x layers) + combine", routed, er),
-            ("head: readout mixer + lm_head (Q8)", b.get("readout", 0) + b.get("lm_head", 0), s.get("head")),
+            (f"head: readout mixer + lm_head ({bits}-bit)", b.get("readout", 0) + b.get("lm_head", 0), s.get("head")),
         ]
     rows += [("ple (layer 1: key/value projections)", b.get("ple", 0), s.get("ple"))]
     total = sum(r[1] for r in rows)
@@ -173,8 +188,8 @@ def main(argv):
     src = None
     if "gbps" in opts:
         bw, src = float(opts["gbps"]) * 1e9, f"--gbps {opts['gbps']}"
-    elif k.get(("head", 3)):
-        bw, src = b["lm_head"] / (k[("head", 3)] * 1e-6), "the lm_head dispatch's measured rate (head.3)"
+    elif head_last is not None and k.get(("head", head_last)):
+        bw, src = b["lm_head"] / (k[("head", head_last)] * 1e-6), f"the lm_head dispatch's measured rate (head.{head_last})"
     print(f"{'stage':52} {'MiB/token':>10} {'GPU us':>8} {'GB/s':>7} {'floor ms':>9}")
     for name, by, us in rows:
         rate = f"{by / (us * 1e-6) / 1e9:7.1f}" if us and by else f"{'':>7}"

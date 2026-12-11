@@ -75,7 +75,19 @@ pub fn sourceOf(a: std.mem.Allocator, q2: bool) ![]u8 {
     if (std.mem.count(u8, template, marker) != 1) return error.Qwen4MoeSourceMarker;
     const body = try std.mem.replaceOwned(u8, a, template, marker, header);
     defer a.free(body);
-    return std.mem.concat(a, u8, &.{ if (q2) "#define TF_QWEN4_Q2 1\n" else "", body, @embedFile("../../../kernels/metal/qwen4/moe_nvfp4_tg32.metal") });
+    return std.mem.concat(a, u8, &.{ if (q2) "#define TF_QWEN4_Q2 1\n" else "", body, @embedFile("../../../kernels/metal/qwen4/moe_nvfp4_tg32.metal"), @embedFile("../../../kernels/metal/qwen4/moe_q2_wide.metal") });
+}
+
+/// TF_QWEN4_Q2_WIDE (default 0; bits): 1 computes the 2-bit expert projections with qwen4_q2_experts_wide
+/// (moe_q2_wide.metal: 16-byte code loads, 8 lanes a column, the same values bit for bit as
+/// qwen4_nvfp4_experts_serial_tg32 and the other fast forms) where its shape and alignment allow; 2 (with 1) puts
+/// a slot pass's expert gate and up in one dispatch of it.
+pub fn q2Wide() u32 {
+    const S = struct {
+        var v: ?u32 = null;
+    };
+    if (S.v == null) S.v = if (std.c.getenv("TF_QWEN4_Q2_WIDE")) |raw| std.fmt.parseInt(u32, std.mem.span(raw), 10) catch 0 else 0;
+    return S.v.?;
 }
 
 pub fn Kernels(comptime metal: type) type {
@@ -108,8 +120,10 @@ pub fn Kernels(comptime metal: type) type {
             tg32: metal.Pipeline,
             serial_tg32: metal.Pipeline,
             grouped: metal.Pipeline,
+            wide: metal.Pipeline,
 
             fn deinit(q: *Q2) void {
+                q.wide.deinit();
                 q.grouped.deinit();
                 q.serial_tg32.deinit();
                 q.tg32.deinit();
@@ -180,10 +194,13 @@ pub fn Kernels(comptime metal: type) type {
             errdefer serial_tg32.deinit();
             const grouped = try metal.Pipeline.init(self.device, lib, "qwen4_nvfp4_experts_grouped", false);
             errdefer grouped.deinit();
+            const wide = try metal.Pipeline.init(self.device, lib, "qwen4_q2_experts_wide", false);
+            errdefer wide.deinit();
             if (fast.maxThreads() < 128 or fast.simdWidth() != 32 or serial.maxThreads() < 128) return error.Qwen4MoeThreads;
             if (tg32.maxThreads() < 32 or tg32.simdWidth() != 32 or serial_tg32.maxThreads() < 32) return error.Qwen4MoeThreads;
             if (grouped.maxThreads() < 128 or grouped.simdWidth() != 32) return error.Qwen4MoeThreads;
-            self.q2 = .{ .fast = fast, .serial = serial, .tg32 = tg32, .serial_tg32 = serial_tg32, .grouped = grouped };
+            if (wide.maxThreads() < 128 or wide.simdWidth() != 32) return error.Qwen4MoeThreads;
+            self.q2 = .{ .fast = fast, .serial = serial, .tg32 = tg32, .serial_tg32 = serial_tg32, .grouped = grouped, .wide = wide };
         }
 
         pub fn deinit(self: *Self) void {
@@ -259,7 +276,36 @@ pub fn Kernels(comptime metal: type) type {
                 e.dispatchGroups(metal.Size.of(gx, gy, 1), metal.Size.of(128, 1, 1));
                 return;
             }
+            if (two != null and q2Wide() & 1 != 0 and wideFits(args, x, w, s)) return self.encodeWide(e, x, .{ .w = w, .s = s, .gs = global_scales, .out = out }, null, ids, slot_map, args);
             self.encodeFormOf(e, form(args.n, args.k, use_fast), x, w, s, global_scales, ids, slot_map, out, args, two);
+        }
+
+        /// One projection's buffers for `encodeWide`.
+        pub const Projection = struct { w: Buf, s: Buf, gs: Buf, out: Buf };
+        /// Whether qwen4_q2_experts_wide takes these arguments: its shape (N % 16, K % 512, K <= 2048) and its
+        /// 16-byte code and 4-byte scale loads (and the 16-byte input rows its staging reads).
+        pub fn wideFits(args: ExpertsArgs, x: Buf, w: Buf, s: Buf) bool {
+            if (@rem(args.n, 16) != 0 or @rem(args.k, 512) != 0 or args.k > 2048 or args.group != 64) return false;
+            return w.offset % 16 == 0 and args.w_stride_bytes % 16 == 0 and s.offset % 4 == 0 and args.s_stride_bytes % 4 == 0 and x.offset % 2 == 0;
+        }
+        /// qwen4_q2_experts_wide (TF_QWEN4_Q2_WIDE): `a` and, when given, `b` (a second projection of the same shape
+        /// on the same input, as the expert gate and up) in one dispatch. The caller has checked `wideFits` for each.
+        pub fn encodeWide(self: *const Self, e: metal.ComputeEncoder, x: Buf, a: Projection, b: ?Projection, ids: Buf, slot_map: Buf, args: ExpertsArgs) void {
+            const second = b orelse a;
+            e.setPipeline(self.q2.?.wide);
+            e.setBuffer(x.buffer, x.offset, 0);
+            e.setBuffer(a.w.buffer, a.w.offset, 1);
+            e.setBuffer(a.s.buffer, a.s.offset, 2);
+            e.setBuffer(a.gs.buffer, a.gs.offset, 3);
+            e.setBuffer(ids.buffer, ids.offset, 4);
+            e.setBuffer(slot_map.buffer, slot_map.offset, 5);
+            e.setBuffer(a.out.buffer, a.out.offset, 6);
+            e.setBytes(std.mem.asBytes(&args), 7);
+            e.setBuffer(second.w.buffer, second.w.offset, 8);
+            e.setBuffer(second.s.buffer, second.s.offset, 9);
+            e.setBuffer(second.gs.buffer, second.gs.offset, 10);
+            e.setBuffer(second.out.buffer, second.out.offset, 11);
+            e.dispatchGroups(metal.Size.of(@intCast(@divTrunc(args.n, 16)), @intCast(args.slots), if (b != null) 2 else 1), metal.Size.of(128, 1, 1));
         }
 
         /// One dispatch of the indexed experts by the kernel `which` names (the caller has checked the arguments).

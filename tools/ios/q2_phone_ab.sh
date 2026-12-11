@@ -27,6 +27,11 @@
 #   a GPU timestamp at its start and end, so the routed experts split into gate/up/SwiGLU/down and the lm_head is a
 #   line of its own; 1: by stage only, fewer passes). The QWEN4_GPU_STAGES lines go into the summary; with
 #   MODEL_HOST_DIR (the checkpoint on this Mac) tools/ios/decode_bytes.py sets each stage's bytes beside its time.
+#   SEQ=q4wide: instead, forced 400-token decodes with the 2-bit file (Q2_FILE as for mtp): resident 8-bit with the
+#   current 2-bit expert kernels, the same with TF_QWEN4_Q2_WIDE=3 (the wide kernel, gate and up in one dispatch:
+#   the same values, so the ids must match), resident 4-bit (TF_QWEN4_RESIDENT_Q4=1, not exact) with each; then with
+#   STAGES (default 1) the two wide runs again with TF_QWEN4_GPU_STAGES=STAGES_LEVEL; then with EXACT (default 1)
+#   the exact profile (TF_QWEN4_EXPERT_Q2=0: 4-bit experts, resident 8-bit) for top-1 agreement.
 # Output: OUT_DIR/<run>.log (the app's console) and OUT_DIR/summary.txt.
 set -u
 dev=${1:?DEVICE}; out=${2:?OUT_DIR}
@@ -140,6 +145,35 @@ if [[ ${SEQ:-q2} == mtp ]]; then
   for name in chat_mtp1a chat_mtp0b chat_mtp1b; do
     [[ "$(reply_of $name)" == "$ref" ]] && say "reply $name: same as chat_mtp0a" || say "reply $name: DIFFERS from chat_mtp0a"
   done
+  say "done $(date '+%H:%M:%S'); logs in $out"
+  exit 0
+fi
+if [[ ${SEQ:-q2} == q4wide ]]; then
+  q2_file=${Q2_FILE:-Qwen4-35B-A3B-NVFP4.experts_q2}
+  level=${STAGES_LEVEL:-3}
+  fe="$forced,\"TF_QWEN4_EXPERT_Q2_FILE\":$(json_str "$q2_file")"
+  q4=',"TF_QWEN4_RESIDENT_Q4":"1"'; w3=',"TF_QWEN4_Q2_WIDE":"3"'; st=",\"TF_QWEN4_GPU_STAGES\":\"$level\""
+  runs=(r8_w0 1 "$fe" r8_w3 1 "$fe$w3" r4_w0 1 "$fe$q4" r4_w3 1 "$fe$q4$w3")
+  [[ ${STAGES:-1} == 1 ]] && runs+=(r8_w3_stages 1 "$fe$w3$st" r4_w3_stages 1 "$fe$q4$w3$st")
+  [[ ${EXACT:-1} == 1 ]] && runs+=(exact_q0 0 "$forced")
+  first=1
+  for name q extra in "${runs[@]}"; do
+    (( first )) || sleep $gap; first=0
+    launch $name $q "$extra" || exit $?
+    report_forced $name
+    if [[ $name == *_stages ]]; then
+      $G -E '^QWEN4_GPU_STAGES_SUMMARY (tokens|per_token [a-z]+_us)' "$out/$name.log" | sed 's/^/   /' | tee -a "$summary"
+      [[ -n ${MODEL_HOST_DIR:-} ]] && ${PYTHON:-/opt/homebrew/bin/python3.13} -I "${0:A:h}/decode_bytes.py" "$MODEL_HOST_DIR" "$out/$name.log" | sed 's/^/   /' | tee -a "$summary"
+    fi
+  done
+  same() { local -a x y; x=(${(P)1}); y=(${(P)2}); local n=0 i; (( ${#x} )) || { print "?"; return; }; for i in {1..${#x}}; do [[ ${x[i]} == ${y[i]:-} ]] && n=$((n + 1)); done; print "$n/${#x}"; }
+  a=(${=$(ids_of r8_w0)}); b=(${=$(ids_of r8_w3)}); c=(${=$(ids_of r4_w0)}); d=(${=$(ids_of r4_w3)})
+  say "wide kernel, same ids (expect all): resident 8-bit $(same b a), resident 4-bit $(same d c)"
+  say "resident 4-bit vs 8-bit (both 2-bit experts): $(same c a)"
+  if [[ ${EXACT:-1} == 1 ]]; then
+    e=(${=$(ids_of exact_q0)})
+    say "top-1 vs exact (4-bit experts, resident 8-bit): 8-bit + 2-bit $(same a e), 4-bit + 2-bit $(same c e)"
+  fi
   say "done $(date '+%H:%M:%S'); logs in $out"
   exit 0
 fi

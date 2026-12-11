@@ -336,6 +336,26 @@ pub fn Gpu(comptime M: type) type {
             const args: @import("metal_moe.zig").ExpertsArgs = .{ .slots = @intCast(slots), .n = @intCast(pool.n), .k = @intCast(pool.k), .group = 64, .repeat = @intCast(repeat), .use_map = 1, .use_gs_buf = 1, .keep = @intFromBool(keep), .w_stride_bytes = pool.w_stride, .s_stride_bytes = pool.s_stride };
             try g.experts.?.encodeExpertsOf(try g.encoder(), .{ .buffer = x.buffer, .offset = x.offset }, .{ .buffer = pool.weight, .offset = pool.w_offset }, .{ .buffer = pool.scales, .offset = pool.s_offset }, .{ .buffer = pool.globals }, .{ .buffer = ids.buffer, .offset = ids.offset }, .{ .buffer = slot_map, .offset = map_offset }, .{ .buffer = out.buffer, .offset = out.offset }, args, g.decode_rows != 2 or slots > 2 * (g.c.top_k + 1), pool.q2);
         }
+        /// The expert gate and up of 2-bit slots in one dispatch (TF_QWEN4_Q2_WIDE=3, qwen4_q2_experts_wide), with
+        /// moeExpertsKeep's semantics for each; false (nothing encoded) where that kernel does not apply.
+        pub fn moeExpertsPair(g: *Self, gate: Model.Pool, up: Model.Pool, slot_map: M.Buffer, map_offset: usize, x: Tensor, ids: Tensor, gate_out: Tensor, up_out: Tensor, repeat: usize, keep: bool) !bool {
+            const Moe2 = @import("metal_moe.zig");
+            if (Moe2.q2Wide() & 3 != 3 or !gate.q2 or !up.q2) return false;
+            const slots = gate_out.rows;
+            if (slots > 10 and !(g.decode_rows == 2 and slots <= 2 * (g.c.top_k + 1))) return false; // the grouped form's slots
+            if (gate.n != up.n or gate.k != up.k or gate.w_stride != up.w_stride or gate.s_stride != up.s_stride or up_out.rows != slots) return false;
+            if (x.kind != .bf16 or gate_out.kind != .bf16 or up_out.kind != .bf16 or x.width != gate.k or gate_out.width != gate.n or up_out.width != gate.n or repeat == 0 or x.rows * repeat < slots or try ids.bytes() < slots * 4) return error.Qwen4RoutedShape;
+            const args: Moe2.ExpertsArgs = .{ .slots = @intCast(slots), .n = @intCast(gate.n), .k = @intCast(gate.k), .group = 64, .repeat = @intCast(repeat), .use_map = 1, .use_gs_buf = 1, .keep = @intFromBool(keep), .w_stride_bytes = gate.w_stride, .s_stride_bytes = gate.s_stride };
+            const K = Experts;
+            const xb: K.Buf = .{ .buffer = x.buffer, .offset = x.offset };
+            const a: K.Projection = .{ .w = .{ .buffer = gate.weight, .offset = gate.w_offset }, .s = .{ .buffer = gate.scales, .offset = gate.s_offset }, .gs = .{ .buffer = gate.globals }, .out = .{ .buffer = gate_out.buffer, .offset = gate_out.offset } };
+            const b: K.Projection = .{ .w = .{ .buffer = up.weight, .offset = up.w_offset }, .s = .{ .buffer = up.scales, .offset = up.s_offset }, .gs = .{ .buffer = up.globals }, .out = .{ .buffer = up_out.buffer, .offset = up_out.offset } };
+            if (!K.wideFits(args, xb, a.w, a.s) or !K.wideFits(args, xb, b.w, b.s)) return false;
+            const k = &(g.experts orelse return false);
+            if (k.q2 == null) return false;
+            k.encodeWide(try g.encoder(), xb, a, b, .{ .buffer = ids.buffer, .offset = ids.offset }, .{ .buffer = slot_map, .offset = map_offset }, args);
+            return true;
+        }
         /// out = bf16(fma chain over the topk expert slots, then the shared expert already in `out`).
         pub fn moeCombineShared(g: *Self, ys: Tensor, weight: Tensor, out: Tensor, topk: usize) !void {
             if (ys.rows != out.rows * (topk + 1) or ys.width != out.width or weight.rows != out.rows or weight.width != topk + 1) return error.Qwen4RoutedShape;

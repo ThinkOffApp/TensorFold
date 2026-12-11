@@ -705,7 +705,9 @@ pub fn Ops(comptime G: type) type {
             const side = (comptime @hasDecl(G, "side")) and n == slots and (beside != null or @import("metal_fused.zig").side(1));
             const sa: ?Tensor = if (beside) |b| try o.take(x.rows, @intCast(b.shared.gate.params.n)) else null;
             if (side) o.gpu.side(true);
-            if (late) |offset| {
+            // TF_QWEN4_Q2_WIDE=3: gate and up of 2-bit slots in one dispatch (the same values).
+            const gate_up = if (comptime @hasDecl(G, "moeExpertsPair")) try o.gpu.moeExpertsPair(pools.gate, pools.up, pools.slot_map, late orelse pools.map_offset, x, pick, t.gate, t.up, slots, late != null) else false;
+            if (gate_up) {} else if (late) |offset| {
                 if (comptime !@hasDecl(G, "moeExpertsKeep")) return error.Qwen4RoutedLayer;
                 try o.gpu.moeExpertsKeep(pools.gate, pools.slot_map, offset, x, pick, t.gate, slots, true);
                 try o.gpu.moeExpertsKeep(pools.up, pools.slot_map, offset, x, pick, t.up, slots, true);

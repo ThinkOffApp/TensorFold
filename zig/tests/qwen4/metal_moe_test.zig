@@ -428,7 +428,7 @@ fn fp8E4M3(code: u8) f64 {
     return if (code & 128 != 0) -v else v;
 }
 
-test "Qwen4 Metal MoE: every fast form agrees on FP4 and on the cache's 2-bit codes (TF_QWEN4_EXPERT_Q2), 2-bit near a host reference" {
+test "Qwen4 Metal MoE: every fast form agrees on FP4 and on the cache's 2-bit codes (TF_QWEN4_EXPERT_Q2, and TF_QWEN4_Q2_WIDE's kernel alone and as a pair), 2-bit near a host reference" {
     const q2 = @import("../../src/families/qwen4/expert_q2.zig");
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
@@ -487,7 +487,8 @@ test "Qwen4 Metal MoE: every fast form agrees on FP4 and on the cache's 2-bit co
         for (ids, 0..) |*id, i| id.* = if (i == 3) 0 else @intCast((rng.uintLessThan(usize, pool_slots) * 5 + 1) % experts);
         const out_bytes = tc.slots * tc.n * 2;
         const forms = [_]moe.Form{ .fast, .{ .serial = 1 }, .{ .serial = 2 }, .{ .serial = 4 }, .fast32, .serial32 };
-        var outs: [forms.len + 2]mtl.Buffer = undefined;
+        // + 2: the encoder's own choice and the reference; + 3: TF_QWEN4_Q2_WIDE's kernel alone and as a pair
+        var outs: [forms.len + 5]mtl.Buffer = undefined;
         for (&outs) |*o| {
             o.* = try device.buffer(out_bytes, opts);
             @memset(o.slice(u8, out_bytes), 0xA5);
@@ -503,12 +504,26 @@ test "Qwen4 Metal MoE: every fast form agrees on FP4 and on the cache's 2-bit co
             for (forms, 0..) |f, i| k.encodeFormOf(enc, f, .{ .buffer = x_buf }, .{ .buffer = w, .offset = pad / @as(usize, if (two) 2 else 1) }, .{ .buffer = s_buf }, .{ .buffer = gs_buf }, .{ .buffer = ids_buf }, .{ .buffer = map_buf }, .{ .buffer = outs[i] }, args, set);
             // the grouped kernel (more than 10 slots), or the fast form by the encoder's own choice
             try k.encodeExpertsOf(enc, .{ .buffer = x_buf }, B{ .buffer = w, .offset = pad / @as(usize, if (two) 2 else 1) }, .{ .buffer = s_buf }, .{ .buffer = gs_buf }, .{ .buffer = ids_buf }, .{ .buffer = map_buf }, .{ .buffer = outs[forms.len] }, args, true, two);
+            if (two) {
+                const wb: B = .{ .buffer = w, .offset = pad / 2 };
+                try std.testing.expect(moe.Kernels(mtl).wideFits(args, .{ .buffer = x_buf }, wb, .{ .buffer = s_buf }));
+                const proj = struct {
+                    fn of(wbuf: B, sb: B, gb: B, o: mtl.Buffer) moe.Kernels(mtl).Projection {
+                        return .{ .w = wbuf, .s = sb, .gs = gb, .out = .{ .buffer = o } };
+                    }
+                }.of;
+                const sb: B = .{ .buffer = s_buf };
+                const gb: B = .{ .buffer = gs_buf };
+                k.encodeWide(enc, .{ .buffer = x_buf }, proj(wb, sb, gb, outs[forms.len + 2]), null, .{ .buffer = ids_buf }, .{ .buffer = map_buf }, args);
+                k.encodeWide(enc, .{ .buffer = x_buf }, proj(wb, sb, gb, outs[forms.len + 3]), proj(wb, sb, gb, outs[forms.len + 4]), .{ .buffer = ids_buf }, .{ .buffer = map_buf }, args);
+            }
             if (!two) k.encodeForm(enc, .reference, .{ .buffer = x_buf }, .{ .buffer = w, .offset = pad }, .{ .buffer = s_buf }, .{ .buffer = gs_buf }, .{ .buffer = ids_buf }, .{ .buffer = map_buf }, .{ .buffer = outs[forms.len + 1] }, args);
             enc.end();
             cmd.commit();
             cmd.wait();
             const first = outs[0].slice(u16, tc.slots * tc.n);
             for (outs[1 .. forms.len + 1 + @intFromBool(!two)]) |o| try std.testing.expectEqualSlices(u16, first, o.slice(u16, tc.slots * tc.n));
+            if (two) for (outs[forms.len + 2 ..]) |o| try std.testing.expectEqualSlices(u16, first, o.slice(u16, tc.slots * tc.n));
             if (!two) continue;
             // the 2-bit values against a float64 sum of the dequantized weights
             var worst: f64 = 0;
