@@ -744,9 +744,8 @@ TF_WO_METAL(tf_weight_only_projection, 0)
     }
 }
 
-// Metal 3 simdgroup_matrix BM=64, BN=64, BK=32 tiled 8-bit affine (mlx8) GEMM for rows >= 64.
-// 256 threads (8 simdgroups, 4x2 of 16x32). Coalesced 8-byte K-contiguous weight loads into Bs[64][40]
-// with hardware transpose on simdgroup_load, and union-aliased 10.2 KB threadgroup memory.
+// Metal 3 simdgroup_matrix BM=64, BN=64, BK=64 tiled 8-bit affine (mlx8) GEMM for rows >= 64.
+// 256 threads (8 simdgroups, 4x2 of 16x32). Exact 1 quantization group (64) per K-step (1x sc/bi load, 2x fewer barriers).
 [[max_total_threads_per_threadgroup(256)]] [[kernel]] void tf_wo_mlx8_gemm_sg64(
     device const ushort* x [[buffer(0)]], device const uchar* w [[buffer(1)]],
     device const uchar* s [[buffer(2)]], device const uchar* b [[buffer(3)]],
@@ -769,8 +768,8 @@ TF_WO_METAL(tf_weight_only_projection, 0)
 
     threadgroup union {
         struct {
-            half As[64][40];
-            half Bs[64][40];
+            half As[64][72];
+            half Bs[64][72];
         } ab;
         float Cs[32][64];
     } tg;
@@ -784,23 +783,23 @@ TF_WO_METAL(tf_weight_only_projection, 0)
     simdgroup_float8x8 acc12 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 acc13 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-    const int a_row = int(lid >> 2);      // 0..63
-    const int a_col = int(lid & 3u) * 8;  // 0, 8, 16, 24
+    const int a_row = int(lid >> 2);       // 0..63
+    const int a_col = int(lid & 3u) * 16;  // 0, 16, 32, 48
     const bool a_valid = (row0 + a_row) < p.rows;
 
-    const int b_n = int(lid >> 2);        // 0..63
-    const int b_k = int(lid & 3u) * 8;    // 0, 8, 16, 24
+    const int b_n = int(lid >> 2);         // 0..63
+    const int b_k = int(lid & 3u) * 16;    // 0, 16, 32, 48
     const int col_b = col0 + b_n;
     const bool col_valid = col_b < N;
 
-    for (int k0 = 0; k0 < K; k0 += 32) {
+    for (int k0 = 0; k0 < K; k0 += 64) {
         if (a_valid) {
             const device ushort* xp = x + ulong(row0 + a_row) * ulong(K) + ulong(k0 + a_col);
             #pragma unroll
-            for (int j = 0; j < 8; ++j) tg.ab.As[a_row][a_col + j] = half(tf_wo_bf(xp[j]));
+            for (int j = 0; j < 16; ++j) tg.ab.As[a_row][a_col + j] = half(tf_wo_bf(xp[j]));
         } else {
             #pragma unroll
-            for (int j = 0; j < 8; ++j) tg.ab.As[a_row][a_col + j] = half(0.0f);
+            for (int j = 0; j < 16; ++j) tg.ab.As[a_row][a_col + j] = half(0.0f);
         }
 
         if (col_valid) {
@@ -809,23 +808,23 @@ TF_WO_METAL(tf_weight_only_projection, 0)
             const float bv = tf_wo_bf(bi[ulong(col_b) * ulong(G) + ulong(g)]);
             const device uchar* wp = w + ulong(col_b) * ulong(K) + ulong(k0 + b_k);
             #pragma unroll
-            for (int j = 0; j < 8; ++j) tg.ab.Bs[b_n][b_k + j] = half(fma(float(wp[j]), sv, bv));
+            for (int j = 0; j < 16; ++j) tg.ab.Bs[b_n][b_k + j] = half(fma(float(wp[j]), sv, bv));
         } else {
             #pragma unroll
-            for (int j = 0; j < 8; ++j) tg.ab.Bs[b_n][b_k + j] = half(0.0f);
+            for (int j = 0; j < 16; ++j) tg.ab.Bs[b_n][b_k + j] = half(0.0f);
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma unroll
-        for (int ks = 0; ks < 32; ks += 8) {
+        for (int ks = 0; ks < 64; ks += 8) {
             simdgroup_half8x8 a0, a1, b0, b1, b2, b3;
-            simdgroup_load(a0, &tg.ab.As[sg_m + 0][ks], 40);
-            simdgroup_load(a1, &tg.ab.As[sg_m + 8][ks], 40);
-            simdgroup_load(b0, &tg.ab.Bs[sg_n + 0][ks], 40, ulong2(0, 0), true);
-            simdgroup_load(b1, &tg.ab.Bs[sg_n + 8][ks], 40, ulong2(0, 0), true);
-            simdgroup_load(b2, &tg.ab.Bs[sg_n + 16][ks], 40, ulong2(0, 0), true);
-            simdgroup_load(b3, &tg.ab.Bs[sg_n + 24][ks], 40, ulong2(0, 0), true);
+            simdgroup_load(a0, &tg.ab.As[sg_m + 0][ks], 72);
+            simdgroup_load(a1, &tg.ab.As[sg_m + 8][ks], 72);
+            simdgroup_load(b0, &tg.ab.Bs[sg_n + 0][ks], 72, ulong2(0, 0), true);
+            simdgroup_load(b1, &tg.ab.Bs[sg_n + 8][ks], 72, ulong2(0, 0), true);
+            simdgroup_load(b2, &tg.ab.Bs[sg_n + 16][ks], 72, ulong2(0, 0), true);
+            simdgroup_load(b3, &tg.ab.Bs[sg_n + 24][ks], 72, ulong2(0, 0), true);
             simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
             simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
             simdgroup_multiply_accumulate(acc02, a0, b2, acc02);
@@ -1562,8 +1561,8 @@ TF_WO_METAL(tf_weight_only_projection, 0)
     }
 }
 
-// Metal 3 simdgroup_matrix BM=64, BN=64, BK=32 tiled 4-bit affine (mlx4) GEMM for rows >= 64.
-// 256 threads (8 simdgroups), coalesced 4-byte K-contiguous weight loads + hardware transpose.
+// Metal 3 simdgroup_matrix BM=64, BN=64, BK=64 tiled 4-bit affine (mlx4) GEMM for rows >= 64.
+// 256 threads (8 simdgroups), exact 1 quantization group (64) per K-step (1x sc/bi load, 2x fewer barriers).
 [[max_total_threads_per_threadgroup(256)]] [[kernel]] void tf_wo_mlx4_gemm_sg64(
     device const ushort* x [[buffer(0)]], device const uchar* w [[buffer(1)]],
     device const uchar* s [[buffer(2)]], device const uchar* b [[buffer(3)]],
@@ -1586,8 +1585,8 @@ TF_WO_METAL(tf_weight_only_projection, 0)
 
     threadgroup union {
         struct {
-            half As[64][40];
-            half Bs[64][40];
+            half As[64][72];
+            half Bs[64][72];
         } ab;
         float Cs[32][64];
     } tg;
@@ -1602,22 +1601,22 @@ TF_WO_METAL(tf_weight_only_projection, 0)
     simdgroup_float8x8 acc13 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     const int a_row = int(lid >> 2);
-    const int a_col = int(lid & 3u) * 8;
+    const int a_col = int(lid & 3u) * 16;
     const bool a_valid = (row0 + a_row) < p.rows;
 
     const int b_n = int(lid >> 2);
-    const int b_k = int(lid & 3u) * 8;
+    const int b_k = int(lid & 3u) * 16;
     const int col_b = col0 + b_n;
     const bool col_valid = col_b < N;
 
-    for (int k0 = 0; k0 < K; k0 += 32) {
+    for (int k0 = 0; k0 < K; k0 += 64) {
         if (a_valid) {
             const device ushort* xp = x + ulong(row0 + a_row) * ulong(K) + ulong(k0 + a_col);
             #pragma unroll
-            for (int j = 0; j < 8; ++j) tg.ab.As[a_row][a_col + j] = half(tf_wo_bf(xp[j]));
+            for (int j = 0; j < 16; ++j) tg.ab.As[a_row][a_col + j] = half(tf_wo_bf(xp[j]));
         } else {
             #pragma unroll
-            for (int j = 0; j < 8; ++j) tg.ab.As[a_row][a_col + j] = half(0.0f);
+            for (int j = 0; j < 16; ++j) tg.ab.As[a_row][a_col + j] = half(0.0f);
         }
 
         if (col_valid) {
@@ -1626,27 +1625,27 @@ TF_WO_METAL(tf_weight_only_projection, 0)
             const float bv = tf_wo_bf(bi[ulong(col_b) * ulong(G) + ulong(g)]);
             const device uchar* wp = w + ulong(col_b) * ulong(K >> 1) + ulong((k0 + b_k) >> 1);
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
+            for (int j = 0; j < 8; ++j) {
                 const uchar byte = wp[j];
                 tg.ab.Bs[b_n][b_k + j * 2 + 0] = half(fma(float(byte & 15u), sv, bv));
                 tg.ab.Bs[b_n][b_k + j * 2 + 1] = half(fma(float(byte >> 4), sv, bv));
             }
         } else {
             #pragma unroll
-            for (int j = 0; j < 8; ++j) tg.ab.Bs[b_n][b_k + j] = half(0.0f);
+            for (int j = 0; j < 16; ++j) tg.ab.Bs[b_n][b_k + j] = half(0.0f);
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma unroll
-        for (int ks = 0; ks < 32; ks += 8) {
+        for (int ks = 0; ks < 64; ks += 8) {
             simdgroup_half8x8 a0, a1, b0, b1, b2, b3;
-            simdgroup_load(a0, &tg.ab.As[sg_m + 0][ks], 40);
-            simdgroup_load(a1, &tg.ab.As[sg_m + 8][ks], 40);
-            simdgroup_load(b0, &tg.ab.Bs[sg_n + 0][ks], 40, ulong2(0, 0), true);
-            simdgroup_load(b1, &tg.ab.Bs[sg_n + 8][ks], 40, ulong2(0, 0), true);
-            simdgroup_load(b2, &tg.ab.Bs[sg_n + 16][ks], 40, ulong2(0, 0), true);
-            simdgroup_load(b3, &tg.ab.Bs[sg_n + 24][ks], 40, ulong2(0, 0), true);
+            simdgroup_load(a0, &tg.ab.As[sg_m + 0][ks], 72);
+            simdgroup_load(a1, &tg.ab.As[sg_m + 8][ks], 72);
+            simdgroup_load(b0, &tg.ab.Bs[sg_n + 0][ks], 72, ulong2(0, 0), true);
+            simdgroup_load(b1, &tg.ab.Bs[sg_n + 8][ks], 72, ulong2(0, 0), true);
+            simdgroup_load(b2, &tg.ab.Bs[sg_n + 16][ks], 72, ulong2(0, 0), true);
+            simdgroup_load(b3, &tg.ab.Bs[sg_n + 24][ks], 72, ulong2(0, 0), true);
             simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
             simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
             simdgroup_multiply_accumulate(acc02, a0, b2, acc02);
