@@ -39,6 +39,11 @@ TFQwen4Session *tf_qwen4_open(const char *model_dir, size_t context, TFQwen4Stat
 // user message is dropped and the next turn re-prefills the conversation (error "ContextFull": start a new chat).
 int tf_qwen4_chat(TFQwen4Session *session, const char *text, size_t text_len, size_t max_new, float temperature,
                   TFQwen4Piece piece, void *user, TFQwen4Stats *stats);
+// Multimodal chat turn: `image_rows_bf16` holds `(grid_h/2)*(grid_w/2)*hidden` BF16 visual embeddings from the
+// Qwen4 ViT encoder (`grid_h` and `grid_w` are patch counts, both positive multiples of 2).
+int tf_qwen4_chat_image(TFQwen4Session *session, const char *text, size_t text_len,
+                        const uint16_t *image_rows_bf16, uint32_t grid_h, uint32_t grid_w,
+                        size_t max_new, float temperature, TFQwen4Piece piece, void *user, TFQwen4Stats *stats);
 // Tools: set TF_QWEN4_TOOLS (a JSON array of function schemas) before tf_qwen4_open and the chat template lists
 // them in its opening system block; a reply that needs one then holds a <tool_call> block. Run the tool and pass
 // what it returned here: the turn after that reply, streamed as tf_qwen4_chat streams. Do not call tf_qwen4_prime

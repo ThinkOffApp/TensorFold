@@ -230,6 +230,10 @@ pub const Session = struct {
     /// The last turn's prompt ids (fed this turn) and generated ids (the stop token included when sampled).
     last_prompt: std.ArrayList(u32) = .empty,
     last_ids: std.ArrayList(u32) = .empty,
+    /// Optional active vision frame (owned by Session until resetStream / close).
+    vis_rows: ?M.Buffer = null,
+    vis_pos3: []i32 = &.{},
+    vis_spans: [1]E.State.VisionSpan = .{.{ .at = 0, .n = 0, .row = 0 }},
     rng: u64,
     /// TF_QWEN4_MTP_MEASURE at open: the MTP head guesses the token after each decoded one and counts how often
     /// the main model then picks it (mtp_measure.zig). Null: the head is never read. The reply is the same either way.
@@ -368,7 +372,21 @@ fn clearConversation(s: *Session) void {
     s.open = null;
 }
 
+fn clearVision(s: *Session) void {
+    s.slot.state.vision = null;
+    if (s.vis_rows) |b| {
+        s.b.drain() catch {};
+        b.deinit();
+        s.vis_rows = null;
+    }
+    if (s.vis_pos3.len > 0) {
+        s.a.free(s.vis_pos3);
+        s.vis_pos3 = &.{};
+    }
+}
+
 fn resetStream(s: *Session) !void {
+    clearVision(s);
     if (s.mtp) |m| m.restart();
     if (s.draft) |d| d.restart();
     try s.e.release(s.slot);
@@ -683,8 +701,14 @@ fn prefillPlain(s: *Session, ids: []const u32, head: ?*Draft) !void {
     if (log_stats) PrefillSnap.printDelta(t_all, PrefillSnap.capture(s.e, &s.commands), "QWEN4_PREFILL_TOTAL", win, ids.len);
 }
 
+const ImageInput = struct {
+    rows_bf16: []const u16,
+    grid_h: u32,
+    grid_w: u32,
+};
+
 /// One turn on a message of `role` ("user", or "tool" for the result of the call the last reply asked for).
-fn chatTurn(s: *Session, role: []const u8, text: []const u8, max_new: usize, temperature: f32, piece: ?Piece, user: ?*anyopaque, stats: *Stats) !void {
+fn chatTurn(s: *Session, role: []const u8, text: []const u8, image: ?ImageInput, max_new: usize, temperature: f32, piece: ?Piece, user: ?*anyopaque, stats: *Stats) !void {
     const a = s.a;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -712,7 +736,69 @@ fn chatTurn(s: *Session, role: []const u8, text: []const u8, max_new: usize, tem
         incremental = whole.len == fed.len + rest.len and std.mem.eql(u32, whole[0..fed.len], fed) and std.mem.eql(u32, whole[fed.len..], rest);
     };
     s.open = null;
-    if (incremental) {
+    if (image) |img| {
+        if (img.grid_h == 0 or img.grid_w == 0 or (img.grid_h % 2) != 0 or (img.grid_w % 2) != 0) return error.ImageGrid;
+        const mh: u32 = img.grid_h / 2;
+        const mw: u32 = img.grid_w / 2;
+        const n_vis: u32 = mh * mw;
+        const hidden: usize = s.e.c.hidden;
+        if (img.rows_bf16.len < @as(usize, n_vis) * hidden) return error.ImageGrid;
+
+        // If a previous image was active, reset cleanly for the new image.
+        if (s.vis_rows != null or rendered.spans.len == 0) {
+            incremental = false;
+        }
+        const user_start: usize = if (rendered.spans.len > 0) rendered.spans[rendered.spans.len - 1][0] else rendered.s.len;
+        if (incremental and s.said.items.len <= user_start) {
+            try ids.appendSlice(ta, s.pending.items);
+            try ids.appendSlice(ta, try encodeRange(s, ta, rendered, s.said.items.len, user_start));
+        } else {
+            try resetStream(s);
+            try ids.appendSlice(ta, try encodeRange(s, ta, rendered, 0, user_start));
+        }
+
+        const vision_start_id: u32 = s.tok.specialTokenId("<|vision_start|>") orelse 248053;
+        const vision_end_id: u32 = s.tok.specialTokenId("<|vision_end|>") orelse 248054;
+        const image_pad_id: u32 = s.tok.specialTokenId("<|image_pad|>") orelse 248056;
+
+        const image_at: u32 = @intCast(s.slot.state.pos + ids.items.len + 1);
+        try ids.append(ta, vision_start_id);
+        try ids.appendNTimes(ta, image_pad_id, n_vis);
+        try ids.append(ta, vision_end_id);
+        try ids.appendSlice(ta, try encodeFrom(s, ta, rendered, user_start));
+
+        const row_bytes = @as(usize, n_vis) * hidden * 2;
+        const rows_buf = try s.device.buffer(row_bytes, M.ResourceOptions.shared);
+        errdefer rows_buf.deinit();
+        @memcpy(@as([*]u8, @ptrCast(rows_buf.contents()))[0..row_bytes], std.mem.sliceAsBytes(img.rows_bf16[0 .. @as(usize, n_vis) * hidden]));
+
+        const frame_end: u32 = image_at + n_vis;
+        const pos3 = try s.a.alloc(i32, @as(usize, frame_end) * 3);
+        errdefer s.a.free(pos3);
+        var cur: i64 = 0;
+        for (0..image_at) |p_idx| {
+            pos3[p_idx * 3 ..][0..3].* = .{ @intCast(cur), @intCast(cur), @intCast(cur) };
+            cur += 1;
+        }
+        for (0..n_vis) |k| {
+            const r_idx: i64 = @intCast(k / @as(usize, mw));
+            const c_idx: i64 = @intCast(k % @as(usize, mw));
+            pos3[(image_at + k) * 3 ..][0..3].* = .{ @intCast(cur), @intCast(cur + r_idx), @intCast(cur + c_idx) };
+        }
+        cur += @max(@as(i64, mh), @as(i64, mw));
+        const delta: i32 = @intCast(cur - @as(i64, frame_end));
+
+        s.vis_rows = rows_buf;
+        s.vis_pos3 = pos3;
+        s.vis_spans[0] = .{ .at = image_at, .n = n_vis, .row = 0 };
+        s.slot.state.vision = .{
+            .rows = rows_buf,
+            .spans = &s.vis_spans,
+            .pos3 = pos3,
+            .frame_end = frame_end,
+            .delta = delta,
+        };
+    } else if (incremental) {
         try ids.appendSlice(ta, s.pending.items);
         try ids.appendSlice(ta, try encodeFrom(s, ta, rendered, s.said.items.len));
     } else {
@@ -1015,7 +1101,35 @@ pub export fn tf_qwen4_open(dir: [*:0]const u8, context: usize, stats: *Stats) ?
 /// until <|im_end|>/EOS or `max_new` tokens. temperature <= 0 is greedy. Returns 0 on success.
 pub export fn tf_qwen4_chat(s: *Session, text: [*]const u8, text_len: usize, max_new: usize, temperature: f32, piece: ?Piece, user: ?*anyopaque, stats: *Stats) c_int {
     stats.* = .{};
-    chatTurn(s, "user", text[0..text_len], @max(max_new, 1), temperature, piece, user, stats) catch |err| {
+    chatTurn(s, "user", text[0..text_len], null, @max(max_new, 1), temperature, piece, user, stats) catch |err| {
+        setError(stats, err);
+        return 1;
+    };
+    return 0;
+}
+
+/// One multimodal chat turn with precomputed Qwen4 ViT BF16 visual embeddings (`(grid_h/2)*(grid_w/2)*hidden` u16s).
+pub export fn tf_qwen4_chat_image(
+    s: *Session,
+    text: [*]const u8,
+    text_len: usize,
+    image_rows_bf16: [*]const u16,
+    grid_h: u32,
+    grid_w: u32,
+    max_new: usize,
+    temperature: f32,
+    piece: ?Piece,
+    user: ?*anyopaque,
+    stats: *Stats,
+) c_int {
+    stats.* = .{};
+    const n_vis: usize = (@as(usize, grid_h) / 2) * (@as(usize, grid_w) / 2);
+    const img: ImageInput = .{
+        .rows_bf16 = image_rows_bf16[0 .. n_vis * s.e.c.hidden],
+        .grid_h = grid_h,
+        .grid_w = grid_w,
+    };
+    chatTurn(s, "user", text[0..text_len], img, @max(max_new, 1), temperature, piece, user, stats) catch |err| {
         setError(stats, err);
         return 1;
     };
@@ -1031,7 +1145,7 @@ pub export fn tf_qwen4_tool_result(s: *Session, text: [*]const u8, text_len: usi
         setError(stats, error.Qwen4NoToolCall);
         return 1;
     }
-    chatTurn(s, "tool", text[0..text_len], @max(max_new, 1), temperature, piece, user, stats) catch |err| {
+    chatTurn(s, "tool", text[0..text_len], null, @max(max_new, 1), temperature, piece, user, stats) catch |err| {
         setError(stats, err);
         return 1;
     };
@@ -1050,6 +1164,7 @@ pub export fn tf_qwen4_reset(s: *Session) c_int {
 pub export fn tf_qwen4_close(s: *Session) void {
     const pool = M.objc.Pool.push();
     defer pool.pop();
+    clearVision(s);
     clearConversation(s);
     s.history.deinit(s.a);
     s.said.deinit(s.a);

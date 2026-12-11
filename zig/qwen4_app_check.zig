@@ -19,6 +19,23 @@ pub fn main(init: std.process.Init) !void {
     if (args.len < 2) return error.Usage;
     const dir: [:0]const u8 = args[1];
     if (args.len > 2 and std.mem.eql(u8, args[2], "chat")) return chat(init, dir, if (args.len > 3) args[3] else null);
+    if (args.len > 6 and std.mem.eql(u8, args[2], "image")) {
+        const a = init.arena.allocator();
+        const rows_bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, args[3], a, .limited(64 << 20));
+        const gh = try std.fmt.parseInt(u32, args[4], 10);
+        const gw = try std.fmt.parseInt(u32, args[5], 10);
+        const prompt_text = args[6];
+        const max_new = if (args.len > 7) try std.fmt.parseInt(usize, args[7], 10) else 128;
+        var open_stats: app.Stats = .{};
+        const s = app.tf_qwen4_open(dir, 4096, &open_stats) orelse return error.Open;
+        defer app.tf_qwen4_close(s);
+        std.debug.print("loaded in {d:.2} s\n>>> [image {d}x{d}] {s}\n<<< ", .{ open_stats.load_seconds, gh * 16, gw * 16, prompt_text });
+        var stats: app.Stats = .{};
+        const rows_u16: [*]const u16 = @ptrCast(@alignCast(rows_bytes.ptr));
+        const rc = app.tf_qwen4_chat_image(s, prompt_text.ptr, prompt_text.len, rows_u16, gh, gw, max_new, 0, show, null, &stats);
+        std.debug.print("\n[rc={d} error={s} prompt_tokens={d} prefill_s={d:.2} ({d:.1} tok/s) generated={d} decode={d:.2} tok/s context={d}]\n", .{ rc, std.mem.sliceTo(&stats.error_name, 0), stats.prompt_tokens, stats.prefill_seconds, stats.prefill_tokens_per_second, stats.generated, stats.decode_tokens_per_second, stats.context_tokens });
+        return;
+    }
     if (args.len > 3 and std.mem.eql(u8, args[2], "ask")) {
         var open_stats: app.Stats = .{};
         const s = app.tf_qwen4_open(dir, 4096, &open_stats) orelse return error.Open;

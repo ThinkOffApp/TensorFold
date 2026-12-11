@@ -8,16 +8,17 @@ pub fn Engine(comptime G: type) type {
     const Placed = @import("device_weights.zig").Placed(B);
     const Model = @import("model.zig").Model(B);
     const Scratch = @import("arena.zig").Arena(B);
-    const State = @import("state.zig").State(B);
-    const Batch = @import("batch_state.zig").Batch(State);
+    const State_ = @import("state.zig").State(B);
+    const Batch = @import("batch_state.zig").Batch(State_);
     return struct {
         const Self = @This();
         pub const Storage = B;
         pub const Gpu = G;
+        pub const State = State_;
         pub const Segment = Batch.Segment;
         pub const Tensor = Scratch.Tensor;
         pub const StreamsTap = @import("streams_tap.zig").Tap(B);
-        pub const Slot = struct { state: State, last: B.Buffer, leased: bool = false, has_logits: bool = false };
+        pub const Slot = struct { state: State_, last: B.Buffer, leased: bool = false, has_logits: bool = false };
         const Stage = enum { empty, text, config, reader, weights, model, gpu, scratch, slots };
         a: std.mem.Allocator,
         backend: *B,
@@ -201,7 +202,27 @@ pub fn Engine(comptime G: type) type {
             const t0 = if (timed) nowNs() else 0;
             try e.scratch.rewind(0);
             try batch.begin();
-            var ops: @import("gpu_ops.zig").Ops(G) = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace, .retain_limit = e.retain_limit };
+            const Ops = @import("gpu_ops.zig").Ops(G);
+            var patches: [64]Ops.EmbedPatch = undefined;
+            var patch_count: usize = 0;
+            var patch_off: usize = 0;
+            for (items) |item| {
+                if (item.state.vision) |vis| {
+                    const p0 = item.state.base_pos;
+                    const n = item.tokens.len;
+                    for (vis.spans) |sp| {
+                        const lo = @max(p0, sp.at);
+                        const hi = @min(p0 + n, @as(usize, sp.at) + sp.n);
+                        if (lo < hi) {
+                            if (patch_count >= patches.len) return error.Qwen4BatchRows;
+                            patches[patch_count] = .{ .dst_row = patch_off + (lo - p0), .src = vis.rows, .src_row = sp.row + (lo - sp.at), .count = hi - lo };
+                            patch_count += 1;
+                        }
+                    }
+                }
+                patch_off += item.tokens.len;
+            }
+            var ops: Ops = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace, .retain_limit = e.retain_limit, .embed_patches = patches[0..patch_count] };
             if (e.streams_tap) |*t| ops.streams_tap = t;
             ops.ahead_rows = e.ahead_rows;
             // NoDraw reads only each segment's last row, so the head skips the rest (a prefill window's other rows).
@@ -243,6 +264,7 @@ pub fn Engine(comptime G: type) type {
         }
         /// The same, with `each.block(tokens)` after every macro block (prefill_layer_major.zig, `runEach`).
         pub fn prefillLayerMajorEach(e: *Self, slot: *Slot, tokens: []const u32, p: *cfg.Problem, each: anytype) !bool {
+            if (slot.state.vision != null) return false;
             const lm = @import("prefill_layer_major.zig");
             if (!lm.canUse(e, slot, tokens.len)) return false;
             try lm.runEach(e, slot, tokens, p, each);
@@ -262,6 +284,7 @@ pub fn Engine(comptime G: type) type {
         pub fn release(e: *Self, slot: *Slot) !void {
             _ = try e.own(&slot.state);
             if (slot.state.rows != 0) try e.keep(slot, 0);
+            slot.state.vision = null;
             slot.leased = false;
             slot.has_logits = false;
         }

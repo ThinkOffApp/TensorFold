@@ -12,6 +12,7 @@ pub fn Ops(comptime G: type) type {
     return struct {
         const Self = @This();
         pub const Tensor = Scratch.Tensor;
+        pub const EmbedPatch = struct { dst_row: usize, src: B.Buffer, src_row: usize, count: usize };
         gpu: *G,
         model: *Model,
         scratch: *Scratch,
@@ -24,6 +25,7 @@ pub fn Ops(comptime G: type) type {
         trace_scope: []const u8 = "",
         /// Rows whose logits are read (each segment's last row). Null computes the head for every row.
         head_rows: ?[]const usize = null,
+        embed_patches: []const EmbedPatch = &.{},
         /// Where the readout boundary copies the residual it norms (every row's streams after the last layer).
         streams_tap: ?*@import("streams_tap.zig").Tap(B) = null,
         /// A forward of up to this many rows reads the next layer's predicted experts ahead, as a decode token does
@@ -91,6 +93,14 @@ pub fn Ops(comptime G: type) type {
                 for (1..streams) |s| @memcpy(buf[(r * streams + s) * hidden ..][0..hidden], first);
             }
             try o.scratch.backend.write(h.buffer, h.offset, std.mem.sliceAsBytes(buf));
+            const row_bytes = hidden * 2;
+            for (o.embed_patches) |pt| {
+                for (0..pt.count) |k| {
+                    const dst_r = pt.dst_row + k;
+                    const src_off = (pt.src_row + k) * row_bytes;
+                    for (0..streams) |s| try o.scratch.backend.copy(h.buffer, h.offset + (dst_r * streams + s) * row_bytes, pt.src, src_off, row_bytes);
+                }
+            }
             try o.note(null, "", "embed", h);
             o.pending_wb = null;
             o.fused_low = null;
