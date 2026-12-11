@@ -95,6 +95,20 @@ inline float tf_fast_fp8(uchar code) {
     return as_type<float>(sign | ((e + 120u) << 23) | (m << 20));
 }
 
+// The fast expert kernels below (and moe_nvfp4_tg32.metal's) read a weight's code through these. Weight k of a row
+// is a 4-bit FP4 code in bits 4 (k & 1) of byte k >> 1; with TF_QWEN4_Q2 defined (metal_moe.zig sourceOf, for
+// the expert cache's 2-bit slots under TF_QWEN4_EXPERT_Q2, a fast mode) it is a 2-bit code in bits 2 (k & 3) of
+// byte k >> 2, the codebook expert_q2.zig's and the Android engine's. The scales are read as they are either way.
+// qwen4_nvfp4_experts (the reference form) reads FP4 codes only; metal_moe.zig refuses it for 2-bit slots.
+#ifdef TF_QWEN4_Q2
+constant float TF_Q2_LUT[4] = {1.0772f, 3.9342f, -1.0772f, -3.9342f};
+#define TF_EXPERT_ROW(K) ((K) >> 2)
+#define TF_EXPERT_CODE(row, k) TF_Q2_LUT[((row)[(k) >> 2] >> (((k) & 3) * 2)) & 3u]
+#else
+#define TF_EXPERT_ROW(K) ((K) >> 1)
+#define TF_EXPERT_CODE(row, k) TF_FP4_LUT[((row)[(k) >> 1] >> (((k) & 1) * 4)) & 15u]
+#endif
+
 // Fast 4-cols/simdgroup (16 cols/TG) NVFP4 indexed expert GEMV for group=64, K%64==0.
 // Preserves tf_wo_partial's exact lane FMA + xor-shuffle(16,8,4,2,1) + ascending group sum + bf16 round.
 [[max_total_threads_per_threadgroup(128)]] [[kernel]] void qwen4_nvfp4_experts_fast(
@@ -133,14 +147,14 @@ inline float tf_fast_fp8(uchar code) {
         return;
     }
 
-    const ulong k_half = ulong(K >> 1);
+    const ulong k_row = ulong(TF_EXPERT_ROW(K));
     const ulong k_s = ulong(K >> 4);
     const device uchar* ew_base = w + ulong(pslot) * p.w_stride_bytes;
     const device uchar* es_base = s + ulong(pslot) * p.s_stride_bytes;
-    const device uchar* ew0 = ew_base + ulong(col0) * k_half;
-    const device uchar* ew1 = v1 ? (ew0 + k_half) : ew0;
-    const device uchar* ew2 = v2 ? (ew0 + 2 * k_half) : ew0;
-    const device uchar* ew3 = v3 ? (ew0 + 3 * k_half) : ew0;
+    const device uchar* ew0 = ew_base + ulong(col0) * k_row;
+    const device uchar* ew1 = v1 ? (ew0 + k_row) : ew0;
+    const device uchar* ew2 = v2 ? (ew0 + 2 * k_row) : ew0;
+    const device uchar* ew3 = v3 ? (ew0 + 3 * k_row) : ew0;
     const device uchar* es0 = es_base + ulong(col0) * k_s;
     const device uchar* es1 = v1 ? (es0 + k_s) : es0;
     const device uchar* es2 = v2 ? (es0 + 2 * k_s) : es0;
@@ -148,8 +162,6 @@ inline float tf_fast_fp8(uchar code) {
 
     const float gs = p.use_gs_buf ? global_scales[pslot] : p.global_scale;
     const device ushort* xr = x + ulong(slot / p.repeat) * ulong(K);
-    const uint shift = uint((lane & 1) * 4);
-    const int lane_half = lane >> 1;
     const int lane_s = lane >> 4;
 
     float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
@@ -159,28 +171,26 @@ inline float tf_fast_fp8(uchar code) {
         const float a0 = tf_wo_bf(xr[k0]);
         const float a1 = tf_wo_bf(xr[k1]);
 
-        const int b0 = (first >> 1) + lane_half;
-        const int b1 = b0 + 16;
         const int s0 = (first >> 4) + lane_s;
         const int s1 = s0 + 2;
 
-        float p0 = fma(a0, (TF_FP4_LUT[(ew0[b0] >> shift) & 15u] * tf_fast_fp8(es0[s0])) * gs, 0.0f);
-        p0 = fma(a1, (TF_FP4_LUT[(ew0[b1] >> shift) & 15u] * tf_fast_fp8(es0[s1])) * gs, p0);
+        float p0 = fma(a0, (TF_EXPERT_CODE(ew0, k0) * tf_fast_fp8(es0[s0])) * gs, 0.0f);
+        p0 = fma(a1, (TF_EXPERT_CODE(ew0, k1) * tf_fast_fp8(es0[s1])) * gs, p0);
 
         float p1 = 0.0f;
         if (v1) {
-            p1 = fma(a0, (TF_FP4_LUT[(ew1[b0] >> shift) & 15u] * tf_fast_fp8(es1[s0])) * gs, 0.0f);
-            p1 = fma(a1, (TF_FP4_LUT[(ew1[b1] >> shift) & 15u] * tf_fast_fp8(es1[s1])) * gs, p1);
+            p1 = fma(a0, (TF_EXPERT_CODE(ew1, k0) * tf_fast_fp8(es1[s0])) * gs, 0.0f);
+            p1 = fma(a1, (TF_EXPERT_CODE(ew1, k1) * tf_fast_fp8(es1[s1])) * gs, p1);
         }
         float p2 = 0.0f;
         if (v2) {
-            p2 = fma(a0, (TF_FP4_LUT[(ew2[b0] >> shift) & 15u] * tf_fast_fp8(es2[s0])) * gs, 0.0f);
-            p2 = fma(a1, (TF_FP4_LUT[(ew2[b1] >> shift) & 15u] * tf_fast_fp8(es2[s1])) * gs, p2);
+            p2 = fma(a0, (TF_EXPERT_CODE(ew2, k0) * tf_fast_fp8(es2[s0])) * gs, 0.0f);
+            p2 = fma(a1, (TF_EXPERT_CODE(ew2, k1) * tf_fast_fp8(es2[s1])) * gs, p2);
         }
         float p3 = 0.0f;
         if (v3) {
-            p3 = fma(a0, (TF_FP4_LUT[(ew3[b0] >> shift) & 15u] * tf_fast_fp8(es3[s0])) * gs, 0.0f);
-            p3 = fma(a1, (TF_FP4_LUT[(ew3[b1] >> shift) & 15u] * tf_fast_fp8(es3[s1])) * gs, p3);
+            p3 = fma(a0, (TF_EXPERT_CODE(ew3, k0) * tf_fast_fp8(es3[s0])) * gs, 0.0f);
+            p3 = fma(a1, (TF_EXPERT_CODE(ew3, k1) * tf_fast_fp8(es3[s1])) * gs, p3);
         }
 
         for (ushort off = 16; off > 0; off >>= 1) {
@@ -238,7 +248,7 @@ inline float tf_fast_fp8(uchar code) {
     }
     threadgroup float sums[32][32];
     if (valid) {
-        const device uchar* wc = w + ulong(pslot) * p.w_stride_bytes + ulong(col) * ulong(K >> 1);
+        const device uchar* wc = w + ulong(pslot) * p.w_stride_bytes + ulong(col) * ulong(TF_EXPERT_ROW(K));
         const device uchar* es = s + ulong(pslot) * p.s_stride_bytes + ulong(col) * ulong(K >> 4);
         const float gs = p.use_gs_buf ? global_scales[pslot] : p.global_scale;
         const device ushort* xr = x + ulong(slot / p.repeat) * ulong(K);
@@ -251,9 +261,8 @@ inline float tf_fast_fp8(uchar code) {
                     const int l = h * 16 + i;
                     const int k0 = g * 64 + l;
                     const int k1 = k0 + 32;
-                    const uint shift = uint((l & 1) * 4);
-                    const float w0 = (TF_FP4_LUT[(wc[k0 >> 1] >> shift) & 15u] * s0) * gs;
-                    const float w1 = (TF_FP4_LUT[(wc[k1 >> 1] >> shift) & 15u] * s1) * gs;
+                    const float w0 = (TF_EXPERT_CODE(wc, k0) * s0) * gs;
+                    const float w1 = (TF_EXPERT_CODE(wc, k1) * s1) * gs;
                     m[l] = fma(tf_wo_bf(xr[k1]), w1, fma(tf_wo_bf(xr[k0]), w0, 0.0f));
                 }
             }
@@ -394,14 +403,14 @@ struct Qwen4GroupTask {
     }
 
     const int K = p.k;
-    const ulong k_half = ulong(K >> 1);
+    const ulong k_row = ulong(TF_EXPERT_ROW(K));
     const ulong k_s = ulong(K >> 4);
     const device uchar* ew_base = w + ulong(pslot) * p.w_stride_bytes;
     const device uchar* es_base = s + ulong(pslot) * p.s_stride_bytes;
-    const device uchar* ew0 = ew_base + ulong(col0) * k_half;
-    const device uchar* ew1 = v1 ? (ew0 + k_half) : ew0;
-    const device uchar* ew2 = v2 ? (ew0 + 2 * k_half) : ew0;
-    const device uchar* ew3 = v3 ? (ew0 + 3 * k_half) : ew0;
+    const device uchar* ew0 = ew_base + ulong(col0) * k_row;
+    const device uchar* ew1 = v1 ? (ew0 + k_row) : ew0;
+    const device uchar* ew2 = v2 ? (ew0 + 2 * k_row) : ew0;
+    const device uchar* ew3 = v3 ? (ew0 + 3 * k_row) : ew0;
     const device uchar* es0 = es_base + ulong(col0) * k_s;
     const device uchar* es1 = v1 ? (es0 + k_s) : es0;
     const device uchar* es2 = v2 ? (es0 + 2 * k_s) : es0;
@@ -414,8 +423,6 @@ struct Qwen4GroupTask {
     const device ushort* xr2 = (cnt > 2u) ? (x + ulong(task.slot[2] / rep) * ulong(K)) : xr0;
     const device ushort* xr3 = (cnt > 3u) ? (x + ulong(task.slot[3] / rep) * ulong(K)) : xr0;
 
-    const uint shift = uint((lane & 1) * 4);
-    const int lane_half = lane >> 1;
     const int lane_s = lane >> 4;
 
     float t0_0 = 0.0f, t1_0 = 0.0f, t2_0 = 0.0f, t3_0 = 0.0f;
@@ -441,22 +448,19 @@ struct Qwen4GroupTask {
     } while (0)
 
     for (int first = 0; first < K; first += 64) {
-        const int b0 = (first >> 1) + lane_half;
-        const int b1 = b0 + 16;
         const int s0 = (first >> 4) + lane_s;
         const int s1 = s0 + 2;
-
-        const float w0_0 = (TF_FP4_LUT[(ew0[b0] >> shift) & 15u] * tf_fast_fp8(es0[s0])) * gs;
-        const float w0_1 = (TF_FP4_LUT[(ew0[b1] >> shift) & 15u] * tf_fast_fp8(es0[s1])) * gs;
-        const float w1_0 = v1 ? (TF_FP4_LUT[(ew1[b0] >> shift) & 15u] * tf_fast_fp8(es1[s0])) * gs : 0.0f;
-        const float w1_1 = v1 ? (TF_FP4_LUT[(ew1[b1] >> shift) & 15u] * tf_fast_fp8(es1[s1])) * gs : 0.0f;
-        const float w2_0 = v2 ? (TF_FP4_LUT[(ew2[b0] >> shift) & 15u] * tf_fast_fp8(es2[s0])) * gs : 0.0f;
-        const float w2_1 = v2 ? (TF_FP4_LUT[(ew2[b1] >> shift) & 15u] * tf_fast_fp8(es2[s1])) * gs : 0.0f;
-        const float w3_0 = v3 ? (TF_FP4_LUT[(ew3[b0] >> shift) & 15u] * tf_fast_fp8(es3[s0])) * gs : 0.0f;
-        const float w3_1 = v3 ? (TF_FP4_LUT[(ew3[b1] >> shift) & 15u] * tf_fast_fp8(es3[s1])) * gs : 0.0f;
-
         const int k0 = first + lane;
         const int k1 = k0 + 32;
+
+        const float w0_0 = (TF_EXPERT_CODE(ew0, k0) * tf_fast_fp8(es0[s0])) * gs;
+        const float w0_1 = (TF_EXPERT_CODE(ew0, k1) * tf_fast_fp8(es0[s1])) * gs;
+        const float w1_0 = v1 ? (TF_EXPERT_CODE(ew1, k0) * tf_fast_fp8(es1[s0])) * gs : 0.0f;
+        const float w1_1 = v1 ? (TF_EXPERT_CODE(ew1, k1) * tf_fast_fp8(es1[s1])) * gs : 0.0f;
+        const float w2_0 = v2 ? (TF_EXPERT_CODE(ew2, k0) * tf_fast_fp8(es2[s0])) * gs : 0.0f;
+        const float w2_1 = v2 ? (TF_EXPERT_CODE(ew2, k1) * tf_fast_fp8(es2[s1])) * gs : 0.0f;
+        const float w3_0 = v3 ? (TF_EXPERT_CODE(ew3, k0) * tf_fast_fp8(es3[s0])) * gs : 0.0f;
+        const float w3_1 = v3 ? (TF_EXPERT_CODE(ew3, k1) * tf_fast_fp8(es3[s1])) * gs : 0.0f;
 
         TF_GRP_ACCUM(xr0, t0_0, t1_0, t2_0, t3_0);
         if (cnt > 1u) TF_GRP_ACCUM(xr1, t0_1, t1_1, t2_1, t3_1);

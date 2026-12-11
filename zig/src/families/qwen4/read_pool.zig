@@ -5,6 +5,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const fsr = @import("core").fsr;
+const q2 = @import("expert_q2.zig");
 
 /// TF_QWEN4_EXPERT_READERS: reader threads (default 8; 0 reads serially on the caller's thread).
 pub fn threadsFromEnv() usize {
@@ -57,7 +58,9 @@ fn nowNs() u64 {
 
 pub const Pool = struct {
     const Batch = struct { left: usize, failed: bool = false, bytes: u64 = 0 };
-    const Item = struct { fd: c_int, request: fsr.reader.Request, batch: *Batch };
+    /// `q2`: `request.span` is a run of FP4 codes twice the destination's length, read into the thread's scratch and
+    /// written to the destination as 2-bit codes (expert_q2.zig).
+    const Item = struct { fd: c_int, request: fsr.reader.Request, batch: *Batch, q2: bool = false };
     const capacity = 256;
 
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
@@ -71,23 +74,38 @@ pub const Pool = struct {
     rate: f64 = 0,
     chunk: usize = 0,
     device_free_ns: u64 = 0, // under mu: when the emulated device finishes its queued bytes
+    /// A thread's buffer for the FP4 codes of a 2-bit read (`create`'s `scratch` bytes each; none without it).
+    scratch: [][]u8 = &.{},
 
-    pub fn create(a: std.mem.Allocator, n: usize) !*Pool {
+    /// `scratch`: the longest 2-bit read's FP4 bytes (a longer one is read in pieces of this size), or 0.
+    pub fn create(a: std.mem.Allocator, n: usize, scratch: usize) !*Pool {
         const p = try a.create(Pool);
         errdefer a.destroy(p);
         p.* = .{ .a = a, .rate = emulatedRate(), .chunk = chunkFromEnv() };
         if (n == 0) return p;
+        if (scratch != 0) {
+            p.scratch = try a.alloc([]u8, n);
+            @memset(p.scratch, &.{});
+        }
+        errdefer p.freeScratch();
+        for (p.scratch) |*s| s.* = try std.heap.page_allocator.alloc(u8, scratch & ~@as(usize, 1));
         p.threads = try a.alloc(std.Thread, n);
         var made: usize = 0;
         errdefer {
             p.shutdown(made);
             a.free(p.threads);
         }
-        for (p.threads) |*t| {
-            t.* = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, worker, .{p});
+        for (p.threads, 0..) |*t, i| {
+            t.* = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, worker, .{ p, i });
             made += 1;
         }
         return p;
+    }
+
+    fn freeScratch(p: *Pool) void {
+        for (p.scratch) |s| if (s.len != 0) std.heap.page_allocator.free(s);
+        if (p.scratch.len != 0) p.a.free(p.scratch);
+        p.scratch = &.{};
     }
 
     fn shutdown(p: *Pool, made: usize) void {
@@ -101,10 +119,11 @@ pub const Pool = struct {
     pub fn destroy(p: *Pool) void {
         p.shutdown(p.threads.len);
         if (p.threads.len > 0) p.a.free(p.threads);
+        p.freeScratch();
         p.a.destroy(p);
     }
 
-    fn worker(p: *Pool) void {
+    fn worker(p: *Pool, index: usize) void {
         raiseQos();
         _ = std.c.pthread_mutex_lock(&p.mu);
         while (true) {
@@ -119,11 +138,11 @@ pub const Pool = struct {
             var until: u64 = 0;
             if (p.rate > 0) {
                 const start = @max(nowNs(), p.device_free_ns);
-                p.device_free_ns = start + @as(u64, @intFromFloat(@as(f64, @floatFromInt(item.request.destination.len)) / p.rate * 1e9));
+                p.device_free_ns = start + @as(u64, @intFromFloat(@as(f64, @floatFromInt(item.request.span.length)) / p.rate * 1e9));
                 until = p.device_free_ns;
             }
             _ = std.c.pthread_mutex_unlock(&p.mu);
-            const ok = if (readAll(item.fd, item.request)) true else |_| false;
+            const ok = if (item.q2) (if (readQ2(item.fd, item.request, if (p.scratch.len != 0) p.scratch[index] else &.{})) true else |_| false) else if (readAll(item.fd, item.request)) true else |_| false;
             if (until != 0) {
                 const t = nowNs();
                 if (t < until) {
@@ -134,7 +153,7 @@ pub const Pool = struct {
             }
             _ = std.c.pthread_mutex_lock(&p.mu);
             const b = item.batch;
-            if (ok) b.bytes += item.request.destination.len else b.failed = true;
+            if (ok) b.bytes += item.request.span.length else b.failed = true;
             b.left -= 1;
             // also wakes a caller waiting for queue room
             _ = std.c.pthread_cond_broadcast(&p.done);
@@ -156,12 +175,34 @@ pub const Pool = struct {
         }
     }
 
+    /// A 2-bit read: the span's FP4 codes, through `scratch` a piece at a time (a scratch buffer of the read's
+    /// own when `scratch` is empty), written to the destination at half their length.
+    fn readQ2(fd: c_int, request: fsr.reader.Request, scratch: []u8) !void {
+        const span = request.span;
+        if (span.length != 2 * request.destination.len) return error.InvalidTensorSpan;
+        const own: []u8 = if (scratch.len < 2) try std.heap.page_allocator.alloc(u8, span.length) else &.{};
+        defer if (own.len != 0) std.heap.page_allocator.free(own);
+        const buf = if (own.len != 0) own else scratch;
+        var at: usize = 0;
+        while (at < span.length) {
+            const n = @min(buf.len & ~@as(usize, 1), span.length - at);
+            try readAll(fd, .{ .span = .{ .file = span.file, .offset = span.offset + at, .length = n }, .destination = buf[0..n] });
+            q2.transcode(request.destination[at / 2 ..][0 .. n / 2], buf[0..n]);
+            at += n;
+        }
+    }
+
     /// The length of the piece that starts `offset` into the file with `left` bytes of its read to go: up to the
     /// next multiple of `chunk` in the file (0: the whole read is one piece).
     fn pieceLen(chunk: usize, offset: u64, left: usize) usize {
         if (chunk == 0) return left;
         const to_cut: usize = chunk - @as(usize, @intCast(offset % chunk));
         return @min(left, to_cut);
+    }
+
+    /// A 2-bit read's pieces: `chunk` FP4 bytes each from the read's start (0: the whole read), so each is even.
+    fn q2Pieces(chunk: usize, request: fsr.reader.Request) usize {
+        return if (chunk == 0) 1 else std.math.divCeil(usize, request.span.length, chunk) catch unreachable;
     }
 
     fn pieces(chunk: usize, request: fsr.reader.Request) usize {
@@ -173,21 +214,49 @@ pub const Pool = struct {
 
     /// Every request read in full before return (`ahead` queues behind demand reads); the first failure is returned.
     pub fn readMany(p: *Pool, files: []const fsr.file.File, requests: []const fsr.reader.Request, stats: *fsr.reader.Stats, ahead: bool) !void {
-        for (requests) |request| {
+        return p.readKinds(files, requests, null, stats, ahead);
+    }
+
+    /// The same, request i a 2-bit read (`Item.q2`) when `q2s[i]`; with TF_QWEN4_EXPERT_READ_CHUNK_KB such a read
+    /// is cut every that many FP4 bytes from its start, so its pieces are read and converted on several threads.
+    pub fn readKinds(p: *Pool, files: []const fsr.file.File, requests: []const fsr.reader.Request, q2s: ?[]const bool, stats: *fsr.reader.Stats, ahead: bool) !void {
+        if (q2s) |k| if (k.len != requests.len) return error.InvalidTensorSpan;
+        for (requests, 0..) |request, i| {
+            const two = if (q2s) |k| k[i] else false;
             if (request.span.file >= files.len) return error.NoFile;
-            if (request.span.length != request.destination.len or request.span.offset > std.math.maxInt(i64)) return error.InvalidTensorSpan;
+            if (request.span.length != (if (two) 2 * request.destination.len else request.destination.len) or request.span.offset > std.math.maxInt(i64)) return error.InvalidTensorSpan;
         }
         if (requests.len == 0) return;
         if (p.threads.len == 0) {
-            for (requests) |request| try readAll(files[request.span.file].fd, request);
+            for (requests, 0..) |request, i| {
+                const fd = files[request.span.file].fd;
+                if (q2s != null and q2s.?[i]) try readQ2(fd, request, &.{}) else try readAll(fd, request);
+            }
         } else {
             var batch: Batch = .{ .left = 0 };
-            for (requests) |request| batch.left += pieces(p.chunk, request);
+            for (requests, 0..) |request, i| batch.left += if (q2s != null and q2s.?[i]) q2Pieces(p.chunk, request) else pieces(p.chunk, request);
             const q = &p.queues[@intFromBool(ahead)];
             _ = std.c.pthread_mutex_lock(&p.mu);
             defer _ = std.c.pthread_mutex_unlock(&p.mu);
-            for (requests) |request| {
+            for (requests, 0..) |request, i| {
                 const fd = files[request.span.file].fd;
+                if (q2s != null and q2s.?[i]) {
+                    var at: usize = 0;
+                    while (at < request.span.length) {
+                        const len = if (p.chunk == 0) request.span.length else @min(p.chunk, request.span.length - at);
+                        while (q.len == capacity) _ = std.c.pthread_cond_wait(&p.done, &p.mu);
+                        q.items[(q.head + q.len) % capacity] = .{
+                            .fd = fd,
+                            .request = .{ .span = .{ .file = request.span.file, .offset = request.span.offset + at, .length = len }, .destination = request.destination[at / 2 ..][0 .. len / 2] },
+                            .batch = &batch,
+                            .q2 = true,
+                        };
+                        q.len += 1;
+                        at += len;
+                        _ = std.c.pthread_cond_signal(&p.work);
+                    }
+                    continue;
+                }
                 var at: usize = 0;
                 while (at < request.destination.len) {
                     const len = pieceLen(p.chunk, request.span.offset + at, request.destination.len - at);
@@ -206,6 +275,7 @@ pub const Pool = struct {
             if (batch.failed) return error.ReadFailed;
         }
         stats.calls += requests.len;
-        for (requests) |request| stats.bytes += request.destination.len;
+        // the bytes read from the file: a 2-bit read's FP4 codes, twice what it writes
+        for (requests) |request| stats.bytes += request.span.length;
     }
 };

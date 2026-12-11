@@ -31,7 +31,8 @@ pub fn Placed(comptime B: type) type {
         /// every expert's global scale in `globals`; the indexed expert kernels read it through `slot_map`.
         /// `w_offset` / `s_offset`: where slot 0's codes and scales start in `weight` / `scales` (a cached pool's slot
         /// holds all three projections, as the checkpoint stores them).
-        pub const Pool = struct { weight: B.Buffer, scales: B.Buffer, globals: B.Buffer, n: usize, k: usize, w_stride: usize, s_stride: usize, filled: usize = 0, host_globals: []f32, w_offset: usize = 0, s_offset: usize = 0 };
+        /// `q2`: the codes are the cache's 2-bit ones (TF_QWEN4_EXPERT_Q2, expert_q2.zig), not NVFP4's.
+        pub const Pool = struct { weight: B.Buffer, scales: B.Buffer, globals: B.Buffer, n: usize, k: usize, w_stride: usize, s_stride: usize, filled: usize = 0, host_globals: []f32, w_offset: usize = 0, s_offset: usize = 0, q2: bool = false };
         a: std.mem.Allocator,
         storage: std.heap.ArenaAllocator,
         backend: *B,
@@ -132,6 +133,13 @@ pub fn Placed(comptime B: type) type {
             // With a drafting head whose experts come at 4 bit (mtp_experts.zig), those are one more layer of keys
             // in the same slots.
             const head = @import("mtp_gpu.zig").on() and @import("mtp_experts.zig").attach(self.reader, c) == .attached;
+            // TF_QWEN4_EXPERT_Q2 (fast mode): a slot's codes at 2 bits a weight, half the bytes
+            const q2 = @import("expert_env.zig").q2();
+            const q2_shift: u1 = @intFromBool(q2);
+            if (q2) {
+                if (strides[0] % 2 != 0) return error.Qwen4ExpertQ2Layout;
+                strides[0] /= 2;
+            }
             const layers = c.layers + @intFromBool(head);
             const plan = try ec.plan(requested, strides, layers, c.experts, c.top_k);
             var buffers: [ec.components]B.Buffer = undefined;
@@ -140,7 +148,7 @@ pub fn Placed(comptime B: type) type {
             for (&globals) |*buffer| buffer.* = try self.allocate(try std.math.mul(usize, plan.slots, 4));
             const map = try self.allocate(ec.mapBytes(layers, c.experts));
             if (self.dry) return;
-            const cache = try Cache.open(self.a, &self.reader.checkpoint, self.reader.namespace.prefix(), c.layers, c.experts, c.top_k, plan, buffers, globals, map, if (head) @import("mtp_experts.zig").stem else null);
+            const cache = try Cache.open(self.a, &self.reader.checkpoint, self.reader.namespace.prefix(), c.layers, c.experts, c.top_k, plan, buffers, globals, map, if (head) @import("mtp_experts.zig").stem else null, q2);
             self.expert_cache = cache;
             self.slot_map = map;
             for (0..c.layers) |layer| for (ec.projections, 0..) |projection, p| {
@@ -148,7 +156,8 @@ pub fn Placed(comptime B: type) type {
                 if (pp.w_stride != cache.layout.w_len[p] or pp.s_stride != cache.layout.s_len[p] or pp.host_globals.len != c.experts) return error.Qwen4ExpertPool;
                 try cache.setGlobals(layer, p, pp.host_globals);
                 pp.weight = buffers[0];
-                pp.w_offset = cache.layout.w_off[p];
+                pp.w_offset = cache.layout.w_off[p] >> q2_shift;
+                pp.q2 = q2;
                 pp.w_stride = strides[0];
                 pp.scales = buffers[1];
                 pp.s_offset = cache.layout.s_off[p];

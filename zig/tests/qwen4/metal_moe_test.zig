@@ -420,3 +420,136 @@ test "Qwen4 Metal MoE: qwen4_route and qwen4_combine match CUDA-exact host oracl
     try std.testing.expectEqual(@as(u32, 5), got_pick[0]);
     try std.testing.expectEqual(@as(u32, 17), got_pick[1]);
 }
+
+fn fp8E4M3(code: u8) f64 {
+    const e: i32 = (code >> 3) & 15;
+    const m: f64 = @floatFromInt(code & 7);
+    const v = if (e == 0) m / 512.0 else (1.0 + m / 8.0) * std.math.pow(f64, 2.0, @floatFromInt(e - 7));
+    return if (code & 128 != 0) -v else v;
+}
+
+test "Qwen4 Metal MoE: every fast form agrees on FP4 and on the cache's 2-bit codes (TF_QWEN4_EXPERT_Q2), 2-bit near a host reference" {
+    const q2 = @import("../../src/families/qwen4/expert_q2.zig");
+    const pool = mtl.objc.Pool.push();
+    defer pool.pop();
+    const a = std.testing.allocator;
+    const device = try mtl.Device.init();
+    defer device.deinit();
+    const queue = try device.queue();
+    defer queue.deinit();
+    var k = try moe.Kernels(mtl).load(a, device);
+    defer k.deinit();
+    try k.loadQ2(a);
+    var prng = std.Random.DefaultPrng.init(0x2026_1211_0002_b175);
+    const rng = prng.random();
+    const opts = mtl.ResourceOptions.shared;
+    const B = moe.Kernels(mtl).Buf;
+
+    const Case = struct { n: usize, k_dim: usize, repeat: usize, slots: usize };
+    // gate / up (one decode row's 8 experts, and a prompt's 24 slots for the grouped kernel), down
+    for ([_]Case{ .{ .n = 512, .k_dim = 2048, .repeat = 8, .slots = 8 }, .{ .n = 512, .k_dim = 2048, .repeat = 8, .slots = 24 }, .{ .n = 2048, .k_dim = 512, .repeat = 1, .slots = 8 } }) |tc| {
+        const pool_slots: usize = 12;
+        const experts: usize = 64;
+        const w4 = tc.n * tc.k_dim / 2;
+        const s_bytes = tc.n * tc.k_dim / 16;
+        // a slot's codes sit `pad` bytes in, as a projection after another does in the cache's slots
+        const pad: usize = 256;
+        const w4_stride = w4 + pad;
+        const w2_stride = w4 / 2 + pad / 2;
+        const w4_buf = try device.buffer(pool_slots * w4_stride, opts);
+        defer w4_buf.deinit();
+        const w2_buf = try device.buffer(pool_slots * w2_stride, opts);
+        defer w2_buf.deinit();
+        const s_buf = try device.buffer(pool_slots * s_bytes, opts);
+        defer s_buf.deinit();
+        const gs_buf = try device.buffer(pool_slots * 4, opts);
+        defer gs_buf.deinit();
+        const map_buf = try device.buffer(experts * 4, opts);
+        defer map_buf.deinit();
+        const w4s = w4_buf.slice(u8, pool_slots * w4_stride);
+        rng.bytes(w4s);
+        const w2s = w2_buf.slice(u8, pool_slots * w2_stride);
+        for (0..pool_slots) |ps| q2.transcode(w2s[ps * w2_stride ..][0..w2_stride], w4s[ps * w4_stride ..][0..w4_stride]);
+        fillFp8E4M3(rng, s_buf.slice(u8, pool_slots * s_bytes));
+        const gs = gs_buf.slice(f32, pool_slots);
+        for (gs) |*g| g.* = 0.25 + rng.float(f32) * 0.75;
+        const map = map_buf.slice(u32, experts);
+        @memset(map, moe.unmapped_slot);
+        for (0..pool_slots) |ps| map[(ps * 5 + 1) % experts] = @intCast(ps);
+        const x_rows = tc.slots / tc.repeat;
+        const x_buf = try device.buffer(x_rows * tc.k_dim * 2, opts);
+        defer x_buf.deinit();
+        const xs = x_buf.slice(u16, x_rows * tc.k_dim);
+        fillBf16(rng, xs);
+        const ids_buf = try device.buffer(tc.slots * 4, opts);
+        defer ids_buf.deinit();
+        const ids = ids_buf.slice(u32, tc.slots);
+        for (ids, 0..) |*id, i| id.* = if (i == 3) 0 else @intCast((rng.uintLessThan(usize, pool_slots) * 5 + 1) % experts);
+        const out_bytes = tc.slots * tc.n * 2;
+        const forms = [_]moe.Form{ .fast, .{ .serial = 1 }, .{ .serial = 2 }, .{ .serial = 4 }, .fast32, .serial32 };
+        var outs: [forms.len + 2]mtl.Buffer = undefined;
+        for (&outs) |*o| {
+            o.* = try device.buffer(out_bytes, opts);
+            @memset(o.slice(u8, out_bytes), 0xA5);
+        }
+        defer for (outs) |o| o.deinit();
+        for ([_]bool{ false, true }) |two| {
+            const w = if (two) w2_buf else w4_buf;
+            const stride = if (two) w2_stride else w4_stride;
+            const args: moe.ExpertsArgs = .{ .slots = @intCast(tc.slots), .n = @intCast(tc.n), .k = @intCast(tc.k_dim), .group = 64, .repeat = @intCast(tc.repeat), .use_map = 1, .use_gs_buf = 1, .w_stride_bytes = stride, .s_stride_bytes = s_bytes };
+            const cmd = queue.commandBuffer();
+            const enc = cmd.compute(.serial);
+            const set: ?*const moe.Kernels(mtl).Q2 = if (two) &k.q2.? else null;
+            for (forms, 0..) |f, i| k.encodeFormOf(enc, f, .{ .buffer = x_buf }, .{ .buffer = w, .offset = pad / @as(usize, if (two) 2 else 1) }, .{ .buffer = s_buf }, .{ .buffer = gs_buf }, .{ .buffer = ids_buf }, .{ .buffer = map_buf }, .{ .buffer = outs[i] }, args, set);
+            // the grouped kernel (more than 10 slots), or the fast form by the encoder's own choice
+            try k.encodeExpertsOf(enc, .{ .buffer = x_buf }, B{ .buffer = w, .offset = pad / @as(usize, if (two) 2 else 1) }, .{ .buffer = s_buf }, .{ .buffer = gs_buf }, .{ .buffer = ids_buf }, .{ .buffer = map_buf }, .{ .buffer = outs[forms.len] }, args, true, two);
+            if (!two) k.encodeForm(enc, .reference, .{ .buffer = x_buf }, .{ .buffer = w, .offset = pad }, .{ .buffer = s_buf }, .{ .buffer = gs_buf }, .{ .buffer = ids_buf }, .{ .buffer = map_buf }, .{ .buffer = outs[forms.len + 1] }, args);
+            enc.end();
+            cmd.commit();
+            cmd.wait();
+            const first = outs[0].slice(u16, tc.slots * tc.n);
+            for (outs[1 .. forms.len + 1 + @intFromBool(!two)]) |o| try std.testing.expectEqualSlices(u16, first, o.slice(u16, tc.slots * tc.n));
+            if (!two) continue;
+            // the 2-bit values against a float64 sum of the dequantized weights
+            var worst: f64 = 0;
+            for (0..tc.slots) |slot| {
+                const ps = map[ids[slot]];
+                const row = first[slot * tc.n ..][0..tc.n];
+                if (ps == moe.unmapped_slot) {
+                    for (row) |v| try std.testing.expectEqual(@as(u16, 0), v);
+                    continue;
+                }
+                const codes = w2s[ps * w2_stride + pad / 2 ..];
+                const scales = s_buf.slice(u8, pool_slots * s_bytes)[ps * s_bytes ..];
+                const x = xs[(slot / tc.repeat) * tc.k_dim ..][0..tc.k_dim];
+                for (0..tc.n) |c| {
+                    var sum: f64 = 0;
+                    var mag: f64 = 0;
+                    for (0..tc.k_dim) |i| {
+                        const code = (codes[c * tc.k_dim / 4 + i / 4] >> @intCast((i & 3) * 2)) & 3;
+                        const t = bf16ToF32(x[i]) * q2.lut[code] * fp8E4M3(scales[c * tc.k_dim / 16 + i / 16]) * gs[ps];
+                        sum += t;
+                        mag += @abs(t);
+                    }
+                    const got: f64 = bf16ToF32(row[c]);
+                    const err = @abs(got - sum) / (@abs(sum) / 128.0 + mag * 1e-5 + 1e-30);
+                    worst = @max(worst, err);
+                }
+            }
+            // within a BF16 rounding of the sum plus float32 accumulation
+            try std.testing.expect(worst <= 1.0);
+        }
+    }
+    // 2-bit codes with the reference form are refused
+    _ = setenv("TF_QWEN4_MOE_FAST", "0", 1);
+    defer _ = setenv("TF_QWEN4_MOE_FAST", "1", 1);
+    const dummy = try device.buffer(64, opts);
+    defer dummy.deinit();
+    const cmd = queue.commandBuffer();
+    const enc = cmd.compute(.serial);
+    const d: B = .{ .buffer = dummy };
+    try std.testing.expectError(error.Qwen4ExpertQ2NeedsFastForms, k.encodeExpertsOf(enc, d, d, d, d, d, d, d, .{ .slots = 1, .n = 4, .k = 64, .group = 64, .repeat = 1, .use_map = 1, .use_gs_buf = 1, .w_stride_bytes = 64, .s_stride_bytes = 16 }, true, true));
+    enc.end();
+    cmd.commit();
+    cmd.wait();
+}
