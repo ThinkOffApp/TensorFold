@@ -190,8 +190,12 @@ pub const CommandBuffer = struct {
     }
 
     /// GPU execution span in seconds (host clock), valid once completed.
+    /// The buffer's GPU time; 0 when the device reported no start or an end before its start (seen with a TF_QWEN4_MTP
+    /// decode on macOS: one such buffer made a reply's summed GPU time negative).
     pub fn gpuSeconds(self: CommandBuffer) f64 {
-        return self.gpuEnd() - self.gpuStart();
+        const start = self.gpuStart();
+        const end = self.gpuEnd();
+        return if (start > 0 and end > start) end - start else 0;
     }
 
     pub fn gpuStart(self: CommandBuffer) f64 {

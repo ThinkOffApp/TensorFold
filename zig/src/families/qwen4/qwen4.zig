@@ -19,6 +19,7 @@ pub const metal_gpu = @import("metal_gpu.zig");
 pub const cuda_gpu = @import("cuda_gpu.zig");
 pub const reader = @import("reader.zig");
 pub const expert_flash_bench = @import("expert_flash_bench.zig");
+pub const gemv4_bench = @import("gemv4_bench.zig");
 pub const node_gate = @import("node_gate.zig");
 pub const node_trace = @import("node_trace.zig");
 pub const node_capture = @import("node_capture.zig");

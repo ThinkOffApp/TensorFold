@@ -28,6 +28,20 @@ func gib(_ b: UInt64) -> String { String(format: "%.2f GiB", Double(b) / 1073741
 
 let launchTime = Date()
 
+/// The battery as the run script reads it: "LEVEL state STATE charging 0|1". LEVEL is UIDevice.batteryLevel (0 to 1,
+/// iOS reports it in 5% steps; -1 when unknown), STATE UIDevice.BatteryState's raw value (0 unknown, 1 unplugged,
+/// 2 charging, 3 full), charging 1 when plugged in (charging or full). Turns battery monitoring on. UIDevice is read
+/// on the main thread (the headless runs call this from a background queue).
+func batteryText() -> String {
+    if !Thread.isMainThread { return DispatchQueue.main.sync { batteryText() } }
+    return MainActor.assumeIsolated {
+        let d = UIDevice.current
+        if !d.isBatteryMonitoringEnabled { d.isBatteryMonitoringEnabled = true }
+        let state = d.batteryState
+        return String(format: "%.2f state %d charging %d", d.batteryLevel, state.rawValue, (state == .charging || state == .full) ? 1 : 0)
+    }
+}
+
 /// Prints each app lifecycle, lock, power and thermal change with its time since launch, so a speed change in a
 /// headless run can be matched against what iOS did to the app at that moment.
 func watchLifecycle() {
@@ -39,11 +53,12 @@ func watchLifecycle() {
         (UIScreen.brightnessDidChangeNotification, "brightness"),
         (ProcessInfo.thermalStateDidChangeNotification, "thermal"),
         (Notification.Name.NSProcessInfoPowerStateDidChange, "power_state"),
+        (UIDevice.batteryStateDidChangeNotification, "battery_state"),
     ]
     for (name, label) in names {
         NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { _ in
             let p = ProcessInfo.processInfo
-            print(String(format: "TFQ4 event %@ at %.1f s thermal %d low_power %d", label, Date().timeIntervalSince(launchTime), p.thermalState.rawValue, p.isLowPowerModeEnabled ? 1 : 0))
+            print(String(format: "TFQ4 event %@ at %.1f s thermal %d low_power %d battery %@", label, Date().timeIntervalSince(launchTime), p.thermalState.rawValue, p.isLowPowerModeEnabled ? 1 : 0, batteryText()))
         }
     }
 }
@@ -88,17 +103,18 @@ func setProfile() {
 /// Headless runs refuse to start at this thermal state or above (TF_QWEN4_STOP_THERMAL, default 3 = critical).
 func thermalStop() -> Int { Int(ProcessInfo.processInfo.environment["TF_QWEN4_STOP_THERMAL"] ?? "") ?? 3 }
 
-/// A headless launch (TF_QWEN4_AUTOCHAT, TF_QWEN4_AUTOGREEDY or TF_QWEN4_AUTOFLASH) prints the thermal state before it loads anything
+/// A headless launch (TF_QWEN4_AUTOCHAT, TF_QWEN4_AUTOGREEDY, TF_QWEN4_AUTOFLASH or TF_QWEN4_AUTOGEMV) prints the thermal state before it loads anything
 /// and exits with status 3 at or above thermalStop(), so a run script can stop there (tools/ios/q2_phone_ab.sh).
 func headlessThermalGate() {
     let env = ProcessInfo.processInfo.environment
-    guard env["TF_QWEN4_AUTOCHAT"] != nil || env["TF_QWEN4_AUTOGREEDY"] != nil || env["TF_QWEN4_AUTOFLASH"] != nil else { return }
+    guard env["TF_QWEN4_AUTOCHAT"] != nil || env["TF_QWEN4_AUTOGREEDY"] != nil || env["TF_QWEN4_AUTOFLASH"] != nil || env["TF_QWEN4_AUTOGEMV"] != nil else { return }
     // The engine's own lines (QWEN4_EXPERT_CACHE totals and the like) go to stderr: send them where stdout goes, so
     // `devicectl ... --console` shows both, in order.
     setvbuf(stdout, nil, _IOLBF, 0)
     dup2(STDOUT_FILENO, STDERR_FILENO)
     let t = ProcessInfo.processInfo.thermalState.rawValue
     print("TFQ4 thermal_start \(t) stop_at \(thermalStop()) q2 \(env["TF_QWEN4_EXPERT_Q2"] ?? "0")")
+    print("TFQ4 battery_start \(batteryText()) low_power \(ProcessInfo.processInfo.isLowPowerModeEnabled ? 1 : 0)")
     if t >= thermalStop() {
         print("TFQ4 thermal_stop: thermal \(t), not running")
         fflush(stdout)
@@ -120,7 +136,23 @@ func autoFlash(_ dir: URL) {
         var stats = TFQwen4Stats()
         let rc = dir.path.withCString { tf_qwen4_flash_bench($0, &stats) }
         if rc != 0 { print("TFQ4 autoflash error: \(errorName(stats))") }
+        print("TFQ4 battery_end \(batteryText()) low_power \(ProcessInfo.processInfo.isLowPowerModeEnabled ? 1 : 0)")
         print("TFQ4 autoflash rc \(rc) peak \(gib(footprint().peak)) thermal_end \(ProcessInfo.processInfo.thermalState.rawValue)")
+        fflush(stdout)
+        fflush(stderr)
+        exit(rc == 0 ? 0 : 1)
+    }
+}
+
+/// Headless 4-bit GEMV test: `TF_QWEN4_AUTOGEMV=1` runs tf_qwen4_gemv_bench (no model load: the lane-per-group
+/// kernels checked bit for bit, then the GEMV4 timing lines), prints the thermal state and the battery, and exits.
+func autoGemv() {
+    DispatchQueue.global(qos: .userInitiated).async {
+        var stats = TFQwen4Stats()
+        let rc = tf_qwen4_gemv_bench(&stats)
+        if rc != 0 { print("TFQ4 autogemv error: \(errorName(stats))") }
+        print("TFQ4 battery_end \(batteryText()) low_power \(ProcessInfo.processInfo.isLowPowerModeEnabled ? 1 : 0)")
+        print("TFQ4 autogemv rc \(rc) peak \(gib(footprint().peak)) thermal_end \(ProcessInfo.processInfo.thermalState.rawValue)")
         fflush(stdout)
         fflush(stderr)
         exit(rc == 0 ? 0 : 1)
@@ -143,6 +175,7 @@ func autoGreedy(_ dir: URL, _ n: Int) {
                      rc, stats.load_seconds, stats.prefill_seconds, stats.decode_tokens_per_second, stats.generated,
                      stats.decode_seconds, gib(fp.peak), gib(fp.now), ProcessInfo.processInfo.thermalState.rawValue))
         print("TFQ4 autogreedy peak_bytes \(fp.peak)")
+        print("TFQ4 battery_end \(batteryText()) low_power \(ProcessInfo.processInfo.isLowPowerModeEnabled ? 1 : 0)")
         print("TFQ4 autogreedy ids " + out.prefix(Int(stats.generated)).map(String.init).joined(separator: " "))
         fflush(stdout)
         fflush(stderr)
@@ -201,11 +234,16 @@ struct ChatMessage: Identifiable {
         let keepAwake = ProcessInfo.processInfo.environment["TF_QWEN4_KEEP_AWAKE"] != "0"
         UIApplication.shared.isIdleTimerDisabled = keepAwake
         watchLifecycle()
-        print("TFQ4 keep_awake=\(keepAwake ? 1 : 0) low_power=\(ProcessInfo.processInfo.isLowPowerModeEnabled ? 1 : 0) app_state=\(UIApplication.shared.applicationState.rawValue) brightness=\(UIScreen.main.brightness)")
+        print("TFQ4 keep_awake=\(keepAwake ? 1 : 0) low_power=\(ProcessInfo.processInfo.isLowPowerModeEnabled ? 1 : 0) battery=\(batteryText()) app_state=\(UIApplication.shared.applicationState.rawValue) brightness=\(UIScreen.main.brightness)")
         status = "limit \(gib(UInt64(os_proc_available_memory()))) available"
         print("TFQ4 before load: \(status), footprint \(gib(footprint().now)), cache \(expertCacheMB()) MB, thermal \(ProcessInfo.processInfo.thermalState.rawValue)")
         headlessThermalGate()
         setProfile()
+        if ProcessInfo.processInfo.environment["TF_QWEN4_AUTOGEMV"] == "1" {
+            status = "headless 4-bit GEMV test"
+            autoGemv()
+            return
+        }
         if ProcessInfo.processInfo.environment["TF_QWEN4_AUTOFLASH"] == "1" {
             status = "headless flash read test"
             autoFlash(dir)
@@ -278,6 +316,7 @@ struct ChatMessage: Identifiable {
                                      stats.decode_tokens_per_second, stats.context_tokens, gib(fp.peak))
                 if ProcessInfo.processInfo.environment["TF_QWEN4_AUTOCHAT"] != nil {
                     print("TFQ4 reply: " + (index < self.messages.count ? self.messages[index].text : ""))
+                    print("TFQ4 battery_end \(batteryText()) low_power \(ProcessInfo.processInfo.isLowPowerModeEnabled ? 1 : 0)")
                     print("TFQ4 rc \(rc) " + self.status + " · thermal \(ProcessInfo.processInfo.thermalState.rawValue)")
                     print("TFQ4 end: app_state=\(UIApplication.shared.applicationState.rawValue) brightness=\(UIScreen.main.brightness) at \(String(format: "%.1f", Date().timeIntervalSince(launchTime))) s")
                     print("TFQ4 after turn: footprint \(gib(fp.now)), available \(gib(UInt64(os_proc_available_memory())))")

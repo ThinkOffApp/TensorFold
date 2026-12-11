@@ -28,6 +28,8 @@ pub const Source = struct {
     /// TF_QWEN4_EXPERT_Q2_FILE: `files` and then the pre-converted 2-bit file (expert_q2_file.zig), whose key k's
     /// codes a 2-bit run reads as they are; empty: 2-bit runs are read as FP4 and converted.
     pre_files: []const fsr.file.File = &.{},
+    /// How many keys (the first ones) the pre-converted file holds; later keys are converted as they are read.
+    pre_keys: usize = 0,
     pool: ?*read_pool.Pool = null,
     ahead: bool = false,
     pub const batch_width = 64;
@@ -90,7 +92,7 @@ pub const Source = struct {
                 if (at >= s.q2_runs.len) return error.InvalidTensorSpan;
                 run = s.q2_runs[at];
                 if (run.length != 2 * r.destination.len) return error.InvalidTensorSpan;
-                if (s.pre_files.len != 0) {
+                if (s.pre_files.len != 0 and at < s.pre_keys) {
                     // already at 2 bits: key `at`'s codes, read as they are
                     if (n == expanded.len) return error.InvalidExpertComponents;
                     expanded[n] = .{ .span = .{ .file = s.files.len, .offset = q2_file.header_len + @as(u64, at) * r.destination.len, .length = r.destination.len }, .destination = r.destination };

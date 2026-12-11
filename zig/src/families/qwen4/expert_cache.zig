@@ -288,6 +288,7 @@ pub fn Cache(comptime B: type) type {
             errdefer readers.destroy();
             // TF_QWEN4_EXPERT_Q2_FILE: the codes already at 2 bits (written here first with TF_QWEN4_EXPERT_Q2_WRITE=1)
             var pre_files: []fsr.file.File = &.{};
+            var pre_keys: usize = 0;
             errdefer if (pre_files.len != 0) {
                 pre_files[files.len].close();
                 a.free(pre_files);
@@ -295,10 +296,15 @@ pub fn Cache(comptime B: type) type {
             if (q2) if (q2_file.pathFromEnv()) |name| {
                 var path_buf: [std.fs.max_path_bytes]u8 = undefined;
                 const path = try q2_file.resolve(&path_buf, name, ck.files.items[0].path);
-                const fp = q2_file.fingerprint(files, q2_runs, cat.splits, strides[0]);
-                if (q2_file.writeFromEnv()) try q2_file.write(a, path, .{ .files = files, .splits = cat.splits, .q2_runs = q2_runs, .pool = readers }, cat.spans.len, strides[0], fp);
-                const pre = try q2_file.open(path, cat.spans.len, strides[0], fp, !nocache);
+                // the file holds the model's own layers; an MTP head's layer after them converts as it is read
+                const own_keys = model_layers * keysPerLayer(experts);
+                const own_files = files.len - @intFromBool(extra != null);
+                const layout: q2_file.Layout = .{ .files = files, .own = own_files, .runs = q2_runs, .splits = cat.splits, .stride = strides[0] };
+                if (q2_file.writeFromEnv()) try q2_file.write(a, path, .{ .files = files, .splits = cat.splits, .q2_runs = q2_runs, .pool = readers }, own_keys, strides[0], q2_file.fingerprint(files, own_files, q2_runs[0..own_keys], cat.splits, strides[0]));
+                const opened_file = try q2_file.open(path, layout, !nocache);
+                const pre = opened_file.file;
                 errdefer pre.close();
+                pre_keys = opened_file.keys;
                 pre_files = try a.alloc(fsr.file.File, files.len + 1);
                 @memcpy(pre_files[0..files.len], files);
                 pre_files[files.len] = pre;
@@ -310,7 +316,7 @@ pub fn Cache(comptime B: type) type {
                 .splits = cat.splits,
                 .q2_runs = q2_runs,
                 .pre_files = pre_files,
-                .arena = try Arena.initMapped(a, .{ .files = files, .splits = cat.splits, .q2_runs = q2_runs, .pre_files = pre_files, .pool = readers }, cat.spans, strides, slabs, m[0..n_keys]),
+                .arena = try Arena.initMapped(a, .{ .files = files, .splits = cat.splits, .q2_runs = q2_runs, .pre_files = pre_files, .pre_keys = pre_keys, .pool = readers }, cat.spans, strides, slabs, m[0..n_keys]),
                 .buffers = buffers,
                 .globals = .{ @ptrCast(@alignCast(globals[0].contents())), @ptrCast(@alignCast(globals[1].contents())), @ptrCast(@alignCast(globals[2].contents())) },
                 .host_globals = host_globals,
@@ -332,7 +338,7 @@ pub fn Cache(comptime B: type) type {
             lat.init(model_layers);
             // fast mode: how many slots the same request gives at 4 bits, beside the 2-bit count
             var tail: [64]u8 = undefined;
-            const q2_text = if (!q2) "" else std.fmt.bufPrint(&tail, " q2=1 slots_4bit={d} q2_file={d}", .{ if (plan(p.requested, cat.strides, layers, experts, topk)) |four| four.slots else |_| 0, @intFromBool(pre_files.len != 0) }) catch "";
+            const q2_text = if (!q2) "" else std.fmt.bufPrint(&tail, " q2=1 slots_4bit={d} q2_file_keys={d}", .{ if (plan(p.requested, cat.strides, layers, experts, topk)) |four| four.slots else |_| 0, pre_keys }) catch "";
             std.debug.print("QWEN4_EXPERT_CACHE slots={d} ({d:.1} per layer) slab_mb={d:.1} expert_kb={d:.1} requested_mb={d} split_runs={d} readers={d} policy={s} nocache={d} thread_qos={d} forecast_min={d} forecast_src={s} ahead_join={d} ahead_hostk={d} ahead_qos={d}{s}\n", .{ p.slots, @as(f64, @floatFromInt(p.slots)) / @as(f64, @floatFromInt(layers)), mb(p.slabs), @as(f64, @floatFromInt(p.stride)) / 1024.0, p.requested >> 20, cat.splits.len, readers.threads.len, if (heat.len != 0) "lfu" else "clock", @intFromBool(nocache), @intFromBool(read_pool.qosFromEnv()), least, @tagName(ahead.source()), @intFromBool(ahead.joined()), @intFromBool(ahead.hostTopK()), @intFromBool(read_pool.aheadQosFromEnv()), q2_text });
             return out;
         }

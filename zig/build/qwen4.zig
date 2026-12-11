@@ -92,6 +92,7 @@ pub fn steps(b: *std.Build, parent: *std.Build.Step) void {
             .link_libc = true,
             .imports = &.{
                 .{ .name = "metal", .module = actual_metal },
+                .{ .name = "core", .module = core },
             },
         });
         moe_test.linkFramework("Foundation", .{});

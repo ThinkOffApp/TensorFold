@@ -62,3 +62,7 @@ void tf_qwen4_close(TFQwen4Session *session);
 // the cache's reader pool, a cold pass, the same bytes again and a shuffled pass, each printed to stderr as a
 // QWEN4_FLASH line (bytes, seconds, GB/s). Returns 0 on success, else stats->error_name names the error.
 int tf_qwen4_flash_bench(const char *model_dir, TFQwen4Stats *stats);
+// The 4-bit decode GEMV on this GPU, no model load: the lane-per-group kernels checked bit for bit against the
+// 32-lane one, then a GEMV4 line per decode shape on stderr (each kernel's GPU time a dispatch, and variants with
+// constant weights or only the reads, to show where the time goes). Returns 0 on success.
+int tf_qwen4_gemv_bench(TFQwen4Stats *stats);
