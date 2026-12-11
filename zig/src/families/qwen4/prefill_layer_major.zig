@@ -371,15 +371,18 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
                         if (prof_detail) { try e.gpu.submit(); try e.backend.drain(); ns_qsa_proj += @TypeOf(ec.*).now() - t0; try e.gpu.begin(); }
                         const t1 = if (prof_detail) @TypeOf(ec.*).now() else 0;
                         const out = try p1_scratch.take(len, c.heads * c.head_dim, .bf16);
+                        const qsa_mark = p1_scratch.used;
+                        const qsa_free = p1_scratch.capacity - qsa_mark;
+                        const qsa_step: usize = if (qsa_free >= 32 * 1024 * 1024) 64 else chunk;
                         var sub: usize = 0;
-                        while (sub < len) : (sub += chunk) {
-                            const slen = @min(chunk, len - sub);
-                            try e.scratch.rewind(0);
+                        while (sub < len) : (sub += qsa_step) {
+                            const slen = @min(qsa_step, len - sub);
+                            if (qsa_step > chunk) try p1_scratch.rewind(qsa_mark) else try e.scratch.rewind(0);
                             state.base_pos = start_pos + off + sub;
                             state.pos = start_pos + off + sub;
                             state.rows = slen;
                             state.recorded[i] = false;
-                            try e.gpu.indexed(&e.scratch, w, state, i, rowsOf(input, sub, slen), rowsOf(out, sub, slen));
+                            try e.gpu.indexed(if (qsa_step > chunk) &p1_scratch else &e.scratch, w, state, i, rowsOf(input, sub, slen), rowsOf(out, sub, slen));
                             try state.captured(i);
                         }
                         if (prof_detail) { try e.gpu.submit(); try e.backend.drain(); ns_qsa_kern += @TypeOf(ec.*).now() - t1; try e.gpu.begin(); }

@@ -36,8 +36,8 @@ pub const text =
     \\  acc = simd_sum(acc);
     \\  if (lane == 0) L[size_t(r) * (a.experts + 1) + e] = acc;
     \\}
-    \\// Metal 3 simdgroup_matrix BM=32, BN=64, BK=32 tiled router GEMM (writes fp32 logits [rows, experts + 1]).
-    \\[[max_total_threads_per_threadgroup(128)]] [[kernel]] void qwen4_router_sg32(
+    \\// Metal 3 simdgroup_matrix BM=64, BN=64, BK=64 coalesced router GEMM (writes fp32 logits [rows, experts + 1]).
+    \\[[max_total_threads_per_threadgroup(256)]] [[kernel]] void qwen4_router_sg32(
     \\    const device bfloat* X [[buffer(0)]], const device bfloat* W [[buffer(1)]],
     \\    const device bfloat* G [[buffer(2)]], device float* L [[buffer(3)]],
     \\    constant Qwen4RouterArgs& a [[buffer(4)]],
@@ -45,14 +45,18 @@ pub const text =
     \\  const uint sg = lid >> 5;
     \\  const uint sg_m = (sg >> 1) * 16;
     \\  const uint sg_n = (sg & 1) * 32;
-    \\  const uint row0 = grp.y * 32;
+    \\  const uint row0 = grp.y * 64;
     \\  const uint col0 = grp.x * 64;
     \\  const uint N = a.experts + 1;
     \\  if (row0 >= a.rows || col0 >= N) return;
     \\  const uint K = a.k;
-    \\  threadgroup half As[32][40];
-    \\  threadgroup half Bs[32][72];
-    \\  threadgroup float Cs[32][64];
+    \\  threadgroup union {
+    \\    struct {
+    \\      half As[64][72];
+    \\      half Bs[64][72];
+    \\    } ab;
+    \\    float Cs[32][64];
+    \\  } tg;
     \\  simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     \\  simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     \\  simdgroup_float8x8 acc02 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -62,35 +66,35 @@ pub const text =
     \\  simdgroup_float8x8 acc12 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     \\  simdgroup_float8x8 acc13 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     \\  const uint a_row = lid >> 2;
-    \\  const uint a_col = (lid & 3u) * 8;
+    \\  const uint a_col = (lid & 3u) * 16;
     \\  const bool a_valid = (row0 + a_row) < a.rows;
-    \\  const uint b_n = lid & 63u;
-    \\  const uint b_kh = (lid >> 6) * 16;
+    \\  const uint b_n = lid >> 2;
+    \\  const uint b_k = (lid & 3u) * 16;
     \\  const uint col_b = col0 + b_n;
     \\  const bool col_valid = col_b < N;
     \\  const device bfloat* w_row = col_b < a.experts ? (W + size_t(col_b) * K) : G;
-    \\  for (uint k0 = 0; k0 < K; k0 += 32) {
+    \\  for (uint k0 = 0; k0 < K; k0 += 64) {
     \\    if (a_valid) {
     \\      const device bfloat* xp = X + size_t(row0 + a_row) * K + k0 + a_col;
-    \\      for (uint j = 0; j < 8; ++j) As[a_row][a_col + j] = half(float(xp[j]));
+    \\      for (uint j = 0; j < 16; ++j) tg.ab.As[a_row][a_col + j] = half(float(xp[j]));
     \\    } else {
-    \\      for (uint j = 0; j < 8; ++j) As[a_row][a_col + j] = half(0.0f);
+    \\      for (uint j = 0; j < 16; ++j) tg.ab.As[a_row][a_col + j] = half(0.0f);
     \\    }
     \\    if (col_valid) {
-    \\      const device bfloat* wp = w_row + k0 + b_kh;
-    \\      for (uint kk = 0; kk < 16; ++kk) Bs[b_kh + kk][b_n] = half(float(wp[kk]));
+    \\      const device bfloat* wp = w_row + k0 + b_k;
+    \\      for (uint j = 0; j < 16; ++j) tg.ab.Bs[b_n][b_k + j] = half(float(wp[j]));
     \\    } else {
-    \\      for (uint kk = 0; kk < 16; ++kk) Bs[b_kh + kk][b_n] = half(0.0f);
+    \\      for (uint j = 0; j < 16; ++j) tg.ab.Bs[b_n][b_k + j] = half(0.0f);
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    for (uint ks = 0; ks < 32; ks += 8) {
+    \\    for (uint ks = 0; ks < 64; ks += 8) {
     \\      simdgroup_half8x8 a0, a1, b0, b1, b2, b3;
-    \\      simdgroup_load(a0, &As[sg_m + 0][ks], 40);
-    \\      simdgroup_load(a1, &As[sg_m + 8][ks], 40);
-    \\      simdgroup_load(b0, &Bs[ks][sg_n + 0], 72);
-    \\      simdgroup_load(b1, &Bs[ks][sg_n + 8], 72);
-    \\      simdgroup_load(b2, &Bs[ks][sg_n + 16], 72);
-    \\      simdgroup_load(b3, &Bs[ks][sg_n + 24], 72);
+    \\      simdgroup_load(a0, &tg.ab.As[sg_m + 0][ks], 72);
+    \\      simdgroup_load(a1, &tg.ab.As[sg_m + 8][ks], 72);
+    \\      simdgroup_load(b0, &tg.ab.Bs[sg_n + 0][ks], 72, ulong2(0, 0), true);
+    \\      simdgroup_load(b1, &tg.ab.Bs[sg_n + 8][ks], 72, ulong2(0, 0), true);
+    \\      simdgroup_load(b2, &tg.ab.Bs[sg_n + 16][ks], 72, ulong2(0, 0), true);
+    \\      simdgroup_load(b3, &tg.ab.Bs[sg_n + 24][ks], 72, ulong2(0, 0), true);
     \\      simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
     \\      simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
     \\      simdgroup_multiply_accumulate(acc02, a0, b2, acc02);
@@ -102,20 +106,38 @@ pub const text =
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  }
-    \\  simdgroup_store(acc00, &Cs[sg_m + 0][sg_n + 0], 64);
-    \\  simdgroup_store(acc01, &Cs[sg_m + 0][sg_n + 8], 64);
-    \\  simdgroup_store(acc02, &Cs[sg_m + 0][sg_n + 16], 64);
-    \\  simdgroup_store(acc03, &Cs[sg_m + 0][sg_n + 24], 64);
-    \\  simdgroup_store(acc10, &Cs[sg_m + 8][sg_n + 0], 64);
-    \\  simdgroup_store(acc11, &Cs[sg_m + 8][sg_n + 8], 64);
-    \\  simdgroup_store(acc12, &Cs[sg_m + 8][sg_n + 16], 64);
-    \\  simdgroup_store(acc13, &Cs[sg_m + 8][sg_n + 24], 64);
+    \\  const uint out_r = lid >> 3;
+    \\  const uint out_c = (lid & 7u) * 8;
+    \\  if (sg < 4) {
+    \\    simdgroup_store(acc00, &tg.Cs[sg_m + 0][sg_n + 0], 64);
+    \\    simdgroup_store(acc01, &tg.Cs[sg_m + 0][sg_n + 8], 64);
+    \\    simdgroup_store(acc02, &tg.Cs[sg_m + 0][sg_n + 16], 64);
+    \\    simdgroup_store(acc03, &tg.Cs[sg_m + 0][sg_n + 24], 64);
+    \\    simdgroup_store(acc10, &tg.Cs[sg_m + 8][sg_n + 0], 64);
+    \\    simdgroup_store(acc11, &tg.Cs[sg_m + 8][sg_n + 8], 64);
+    \\    simdgroup_store(acc12, &tg.Cs[sg_m + 8][sg_n + 16], 64);
+    \\    simdgroup_store(acc13, &tg.Cs[sg_m + 8][sg_n + 24], 64);
+    \\  }
     \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\  const uint out_row = lid >> 2;
-    \\  const uint out_col = (lid & 3u) * 16;
-    \\  if (row0 + out_row < a.rows) {
-    \\    device float* dst = L + size_t(row0 + out_row) * N + col0 + out_col;
-    \\    for (uint j = 0; j < 16; ++j) if (col0 + out_col + j < N) dst[j] = Cs[out_row][out_col + j];
+    \\  if (row0 + out_r < a.rows) {
+    \\    device float* dst = L + size_t(row0 + out_r) * N + col0 + out_c;
+    \\    for (uint j = 0; j < 8; ++j) if (col0 + out_c + j < N) dst[j] = tg.Cs[out_r][out_c + j];
+    \\  }
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  if (sg >= 4) {
+    \\    simdgroup_store(acc00, &tg.Cs[sg_m - 32 + 0][sg_n + 0], 64);
+    \\    simdgroup_store(acc01, &tg.Cs[sg_m - 32 + 0][sg_n + 8], 64);
+    \\    simdgroup_store(acc02, &tg.Cs[sg_m - 32 + 0][sg_n + 16], 64);
+    \\    simdgroup_store(acc03, &tg.Cs[sg_m - 32 + 0][sg_n + 24], 64);
+    \\    simdgroup_store(acc10, &tg.Cs[sg_m - 32 + 8][sg_n + 0], 64);
+    \\    simdgroup_store(acc11, &tg.Cs[sg_m - 32 + 8][sg_n + 8], 64);
+    \\    simdgroup_store(acc12, &tg.Cs[sg_m - 32 + 8][sg_n + 16], 64);
+    \\    simdgroup_store(acc13, &tg.Cs[sg_m - 32 + 8][sg_n + 24], 64);
+    \\  }
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  if (row0 + 32 + out_r < a.rows) {
+    \\    device float* dst = L + size_t(row0 + 32 + out_r) * N + col0 + out_c;
+    \\    for (uint j = 0; j < 8; ++j) if (col0 + out_c + j < N) dst[j] = tg.Cs[out_r][out_c + j];
     \\  }
     \\}
     \\struct CopyStridedArgs { uint rows, cols, dst_stride, dst_col; };
@@ -151,7 +173,7 @@ pub fn Kernels(comptime metal: type) type {
             if (router.simdWidth() != 32) return error.Qwen4MoeThreads;
             var router_sg32: ?metal.Pipeline = null;
             if (metal.Pipeline.init(device, lib, "qwen4_router_sg32", false)) |p| {
-                if (p.maxThreads() >= 128 and p.simdWidth() == 32) router_sg32 = p else p.deinit();
+                if (p.maxThreads() >= 256 and p.simdWidth() == 32) router_sg32 = p else p.deinit();
             } else |_| {}
             var copy_strided: ?metal.Pipeline = null;
             if (metal.Pipeline.init(device, lib, "qwen4_copy_strided_bf16", false)) |p| {
@@ -193,7 +215,7 @@ pub fn Kernels(comptime metal: type) type {
             try fits(gate, width * 2);
             try fits(logits, rows * (experts + 1) * 4);
             const a: RouterArgs = .{ .k = @intCast(width), .experts = @intCast(experts), .rows = @intCast(rows) };
-            const use_sg = rows >= 32 and width % 32 == 0 and blk: {
+            const use_sg = rows >= 32 and width % 64 == 0 and blk: {
                 const raw = std.c.getenv("TF_QWEN4_ROUTER_SG");
                 break :blk if (raw) |ptr| !std.mem.eql(u8, std.mem.span(ptr), "0") else true;
             };
@@ -204,7 +226,7 @@ pub fn Kernels(comptime metal: type) type {
                 e.setBuffer(gate.buffer, gate.offset, 2);
                 e.setBuffer(logits.buffer, logits.offset, 3);
                 e.setBytes(std.mem.asBytes(&a), 4);
-                e.dispatchGroups(metal.Size.of((experts + 1 + 63) / 64, (rows + 31) / 32, 1), metal.Size.of(128, 1, 1));
+                e.dispatchGroups(metal.Size.of((experts + 1 + 63) / 64, (rows + 63) / 64, 1), metal.Size.of(256, 1, 1));
                 return;
             };
             e.setPipeline(k.router);
