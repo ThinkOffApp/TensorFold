@@ -729,7 +729,8 @@ struct Qwen4Nvfp4DownSgArgs {
     threadgroup union {
         struct {
             half As[32][72];
-            half Bs[64][72];
+            half Bg[64][72];
+            half Bu[64][72];
         } ab;
         float Cs[32][64];
     } tg;
@@ -768,88 +769,62 @@ struct Qwen4Nvfp4DownSgArgs {
             for (int j = 0; j < 8; ++j) tg.ab.As[a_row][a_col + j] = half(0.0f);
         }
 
-        // Phase 1: dequant gate into shared Bs (13.5 KB total TG -> 2x occupancy on A18 Pro!)
         if (col_valid) {
             const int kb = k0 + b_k;
             const float scg = tf_fast_fp8(es_g[s_col_off + ulong(kb >> 4)]) * g_scale;
+            const float scu = tf_fast_fp8(es_u[s_col_off + ulong(kb >> 4)]) * u_scale;
             #ifdef TF_QWEN4_Q2
             const device uchar* wpg = ew_g + w_col_off + ulong(kb >> 2);
+            const device uchar* wpu = ew_u + w_col_off + ulong(kb >> 2);
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const uchar bg = wpg[j];
-                tg.ab.Bs[b_n][b_k + j * 4 + 0] = half(TF_Q2_LUT[bg & 3u] * scg);
-                tg.ab.Bs[b_n][b_k + j * 4 + 1] = half(TF_Q2_LUT[(bg >> 2) & 3u] * scg);
-                tg.ab.Bs[b_n][b_k + j * 4 + 2] = half(TF_Q2_LUT[(bg >> 4) & 3u] * scg);
-                tg.ab.Bs[b_n][b_k + j * 4 + 3] = half(TF_Q2_LUT[(bg >> 6) & 3u] * scg);
+                tg.ab.Bg[b_n][b_k + j * 4 + 0] = half(TF_Q2_LUT[bg & 3u] * scg);
+                tg.ab.Bg[b_n][b_k + j * 4 + 1] = half(TF_Q2_LUT[(bg >> 2) & 3u] * scg);
+                tg.ab.Bg[b_n][b_k + j * 4 + 2] = half(TF_Q2_LUT[(bg >> 4) & 3u] * scg);
+                tg.ab.Bg[b_n][b_k + j * 4 + 3] = half(TF_Q2_LUT[(bg >> 6) & 3u] * scg);
+                const uchar bu = wpu[j];
+                tg.ab.Bu[b_n][b_k + j * 4 + 0] = half(TF_Q2_LUT[bu & 3u] * scu);
+                tg.ab.Bu[b_n][b_k + j * 4 + 1] = half(TF_Q2_LUT[(bu >> 2) & 3u] * scu);
+                tg.ab.Bu[b_n][b_k + j * 4 + 2] = half(TF_Q2_LUT[(bu >> 4) & 3u] * scu);
+                tg.ab.Bu[b_n][b_k + j * 4 + 3] = half(TF_Q2_LUT[(bu >> 6) & 3u] * scu);
             }
             #else
             const device uchar* wpg = ew_g + w_col_off + ulong(kb >> 1);
+            const device uchar* wpu = ew_u + w_col_off + ulong(kb >> 1);
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const uchar bg = wpg[j];
-                tg.ab.Bs[b_n][b_k + j * 2 + 0] = half(TF_FP4_LUT[bg & 15u] * scg);
-                tg.ab.Bs[b_n][b_k + j * 2 + 1] = half(TF_FP4_LUT[bg >> 4] * scg);
+                tg.ab.Bg[b_n][b_k + j * 2 + 0] = half(TF_FP4_LUT[bg & 15u] * scg);
+                tg.ab.Bg[b_n][b_k + j * 2 + 1] = half(TF_FP4_LUT[bg >> 4] * scg);
+                const uchar bu = wpu[j];
+                tg.ab.Bu[b_n][b_k + j * 2 + 0] = half(TF_FP4_LUT[bu & 15u] * scu);
+                tg.ab.Bu[b_n][b_k + j * 2 + 1] = half(TF_FP4_LUT[bu >> 4] * scu);
             }
             #endif
         } else {
             #pragma unroll
-            for (int j = 0; j < 16; ++j) tg.ab.Bs[b_n][b_k + j] = half(0.0f);
+            for (int j = 0; j < 16; ++j) {
+                tg.ab.Bg[b_n][b_k + j] = half(0.0f);
+                tg.ab.Bu[b_n][b_k + j] = half(0.0f);
+            }
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma unroll
         for (int ks = 0; ks < 64; ks += 8) {
-            simdgroup_half8x8 a0, a1, bg0, bg1;
+            simdgroup_half8x8 a0, a1, bg0, bg1, bu0, bu1;
             simdgroup_load(a0, &tg.ab.As[sg_m + 0][ks], 72);
             simdgroup_load(a1, &tg.ab.As[sg_m + 8][ks], 72);
-            simdgroup_load(bg0, &tg.ab.Bs[n_off + 0][ks], 72, ulong2(0, 0), true);
-            simdgroup_load(bg1, &tg.ab.Bs[n_off + 8][ks], 72, ulong2(0, 0), true);
+            simdgroup_load(bg0, &tg.ab.Bg[n_off + 0][ks], 72, ulong2(0, 0), true);
+            simdgroup_load(bg1, &tg.ab.Bg[n_off + 8][ks], 72, ulong2(0, 0), true);
             simdgroup_multiply_accumulate(g00, a0, bg0, g00);
             simdgroup_multiply_accumulate(g01, a0, bg1, g01);
             simdgroup_multiply_accumulate(g10, a1, bg0, g10);
             simdgroup_multiply_accumulate(g11, a1, bg1, g11);
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // Phase 2: dequant up into the same Bs (reusing As already in TG!)
-        if (col_valid) {
-            const int kb = k0 + b_k;
-            const float scu = tf_fast_fp8(es_u[s_col_off + ulong(kb >> 4)]) * u_scale;
-            #ifdef TF_QWEN4_Q2
-            const device uchar* wpu = ew_u + w_col_off + ulong(kb >> 2);
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const uchar bu = wpu[j];
-                tg.ab.Bs[b_n][b_k + j * 4 + 0] = half(TF_Q2_LUT[bu & 3u] * scu);
-                tg.ab.Bs[b_n][b_k + j * 4 + 1] = half(TF_Q2_LUT[(bu >> 2) & 3u] * scu);
-                tg.ab.Bs[b_n][b_k + j * 4 + 2] = half(TF_Q2_LUT[(bu >> 4) & 3u] * scu);
-                tg.ab.Bs[b_n][b_k + j * 4 + 3] = half(TF_Q2_LUT[(bu >> 6) & 3u] * scu);
-            }
-            #else
-            const device uchar* wpu = ew_u + w_col_off + ulong(kb >> 1);
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const uchar bu = wpu[j];
-                tg.ab.Bs[b_n][b_k + j * 2 + 0] = half(TF_FP4_LUT[bu & 15u] * scu);
-                tg.ab.Bs[b_n][b_k + j * 2 + 1] = half(TF_FP4_LUT[bu >> 4] * scu);
-            }
-            #endif
-        } else {
-            #pragma unroll
-            for (int j = 0; j < 16; ++j) tg.ab.Bs[b_n][b_k + j] = half(0.0f);
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        #pragma unroll
-        for (int ks = 0; ks < 64; ks += 8) {
-            simdgroup_half8x8 a0, a1, bu0, bu1;
-            simdgroup_load(a0, &tg.ab.As[sg_m + 0][ks], 72);
-            simdgroup_load(a1, &tg.ab.As[sg_m + 8][ks], 72);
-            simdgroup_load(bu0, &tg.ab.Bs[n_off + 0][ks], 72, ulong2(0, 0), true);
-            simdgroup_load(bu1, &tg.ab.Bs[n_off + 8][ks], 72, ulong2(0, 0), true);
+            simdgroup_load(bu0, &tg.ab.Bu[n_off + 0][ks], 72, ulong2(0, 0), true);
+            simdgroup_load(bu1, &tg.ab.Bu[n_off + 8][ks], 72, ulong2(0, 0), true);
             simdgroup_multiply_accumulate(u00, a0, bu0, u00);
             simdgroup_multiply_accumulate(u01, a0, bu1, u01);
             simdgroup_multiply_accumulate(u10, a1, bu0, u10);
