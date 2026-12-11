@@ -242,17 +242,18 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
     var ns_pass1: u64 = 0;
     var ns_pass2: u64 = 0;
 
-    const p1_wide = moe_sg and p1WideEnabled() and n >= 64;
+    const p1_avail = act_bytes + ys_bytes;
+    const p1_wide = moe_sg and p1WideEnabled() and n >= 64 and p1_avail >= 6 * 1024 * 1024;
     var p1_scratch = e.scratch;
     if (p1_wide) {
         p1_scratch.buffer = buf;
-        p1_scratch.capacity = base_sg + act_bytes + ys_bytes;
+        p1_scratch.capacity = base_sg + p1_avail;
         p1_scratch.used = base_sg;
         p1_scratch.peak = base_sg;
     }
     var ops_p1 = ops;
     ops_p1.scratch = &p1_scratch;
-    const chunk_p1: usize = if (n >= 128) 128 else 64;
+    const chunk_p1: usize = if (n >= 128 and p1_avail >= 12 * 1024 * 1024) 128 else 64;
 
     for (geometry.layers, 0..) |layer, i| {
         const tp1 = if (profile) @TypeOf(ec.*).now() else 0;
