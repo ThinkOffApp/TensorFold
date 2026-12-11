@@ -175,3 +175,80 @@ using namespace metal;
         }
     }
 }
+
+// qwen4_mlx4_gemv_lanes4 / _lanes8 / _lanes32 (TF_QWEN4_GEMV4_LANES): qwen4_mlx4_gemv_tg32's values, bit for bit, with a
+// column's 64-group on one lane instead of across 32. Lane l of that kernel forms fma(x[k + 32], w(k + 32),
+// fma(x[k], w(k), 0.0f)) for k = 64 g + l, w = fma(code, scale, bias), and the xor-shuffle sums the 32 values in
+// pairs (16, 8, 4, 2, 1); here one thread forms the same 32 values from two 16-byte code loads, one scale and one
+// bias, and adds them in the same pairs. The group sums are then added in ascending order from 0.0f through
+// simd_shuffle by the column's lanes (L of them: lane j of a column takes groups j, j + L, ...). A simdgroup holds
+// 32 / L columns, a threadgroup 4 simdgroups. Rows: 1. n % (128 / L) == 0, k % 64 == 0, k / 64 % L == 0 (or the
+// encoder keeps qwen4_mlx4_gemv_tg32); the codes 16-byte aligned (a row is k / 2 bytes).
+template <uint L>
+inline void qwen4_mlx4_lanes(device const ushort* x, device const uchar* w, device const ushort* sc,
+                             device const ushort* bi, device ushort* out, constant TfWeightOnly& p, uint tid,
+                             uint2 group) {
+    const uint N = uint(p.n), K = uint(p.k), G = K / 64;
+    const uint lane = tid & 31u, sub = lane % L;
+    const uint col = group.x * (128u / L) + tid / L;
+    if (col >= N) return;
+    const device uint4* wc = (const device uint4*)(w + ulong(col) * ulong(K / 2));
+    const device ushort* sr = sc + ulong(col) * ulong(G);
+    const device ushort* br = bi + ulong(col) * ulong(G);
+    const device uint4* xv = (const device uint4*)x;
+    float total = 0.0f;
+    for (uint base = 0; base < G; base += L) {
+        const uint g = base + sub;
+        const float scale = tf_wo_bf(sr[g]), bias = tf_wo_bf(br[g]);
+        // codes 0 .. 31 (k = 64 g + 0 .. 31) and 32 .. 63; a byte holds two, the first in the low half
+        const uint4 c0 = wc[2u * g], c1 = wc[2u * g + 1u];
+        const uint lo[4] = {c0.x, c0.y, c0.z, c0.w};
+        const uint hi[4] = {c1.x, c1.y, c1.z, c1.w};
+        float m[32];
+        for (uint q = 0; q < 4u; ++q) {
+            const uint4 xa = xv[(g * 64u + q * 8u) / 8u], xb = xv[(g * 64u + 32u + q * 8u) / 8u];
+            const uint xa_[4] = {xa.x, xa.y, xa.z, xa.w};
+            const uint xb_[4] = {xb.x, xb.y, xb.z, xb.w};
+            for (uint i = 0; i < 8u; ++i) {
+                const uint l = q * 8u + i;
+                const float a0 = as_type<float>((xa_[i >> 1] << (16u * (1u - (i & 1u)))) & 0xffff0000u);
+                const float a1 = as_type<float>((xb_[i >> 1] << (16u * (1u - (i & 1u)))) & 0xffff0000u);
+                const float w0 = fma(float((lo[q] >> (4u * i)) & 15u), scale, bias);
+                const float w1 = fma(float((hi[q] >> (4u * i)) & 15u), scale, bias);
+                m[l] = fma(a1, w1, fma(a0, w0, 0.0f));
+            }
+        }
+        for (uint i = 0; i < 16u; ++i) m[i] = m[i] + m[i ^ 16u];
+        for (uint i = 0; i < 8u; ++i) m[i] = m[i] + m[i ^ 8u];
+        for (uint i = 0; i < 4u; ++i) m[i] = m[i] + m[i ^ 4u];
+        for (uint i = 0; i < 2u; ++i) m[i] = m[i] + m[i ^ 2u];
+        const float v = m[0] + m[1];
+        const uint first = lane - sub;
+        for (uint j = 0; j < L; ++j) total += simd_shuffle(v, ushort(first + j));
+    }
+    if (sub == 0u) out[col] = tf_wo_round(total);
+}
+
+[[max_total_threads_per_threadgroup(128)]] [[kernel]] void qwen4_mlx4_gemv_lanes8(
+    device const ushort* x [[buffer(0)]], device const uchar* w [[buffer(1)]],
+    device const ushort* sc [[buffer(2)]], device const ushort* bi [[buffer(3)]],
+    device ushort* out [[buffer(4)]], constant TfWeightOnly& p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]], uint2 group [[threadgroup_position_in_grid]]) {
+    qwen4_mlx4_lanes<8>(x, w, sc, bi, out, p, tid, group);
+}
+
+[[max_total_threads_per_threadgroup(128)]] [[kernel]] void qwen4_mlx4_gemv_lanes32(
+    device const ushort* x [[buffer(0)]], device const uchar* w [[buffer(1)]],
+    device const ushort* sc [[buffer(2)]], device const ushort* bi [[buffer(3)]],
+    device ushort* out [[buffer(4)]], constant TfWeightOnly& p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]], uint2 group [[threadgroup_position_in_grid]]) {
+    qwen4_mlx4_lanes<32>(x, w, sc, bi, out, p, tid, group);
+}
+
+[[max_total_threads_per_threadgroup(128)]] [[kernel]] void qwen4_mlx4_gemv_lanes4(
+    device const ushort* x [[buffer(0)]], device const uchar* w [[buffer(1)]],
+    device const ushort* sc [[buffer(2)]], device const ushort* bi [[buffer(3)]],
+    device ushort* out [[buffer(4)]], constant TfWeightOnly& p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]], uint2 group [[threadgroup_position_in_grid]]) {
+    qwen4_mlx4_lanes<4>(x, w, sc, bi, out, p, tid, group);
+}

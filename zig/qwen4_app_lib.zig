@@ -1089,3 +1089,23 @@ pub export fn tf_qwen4_flash_bench(dir: [*:0]const u8, stats: *Stats) c_int {
     };
     return 0;
 }
+
+/// The 4-bit decode GEMV on this GPU, with no model load (gemv4_bench.zig): checks the lane-per-group kernels against
+/// qwen4_mlx4_gemv_tg32 bit for bit, then prints a GEMV4 line per decode shape (lm_head, gdn, attention, mixer,
+/// shared expert): the kernel's time, the same with constant weights, with only the reads, the 8-bit kernel and the
+/// lane-per-group forms. Returns 0 on success; on failure `stats.error_name` holds the Zig error name.
+pub export fn tf_qwen4_gemv_bench(stats: *Stats) c_int {
+    stats.* = .{};
+    const pool = M.objc.Pool.push();
+    defer pool.pop();
+    const device = M.Device.init() catch |err| {
+        setError(stats, err);
+        return 1;
+    };
+    defer device.deinit();
+    F.gemv4_bench.all(M, split.allocator, device, true) catch |err| {
+        setError(stats, err);
+        return 1;
+    };
+    return 0;
+}

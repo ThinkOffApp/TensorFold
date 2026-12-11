@@ -36,6 +36,13 @@
 #   (TF_QWEN4_Q2_WIDE=3), with the mixer's and shared expert's projections unfused (TF_QWEN4_FUSED_Q4=0) and fused
 #   (=1, the 4-bit builds of the fused kernels: the same values, so the ids must match); then both again with
 #   TF_QWEN4_GPU_STAGES=STAGES_LEVEL; with R8=1 also resident 8-bit (fused) + wide, stage-timed.
+#   SEQ=gemv4: instead, first the 4-bit GEMV test with no model load (TF_QWEN4_AUTOGEMV=1: the lane-per-group
+#   kernels checked bit for bit, then a GEMV4 line per decode shape: tg32 = the current kernel, constw / constall =
+#   it with constant codes / codes, scales and biases, readonly = only its reads, tg32_8bit, lanes4/8/32 = the
+#   new kernels); then forced 400-token decodes with the 2-bit file, resident 4-bit, the wide expert kernel and
+#   the fused 4-bit kernels: l0 (TF_QWEN4_GEMV4_LANES=0, today's path), l1 (=1: the lane-per-group form in the
+#   projections and the fused kernels), l1_unfused (=1 with TF_QWEN4_FUSED_Q4=0), l0 again (the drift over the
+#   sequence); then l0 and l1 with TF_QWEN4_GPU_STAGES=STAGES_LEVEL. The forms return the same bits: all ids match.
 # Output: OUT_DIR/<run>.log (the app's console) and OUT_DIR/summary.txt.
 set -u
 dev=${1:?DEVICE}; out=${2:?OUT_DIR}
@@ -86,6 +93,15 @@ launch() {
   done
 }
 
+# The battery at the run's start and end (the app's TFQ4 battery_start / battery_end lines: level 0-1 in iOS's 5%
+# steps, charging 1 when plugged in): "battery_start 0.85 battery_end 0.80 charging 1/1" (start/end), ? when missing.
+battery() {
+  local s=$($G -E '^TFQ4 battery_start ' "$1" | tail -1) e=$($G -E '^TFQ4 battery_end ' "$1" | tail -1)
+  local sl=$(print -r -- "$s" | awk '{print $3}') el=$(print -r -- "$e" | awk '{print $3}')
+  local sc=$(print -r -- "$s" | sed -nE 's/.* charging ([01]).*/\1/p') ec=$(print -r -- "$e" | sed -nE 's/.* charging ([01]).*/\1/p')
+  print -r -- "battery_start ${sl:-?} battery_end ${el:-?} charging ${sc:-?}/${ec:-?}"
+}
+
 # The numbers of one run's log.
 cache_close() { $G -E '^QWEN4_EXPERT_CACHE close ' "$1" | tail -1; }
 kv() { print -r -- "$1" | $G -oE "(^| )$2=[^ ]+" | head -1 | sed 's/.*=//'; }
@@ -97,7 +113,7 @@ report_forced() {
   c=$(cache_close "$log")
   tok=$(print -r -- "$line" | sed -nE 's/.*\(([0-9]+) tokens.*/\1/p')
   misses=$(kv "$c" misses)
-  say "   $(print -r -- "$line" | sed -E 's/^TFQ4 autogreedy //')"
+  say "   $(print -r -- "$line" | sed -E 's/^TFQ4 autogreedy //') $(battery "$log")"
   say "   slots $(slots "$log")  hit_rate $(kv "$c" hit_rate)  misses $misses ($(awk -v m="${misses:-0}" -v t="${tok:-0}" 'BEGIN{ if (t > 0) printf "%.1f", m / t; else print "?" }') per token)  read_mb $(kv "$c" read_mb)  reads $(kv "$c" reads)"
   timing "$log"
 }
@@ -110,7 +126,7 @@ timing() {
 report_chat() {
   local log=$out/$1.log c
   c=$(cache_close "$log")
-  say "   $($G -E '^TFQ4 rc ' "$log" | tail -1 | sed 's/^TFQ4 //')"
+  say "   $($G -E '^TFQ4 rc ' "$log" | tail -1 | sed 's/^TFQ4 //') $(battery "$log")"
   say "   slots $(slots "$log")  hit_rate $(kv "$c" hit_rate)  misses $(kv "$c" misses)  read_mb $(kv "$c" read_mb)"
   $G -E '^QWEN4_EXPERT_READ_TIME' "$log" | sed 's/^/   /' | tee -a "$summary"
   say "   reply:"
@@ -152,6 +168,34 @@ if [[ ${SEQ:-q2} == mtp ]]; then
   say "done $(date '+%H:%M:%S'); logs in $out"
   exit 0
 fi
+if [[ ${SEQ:-q2} == gemv4 ]]; then
+  q2_file=${Q2_FILE:-Qwen4-35B-A3B-NVFP4.experts_q2}
+  level=${STAGES_LEVEL:-3}
+  launch gemv 0 '"TF_QWEN4_AUTOGEMV":"1"' || exit $?
+  $G -E '^GEMV4|^TFQ4 autogemv' "$out/gemv.log" | sed 's/^/   /' | tee -a "$summary"
+  say "   $(battery "$out/gemv.log")"
+  fe="$forced,\"TF_QWEN4_EXPERT_Q2_FILE\":$(json_str "$q2_file"),\"TF_QWEN4_Q2_WIDE\":\"3\",\"TF_QWEN4_RESIDENT_Q4\":\"1\""
+  st=",\"TF_QWEN4_GPU_STAGES\":\"$level\""
+  l0=',"TF_QWEN4_GEMV4_LANES":"0"'; l1=',"TF_QWEN4_GEMV4_LANES":"1"'
+  runs=(l0 1 "$fe$l0" l1 1 "$fe$l1" l1_unfused 1 "$fe$l1,\"TF_QWEN4_FUSED_Q4\":\"0\"" l0_again 1 "$fe$l0"
+        l0_stages 1 "$fe$l0$st" l1_stages 1 "$fe$l1$st")
+  for name q extra in "${runs[@]}"; do
+    sleep $gap
+    launch $name $q "$extra" || exit $?
+    report_forced $name
+    if [[ $name == *_stages ]]; then
+      $G -E '^QWEN4_GPU_STAGES_SUMMARY (tokens|per_token [a-z]+_us)' "$out/$name.log" | sed 's/^/   /' | tee -a "$summary"
+      $G -E '^QWEN4_GPU_STAGES_SUMMARY per_token head\.[0-9]+_us' "$out/$name.log" | tail -1 | sed 's/^/   lm_head: /' | tee -a "$summary"
+      [[ -n ${MODEL_HOST_DIR:-} ]] && ${PYTHON:-/opt/homebrew/bin/python3.13} -I "${0:A:h}/decode_bytes.py" "$MODEL_HOST_DIR" "$out/$name.log" | sed 's/^/   /' | tee -a "$summary"
+    fi
+  done
+  same() { local -a x y; x=(${(P)1}); y=(${(P)2}); local n=0 i; (( ${#x} )) || { print "?"; return; }; for i in {1..${#x}}; do [[ ${x[i]} == ${y[i]:-} ]] && n=$((n + 1)); done; print "$n/${#x}"; }
+  a=(${=$(ids_of l0)}); b=(${=$(ids_of l1)}); c=(${=$(ids_of l1_unfused)}); d=(${=$(ids_of l0_again)}); e=(${=$(ids_of l0_stages)}); f=(${=$(ids_of l1_stages)})
+  say "same ids as l0 (expect all): l1 $(same b a), l1_unfused $(same c a), l0_again $(same d a), l0_stages $(same e a), l1_stages $(same f a)"
+  say "done $(date '+%H:%M:%S'); logs in $out"
+  exit 0
+fi
+
 if [[ ${SEQ:-q2} == q4fused ]]; then
   q2_file=${Q2_FILE:-Qwen4-35B-A3B-NVFP4.experts_q2}
   level=${STAGES_LEVEL:-3}
@@ -221,6 +265,7 @@ fi
 if [[ ${FLASH:-1} == 1 ]]; then
   launch flash 0 '"TF_QWEN4_AUTOFLASH":"1"' || exit $?
   $G -E '^QWEN4_FLASH|^TFQ4 autoflash' "$out/flash.log" | sed 's/^/   /' | tee -a "$summary"
+  say "   $(battery "$out/flash.log")"
   sleep $gap
 fi
 file_env=""

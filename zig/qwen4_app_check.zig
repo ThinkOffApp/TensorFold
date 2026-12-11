@@ -6,6 +6,7 @@
 //!                                              every "chat" sequence greedily after a reset, its ids against the
 //!                                              server's.
 //!   qwen4-app-check MODEL_DIR flash            the expert flash read speed, no GPU work (tf_qwen4_flash_bench).
+//!   qwen4-app-check MODEL_DIR gemv             the 4-bit decode GEMV timings, no model load (tf_qwen4_gemv_bench).
 //!   qwen4-app-check MODEL_DIR ask TEXT [N]     one chat turn on TEXT, up to N (default 256) new tokens: the reply,
 //!                                              its ids and the timing (a second prompt for cache diagnostics).
 //! TF_QWEN4_CHECK_PRIME=1: tf_qwen4_prime after every open, reset and chat turn (what the next turn starts with is
@@ -20,6 +21,11 @@ pub fn main(init: std.process.Init) !void {
     if (args.len < 2) return error.Usage;
     const dir: [:0]const u8 = args[1];
     if (args.len > 2 and std.mem.eql(u8, args[2], "chat")) return chat(init, dir, if (args.len > 3) args[3] else null);
+    if (args.len > 2 and std.mem.eql(u8, args[2], "gemv")) {
+        var stats: app.Stats = .{};
+        if (app.tf_qwen4_gemv_bench(&stats) != 0) return error.GemvBench;
+        return;
+    }
     if (args.len > 2 and std.mem.eql(u8, args[2], "flash")) {
         var stats: app.Stats = .{};
         if (app.tf_qwen4_flash_bench(dir, &stats) != 0) return error.FlashBench;

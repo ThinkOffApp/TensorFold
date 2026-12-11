@@ -157,6 +157,15 @@ pub fn Kernels(comptime metal: type) type {
             k.down_inject.deinit();
             k.* = undefined;
         }
+        /// TfWeightOnly.reserved0 for a 4-bit kernel: 1 picks hc_fused.metal's lane-per-group form (the same bits),
+        /// with TF_QWEN4_GEMV4_LANES, at least 8 groups a column (the up projection's 4, K = 256, leave half the
+        /// lanes idle: 10.1 against the loop's 7.9 us on the M-series Mac) and every view it reads 16 bytes at a time
+        /// 16-byte aligned.
+        fn lanesForm(p: wo.Params, views: []const View) c_int {
+            if (p.format != .mlx4 or !@import("metal_tg32.zig").lanes() or @divTrunc(p.k, 64) < 8) return 0;
+            for (views) |v| if (v.offset % 16 != 0) return 0;
+            return 1;
+        }
         fn fits(k: *const Self, v: View, bytes: usize) !void {
             if (v.buffer.deviceId() != k.device.id) return error.Qwen4FusedContext;
             if (v.offset > v.buffer.length() or bytes > v.buffer.length() - v.offset or bytes > v.len) return error.Qwen4FusedBuffer;
@@ -183,6 +192,7 @@ pub fn Kernels(comptime metal: type) type {
             if (ds.offset % 2 != 0 or db.offset % 2 != 0 or x.offset % 2 != 0) return error.Qwen4FusedBuffer;
             var pd = down;
             pd.rows = @intCast(rows);
+            pd.reserved0 = lanesForm(down, &.{ x, dw });
             var pi: wo.Params = pd;
             var ni: usize = 0;
             if (inject) |p| {
@@ -271,6 +281,7 @@ pub fn Kernels(comptime metal: type) type {
             try k.fits(mixed, rows * k.hidden * 2);
             var p = up;
             p.rows = @intCast(rows);
+            p.reserved0 = lanesForm(up, &.{ low, w });
             e.setPipeline(if (up.format == .mlx4) k.four.?.up_mix.? else k.up_mix.?);
             e.setBuffer(low.buffer, low.offset, 0);
             e.setBuffer(w.buffer, w.offset, 1);
@@ -297,6 +308,7 @@ pub fn Kernels(comptime metal: type) type {
             try k.fits(act, rows * n * 2);
             var p = gate;
             p.rows = @intCast(rows);
+            p.reserved0 = lanesForm(gate, &.{ x, gw, uw });
             e.setPipeline(if (gate.format == .mlx4) k.four.?.gate_up_act else k.gate_up_act);
             for ([_]View{ x, gw, gs, gb, uw, us, ub, act }, 0..) |v, i| e.setBuffer(v.buffer, v.offset, i);
             e.setBytes(std.mem.asBytes(&p), 8);

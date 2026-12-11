@@ -30,6 +30,20 @@ fn allowMultiRow() bool {
     return S.value.?;
 }
 
+/// TF_QWEN4_GEMV4_LANES=1 (default 0): a one-row 4-bit projection (TF_QWEN4_RESIDENT_Q4) on qwen4_mlx4_gemv_lanes32,
+/// _lanes8 or _lanes4 (the first whose lanes divide its 64-groups): a column's 64-group on one lane, from 16-byte code
+/// loads, with qwen4_mlx4_gemv_tg32's values bit for bit (tests/qwen4/gemv4_bench_test.zig).
+/// Tests set this to run both forms in one process.
+pub var force_lanes: ?bool = null;
+pub fn lanes() bool {
+    if (force_lanes) |v| return v;
+    const S = struct {
+        var value: ?bool = null;
+    };
+    if (S.value == null) S.value = if (std.c.getenv("TF_QWEN4_GEMV4_LANES")) |raw| !std.mem.eql(u8, std.mem.span(raw), "0") else false;
+    return S.value.?;
+}
+
 pub fn source(a: std.mem.Allocator) ![]u8 {
     const template = @embedFile("../../../kernels/metal/qwen4/tg32.metal");
     const marker = "// TF_WEIGHT_ONLY_HEADER";
@@ -48,6 +62,8 @@ pub fn Kernels(comptime metal: type) type {
         /// Both for 4-bit codes (TF_QWEN4_RESIDENT_Q4).
         mlx4: metal.Pipeline,
         mlx4_r2: metal.Pipeline,
+        /// qwen4_mlx4_gemv_lanes32, _lanes8, _lanes4 (TF_QWEN4_GEMV4_LANES).
+        mlx4_lanes: [3]metal.Pipeline,
 
         pub fn load(a: std.mem.Allocator, device: metal.Device) !Self {
             const text = try source(a);
@@ -65,10 +81,19 @@ pub fn Kernels(comptime metal: type) type {
             const mlx4_r2 = try metal.Pipeline.init(device, lib, "qwen4_mlx4_gemv_tg32_r2", false);
             errdefer mlx4_r2.deinit();
             if (mlx4.maxThreads() < 32 or mlx4.simdWidth() != 32 or mlx4_r2.maxThreads() < 32 or mlx4_r2.simdWidth() != 32) return error.Qwen4Tg32Threads;
-            return .{ .device = device, .mlx8 = mlx8, .mlx8_r2 = mlx8_r2, .mlx4 = mlx4, .mlx4_r2 = mlx4_r2 };
+            var four_lanes: [3]metal.Pipeline = undefined;
+            var made: usize = 0;
+            errdefer for (four_lanes[0..made]) |q| q.deinit();
+            for ([_][:0]const u8{ "qwen4_mlx4_gemv_lanes32", "qwen4_mlx4_gemv_lanes8", "qwen4_mlx4_gemv_lanes4" }, 0..) |name, i| {
+                four_lanes[i] = try metal.Pipeline.init(device, lib, name, false);
+                made += 1;
+                if (four_lanes[i].maxThreads() < 128 or four_lanes[i].simdWidth() != 32) return error.Qwen4Tg32Threads;
+            }
+            return .{ .device = device, .mlx8 = mlx8, .mlx8_r2 = mlx8_r2, .mlx4 = mlx4, .mlx4_r2 = mlx4_r2, .mlx4_lanes = four_lanes };
         }
 
         pub fn deinit(k: *Self) void {
+            for (k.mlx4_lanes) |q| q.deinit();
             k.mlx4_r2.deinit();
             k.mlx4.deinit();
             k.mlx8_r2.deinit();
@@ -97,6 +122,20 @@ pub fn Kernels(comptime metal: type) type {
             try wo.buffers(p, ranges[0], ranges[1], ranges[2], ranges[3], ranges[4]);
             for ([_]usize{ 0, 2, 3, 4 }) |i| if (ranges[i].address % 2 != 0) return false;
             const four = p.format == .mlx4;
+            if (four and p.rows == 1 and lanes()) {
+                // lanes 32, 8, 4: the first that divides the 64-groups, with n a multiple of its columns a threadgroup
+                const groups: usize = @intCast(@divExact(p.k, 64));
+                const n: usize = @intCast(p.n);
+                for ([_]usize{ 32, 8, 4 }, k.mlx4_lanes) |l, pipe| {
+                    if (groups % l != 0 or n % (128 / l) != 0 or ranges[1].address % 16 != 0 or ranges[0].address % 16 != 0) continue;
+                    enc.setPipeline(pipe);
+                    for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
+                    enc.setBytes(std.mem.asBytes(&p), 5);
+                    enc.dispatchGroups(metal.Size.of(n / (128 / l), 1, 1), metal.Size.of(128, 1, 1));
+                    enc.barrier();
+                    return true;
+                }
+            }
             enc.setPipeline(if (two) (if (four) k.mlx4_r2 else k.mlx8_r2) else if (four) k.mlx4 else k.mlx8);
             for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
             enc.setBytes(std.mem.asBytes(&p), 5);

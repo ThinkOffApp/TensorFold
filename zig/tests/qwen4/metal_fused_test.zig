@@ -71,7 +71,7 @@ fn view(b: mtl.Buffer, len: usize) V {
     return .{ .buffer = b, .len = len * 2 };
 }
 
-test "Qwen4 Metal fused kernels: the 4-bit builds return the 8-bit kernels' bits for the same weights" {
+test "Qwen4 Metal fused kernels: the 4-bit builds (the loop and the lane-per-group form) return the 8-bit kernels' bits for the same weights" {
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
     const a = std.testing.allocator;
@@ -113,14 +113,17 @@ test "Qwen4 Metal fused kernels: the 4-bit builds return the 8-bit kernels' bits
         defer x_hid.deinit();
         const normed = try bufBf16(device, rng, rows * wide, 1.0);
         defer normed.deinit();
-        // [0] 8-bit, [1] 4-bit of: down low, inject, deep down low, deep inject, mixed, act, tg32 down
-        var o: [2][7]mtl.Buffer = undefined;
+        // [0] 8-bit, [1] 4-bit, [2] 4-bit lane-per-group form (TF_QWEN4_GEMV4_LANES) of: down low, inject, deep
+        // down low, deep inject, mixed, act, tg32 down
+        var o: [3][7]mtl.Buffer = undefined;
         const lens = [7]usize{ rows * low_n, rows * streams, rows * low_n, rows * streams, rows * hidden, rows * inter, rows * low_n };
         for (&o) |*set| for (set, lens) |*b, len| {
             b.* = try out(device, len);
         };
         defer for (o) |set| for (set) |b| b.deinit();
-        for ([_]bool{ false, true }, 0..) |four, i| {
+        defer tg32.force_lanes = null;
+        for ([_]bool{ false, true, true }, 0..) |four, i| {
+            tg32.force_lanes = i == 2;
             const cmd = queue.commandBuffer();
             const enc = cmd.compute(.serial);
             const set = o[i];
@@ -129,6 +132,7 @@ test "Qwen4 Metal fused kernels: the 4-bit builds return the 8-bit kernels' bits
             {
                 var pd = down.params(rows, four);
                 pd.rows = @intCast(rows);
+                pd.reserved0 = @intFromBool(i == 2);
                 var pi = inject_p;
                 pi.rows = @intCast(rows);
                 const groups = (low_n + 3) / 4;
@@ -159,12 +163,14 @@ test "Qwen4 Metal fused kernels: the 4-bit builds return the 8-bit kernels' bits
             cmd.commit();
             cmd.wait();
         }
-        for (o[0], o[1], lens) |e, f, len| {
+        for (o[0], o[1], o[2], lens) |e, f, l, len| {
             const want = e.slice(u16, len);
             try std.testing.expect(want[0] != 0xA5A5);
             try std.testing.expectEqualSlices(u16, want, f.slice(u16, len));
+            try std.testing.expectEqualSlices(u16, want, l.slice(u16, len));
         }
         // the deep form's values are the plain form's
         try std.testing.expectEqualSlices(u16, o[1][0].slice(u16, lens[0]), o[1][2].slice(u16, lens[2]));
+        try std.testing.expectEqualSlices(u16, o[2][0].slice(u16, lens[0]), o[2][2].slice(u16, lens[2]));
     }
 }
