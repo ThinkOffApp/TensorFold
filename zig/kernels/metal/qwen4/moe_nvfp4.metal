@@ -714,7 +714,7 @@ struct Qwen4Nvfp4DownSgArgs {
     const int b_k = int(lid & 3u) * 16;   // 0, 16, 32, 48 (exact 16-elem NVFP4 scale block per thread!)
     const int col_b = col0 + b_n;
     const bool col_valid = col_b < N;
-    const ulong w_col_off = ulong(col_b) * ulong(K >> 1);
+    const ulong w_col_off = ulong(col_b) * ulong(TF_EXPERT_ROW(K));
     const ulong s_col_off = ulong(col_b) * ulong(K >> 4);
     const int sg_m = (sg >> 2) * 16;      // 0 or 16
     const int n_off = (sg & 3) * 16;      // 0, 16, 32, 48
@@ -732,8 +732,25 @@ struct Qwen4Nvfp4DownSgArgs {
         if (col_valid) {
             const int kb = k0 + b_k;
             const float scg = tf_fast_fp8(es_g[s_col_off + ulong(kb >> 4)]) * g_scale;
-            const device uchar* wpg = ew_g + w_col_off + ulong(kb >> 1);
             const float scu = tf_fast_fp8(es_u[s_col_off + ulong(kb >> 4)]) * u_scale;
+            #ifdef TF_QWEN4_Q2
+            const device uchar* wpg = ew_g + w_col_off + ulong(kb >> 2);
+            const device uchar* wpu = ew_u + w_col_off + ulong(kb >> 2);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uchar bg = wpg[j];
+                tg.ab.Bg[b_n][b_k + j * 4 + 0] = half(TF_Q2_LUT[bg & 3u] * scg);
+                tg.ab.Bg[b_n][b_k + j * 4 + 1] = half(TF_Q2_LUT[(bg >> 2) & 3u] * scg);
+                tg.ab.Bg[b_n][b_k + j * 4 + 2] = half(TF_Q2_LUT[(bg >> 4) & 3u] * scg);
+                tg.ab.Bg[b_n][b_k + j * 4 + 3] = half(TF_Q2_LUT[(bg >> 6) & 3u] * scg);
+                const uchar bu = wpu[j];
+                tg.ab.Bu[b_n][b_k + j * 4 + 0] = half(TF_Q2_LUT[bu & 3u] * scu);
+                tg.ab.Bu[b_n][b_k + j * 4 + 1] = half(TF_Q2_LUT[(bu >> 2) & 3u] * scu);
+                tg.ab.Bu[b_n][b_k + j * 4 + 2] = half(TF_Q2_LUT[(bu >> 4) & 3u] * scu);
+                tg.ab.Bu[b_n][b_k + j * 4 + 3] = half(TF_Q2_LUT[(bu >> 6) & 3u] * scu);
+            }
+            #else
+            const device uchar* wpg = ew_g + w_col_off + ulong(kb >> 1);
             const device uchar* wpu = ew_u + w_col_off + ulong(kb >> 1);
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
@@ -744,6 +761,7 @@ struct Qwen4Nvfp4DownSgArgs {
                 tg.ab.Bu[b_n][b_k + j * 2 + 0] = half(TF_FP4_LUT[bu & 15u] * scu);
                 tg.ab.Bu[b_n][b_k + j * 2 + 1] = half(TF_FP4_LUT[bu >> 4] * scu);
             }
+            #endif
         } else {
             #pragma unroll
             for (int j = 0; j < 16; ++j) {
@@ -869,7 +887,7 @@ struct Qwen4Nvfp4DownSgArgs {
     const int b_k = int(lid & 3u) * 16;
     const int col_b = col0 + b_n;
     const bool col_valid = col_b < N;
-    const ulong w_col_off = ulong(col_b) * ulong(K >> 1);
+    const ulong w_col_off = ulong(col_b) * ulong(TF_EXPERT_ROW(K));
     const ulong s_col_off = ulong(col_b) * ulong(K >> 4);
     const int sg_m = (sg >> 2) * 16;
     const int n_off = (sg & 3) * 16;
@@ -887,6 +905,17 @@ struct Qwen4Nvfp4DownSgArgs {
         if (col_valid) {
             const int kb = k0 + b_k;
             const float sc = tf_fast_fp8(es[s_col_off + ulong(kb >> 4)]) * gs;
+            #ifdef TF_QWEN4_Q2
+            const device uchar* wp = ew + w_col_off + ulong(kb >> 2);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uchar byte = wp[j];
+                tg.ab.Bs[b_n][b_k + j * 4 + 0] = half(TF_Q2_LUT[byte & 3u] * sc);
+                tg.ab.Bs[b_n][b_k + j * 4 + 1] = half(TF_Q2_LUT[(byte >> 2) & 3u] * sc);
+                tg.ab.Bs[b_n][b_k + j * 4 + 2] = half(TF_Q2_LUT[(byte >> 4) & 3u] * sc);
+                tg.ab.Bs[b_n][b_k + j * 4 + 3] = half(TF_Q2_LUT[(byte >> 6) & 3u] * sc);
+            }
+            #else
             const device uchar* wp = ew + w_col_off + ulong(kb >> 1);
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
@@ -894,6 +923,7 @@ struct Qwen4Nvfp4DownSgArgs {
                 tg.ab.Bs[b_n][b_k + j * 2 + 0] = half(TF_FP4_LUT[byte & 15u] * sc);
                 tg.ab.Bs[b_n][b_k + j * 2 + 1] = half(TF_FP4_LUT[byte >> 4] * sc);
             }
+            #endif
         } else {
             #pragma unroll
             for (int j = 0; j < 16; ++j) tg.ab.Bs[b_n][b_k + j] = half(0.0f);

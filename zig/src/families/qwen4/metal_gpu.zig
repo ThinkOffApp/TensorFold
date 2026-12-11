@@ -385,7 +385,7 @@ pub fn Gpu(comptime M: type) type {
         pub fn moeExpertsGateUpActSg(g: *Self, pools: Model.Pools, x: Tensor, tiles: M.Buffer, tiles_offset: usize, n_tiles: usize, act: Tensor) !void {
             const gate = pools.gate;
             const up = pools.up;
-            if (x.kind != .bf16 or act.kind != .bf16 or x.width != gate.k or act.width != gate.n) return error.Qwen4RoutedShape;
+            if (x.kind != .bf16 or act.kind != .bf16 or x.width != gate.k or act.width != gate.n or gate.q2 != up.q2) return error.Qwen4RoutedShape;
             const args: @import("metal_moe.zig").GateUpSgArgs = .{
                 .n_tiles = @intCast(n_tiles),
                 .n = @intCast(gate.n),
@@ -410,6 +410,7 @@ pub fn Gpu(comptime M: type) type {
                 .{ .buffer = pools.slot_map, .offset = pools.map_offset },
                 .{ .buffer = act.buffer, .offset = act.offset },
                 args,
+                gate.q2,
             );
         }
         pub fn moeExpertsDownSg(g: *Self, pools: Model.Pools, act: Tensor, tiles: M.Buffer, tiles_offset: usize, n_tiles: usize, ys: Tensor) !void {
@@ -434,6 +435,7 @@ pub fn Gpu(comptime M: type) type {
                 .{ .buffer = pools.slot_map, .offset = pools.map_offset },
                 .{ .buffer = ys.buffer, .offset = ys.offset },
                 args,
+                down.q2,
             );
         }
         pub fn swiglu(g: *Self, gate: Tensor, up: Tensor, y: Tensor) !void {

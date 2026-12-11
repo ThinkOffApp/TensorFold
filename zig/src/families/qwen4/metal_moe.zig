@@ -145,8 +145,12 @@ pub fn Kernels(comptime metal: type) type {
             tg32: metal.Pipeline,
             serial_tg32: metal.Pipeline,
             grouped: metal.Pipeline,
+            gate_up_sg: ?metal.Pipeline = null,
+            down_sg: ?metal.Pipeline = null,
 
             fn deinit(q: *Q2) void {
+                if (q.down_sg) |p| p.deinit();
+                if (q.gate_up_sg) |p| p.deinit();
                 q.grouped.deinit();
                 q.serial_tg32.deinit();
                 q.tg32.deinit();
@@ -229,10 +233,20 @@ pub fn Kernels(comptime metal: type) type {
             errdefer serial_tg32.deinit();
             const grouped = try metal.Pipeline.init(self.device, lib, "qwen4_nvfp4_experts_grouped", false);
             errdefer grouped.deinit();
+            var gate_up_sg: ?metal.Pipeline = null;
+            if (metal.Pipeline.init(self.device, lib, "qwen4_nvfp4_experts_gate_up_swiglu_sg", false)) |p| {
+                if (p.maxThreads() >= 256 and p.simdWidth() == 32) gate_up_sg = p else p.deinit();
+            } else |_| {}
+            errdefer if (gate_up_sg) |p| p.deinit();
+            var down_sg: ?metal.Pipeline = null;
+            if (metal.Pipeline.init(self.device, lib, "qwen4_nvfp4_experts_down_sg", false)) |p| {
+                if (p.maxThreads() >= 256 and p.simdWidth() == 32) down_sg = p else p.deinit();
+            } else |_| {}
+            errdefer if (down_sg) |p| p.deinit();
             if (fast.maxThreads() < 128 or fast.simdWidth() != 32 or serial.maxThreads() < 128) return error.Qwen4MoeThreads;
             if (tg32.maxThreads() < 32 or tg32.simdWidth() != 32 or serial_tg32.maxThreads() < 32) return error.Qwen4MoeThreads;
             if (grouped.maxThreads() < 128 or grouped.simdWidth() != 32) return error.Qwen4MoeThreads;
-            self.q2 = .{ .fast = fast, .serial = serial, .tg32 = tg32, .serial_tg32 = serial_tg32, .grouped = grouped };
+            self.q2 = .{ .fast = fast, .serial = serial, .tg32 = tg32, .serial_tg32 = serial_tg32, .grouped = grouped, .gate_up_sg = gate_up_sg, .down_sg = down_sg };
         }
 
         pub fn deinit(self: *Self) void {
@@ -270,8 +284,9 @@ pub fn Kernels(comptime metal: type) type {
             slot_map: Buf,
             act: Buf,
             args: GateUpSgArgs,
+            q2: bool,
         ) !void {
-            const pipe = self.experts_gate_up_sg orelse return error.Qwen4MoeSgUnavailable;
+            const pipe = if (q2) ((if (self.q2) |k| k.gate_up_sg else return error.Qwen4ExpertQ2Kernels) orelse return error.Qwen4MoeSgUnavailable) else (self.experts_gate_up_sg orelse return error.Qwen4MoeSgUnavailable);
             if (args.n_tiles <= 0 or args.n <= 0 or args.k <= 0 or @rem(args.k, 32) != 0) return error.InvalidQwen4MoeArgs;
             e.setPipeline(pipe);
             e.setBuffer(x.buffer, x.offset, 0);
@@ -300,8 +315,9 @@ pub fn Kernels(comptime metal: type) type {
             slot_map: Buf,
             ys: Buf,
             args: DownSgArgs,
+            q2: bool,
         ) !void {
-            const pipe = self.experts_down_sg orelse return error.Qwen4MoeSgUnavailable;
+            const pipe = if (q2) ((if (self.q2) |k| k.down_sg else return error.Qwen4ExpertQ2Kernels) orelse return error.Qwen4MoeSgUnavailable) else (self.experts_down_sg orelse return error.Qwen4MoeSgUnavailable);
             if (args.n_tiles <= 0 or args.n <= 0 or args.k <= 0 or @rem(args.k, 32) != 0) return error.InvalidQwen4MoeArgs;
             e.setPipeline(pipe);
             e.setBuffer(act.buffer, act.offset, 0);
