@@ -193,6 +193,8 @@ TF_QWEN4_EXPERT_CACHE_MB=1536
 
 </details>
 
+`TF_QWEN4_EXPERT_Q2=1` (off by default, not exact) makes the expert cache hold routed experts at 2 bits, converted from the 4-bit file as they are read, so about 1.8x as many fit. The test app passes it from the launch environment like the other switches. For headless runs the app also takes `TF_QWEN4_AUTOGREEDY=N` (a greedy decode of N tokens after prompt [9419], teacher forced when `TF_QWEN4_FORCED_IDS` names a file; `forced400.bin` in the app bundle holds 400 ids) and `TF_QWEN4_AUTOCHAT=TEXT` (one chat turn). Both print the thermal state first and refuse to run at 3 (critical). `tools/ios/q2_phone_ab.sh` runs the 2-bit A/B with them over `xcrun devicectl device process launch --console`.
+
 ---
 
 ## Verifying on macOS

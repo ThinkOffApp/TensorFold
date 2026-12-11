@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		203541C31C287391A8994056 /* forced400.bin in Resources */ = {isa = PBXBuildFile; fileRef = 4833A1C29DE104E5BC4F44B5 /* forced400.bin */; };
 		25C2E540197C78A70758AFD3 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = BA42EB463C9CDA4C9D08AA8B /* Foundation.framework */; };
 		8B51C2AA7C7D0CA701EF2F1E /* tensorfold-logo.png in Resources */ = {isa = PBXBuildFile; fileRef = EB45C422C981835E874D2A89 /* tensorfold-logo.png */; };
 		DA6793987276DB165EBD3004 /* Metal.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 2FD9136B7AFBB2D812097D1C /* Metal.framework */; };
@@ -18,6 +19,7 @@
 		0D92CA059628EE1D41129551 /* TFQwen4Test-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "TFQwen4Test-Bridging-Header.h"; sourceTree = "<group>"; };
 		2FD9136B7AFBB2D812097D1C /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
 		470BD2EF156A127C8F668CE0 /* TFQwen4TestApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TFQwen4TestApp.swift; sourceTree = "<group>"; };
+		4833A1C29DE104E5BC4F44B5 /* forced400.bin */ = {isa = PBXFileReference; lastKnownFileType = archive.macbinary; path = forced400.bin; sourceTree = "<group>"; };
 		BA42EB463C9CDA4C9D08AA8B /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = System/Library/Frameworks/Foundation.framework; sourceTree = SDKROOT; };
 		EB45C422C981835E874D2A89 /* tensorfold-logo.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = "tensorfold-logo.png"; sourceTree = "<group>"; };
 		F4896ABED6A056CEFCE3DD5E /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
@@ -49,6 +51,7 @@
 		8C0DDAB19A4727F0356F0FCC /* TFQwen4Test */ = {
 			isa = PBXGroup;
 			children = (
+				4833A1C29DE104E5BC4F44B5 /* forced400.bin */,
 				F4896ABED6A056CEFCE3DD5E /* Info.plist */,
 				EB45C422C981835E874D2A89 /* tensorfold-logo.png */,
 				0D92CA059628EE1D41129551 /* TFQwen4Test-Bridging-Header.h */,
@@ -132,6 +135,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				203541C31C287391A8994056 /* forced400.bin in Resources */,
 				8B51C2AA7C7D0CA701EF2F1E /* tensorfold-logo.png in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
