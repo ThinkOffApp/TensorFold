@@ -185,7 +185,7 @@ const ModelEntry = struct {
 var model_cache: [32]ModelEntry = @splat(.{});
 var model_count: usize = 0;
 
-var surface_cache: [20]SurfaceSlot = @splat(.{});
+var surface_cache: [8]SurfaceSlot = @splat(.{});
 var surface_count: usize = 0;
 
 fn getSurface(device: Device, rows: usize, cols: usize, exclude_a: ?usize, exclude_b: ?usize) ?usize {
@@ -359,10 +359,8 @@ pub fn warmUp() void {
     };
     for (shapes) |s| _ = getOrCompileModel(s[0], s[1], s[2]);
     if (std.c.getenv("TF_WO_ANE_MOE")) |v| if (!std.mem.eql(u8, std.mem.span(v), "0")) {
-        _ = getOrCompileModelBatched(8, 128, 2048, 1024);
-        _ = getOrCompileModelBatched(8, 128, 512, 2048);
-        _ = getOrCompileModelBatched(8, 64, 2048, 1024);
-        _ = getOrCompileModelBatched(8, 64, 512, 2048);
+        _ = getOrCompileModelBatched(4, 64, 2048, 1024);
+        _ = getOrCompileModelBatched(4, 64, 512, 2048);
     };
 }
 
@@ -624,7 +622,7 @@ pub fn runMoeJobs(
 ) bool {
     if (jobs.len == 0) return true;
     if (!ensureLoaded()) return false;
-    const B: usize = 8;
+    const B: usize = 4;
     const gu_model = getOrCompileModelBatched(B, m_tile, hidden, 2 * inter) orelse return false;
     const dn_model = getOrCompileModelBatched(B, m_tile, inter, hidden) orelse return false;
 
