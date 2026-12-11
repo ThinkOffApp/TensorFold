@@ -5,8 +5,20 @@ const cfg = @import("config.zig");
 const graph = @import("graph.zig");
 const shared = @import("hybrid_graph");
 
-/// Cap per macro-block so temporary device buffers stay <= ~10.5 MB even on multi-thousand-token prompts.
-pub const max_macro_tokens: usize = 512;
+/// Default cap per macro-block so temporary device buffers stay <= ~41 MB even on multi-thousand-token prompts
+/// while keeping prompts up to 2048 tokens in a single layer-major pass over flash.
+pub const max_macro_tokens: usize = 2048;
+
+pub fn maxMacroTokens() usize {
+    const raw = std.c.getenv("TF_QWEN4_PREFILL_MACRO") orelse return max_macro_tokens;
+    const parsed = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch return max_macro_tokens;
+    return @max(parsed, 16);
+}
+
+pub fn prefetchEnabled() bool {
+    const raw = std.c.getenv("TF_QWEN4_PREFILL_PREFETCH") orelse return true;
+    return !std.mem.eql(u8, std.mem.span(raw), "0");
+}
 
 pub fn enabled() bool {
     const raw = std.c.getenv("TF_QWEN4_PREFILL_LAYER_MAJOR") orelse return true;
@@ -43,9 +55,10 @@ pub fn runEach(e: anytype, slot: anytype, tokens: []const u32, p: *cfg.Problem, 
     _ = try e.slotOf(&slot.state);
     if (tokens.len == 0 or tokens.len > slot.state.layout.capacity - slot.state.pos) return error.Qwen4StateCapacity;
     for (tokens) |token| if (token >= e.c.vocab) return error.TokenOutOfRange;
+    const macro = maxMacroTokens();
     var at: usize = 0;
     while (at < tokens.len) {
-        const end = @min(tokens.len, at + max_macro_tokens);
+        const end = @min(tokens.len, at + macro);
         try runMacro(e, slot, tokens[at..end], end == tokens.len, p);
         if (@TypeOf(each) != @TypeOf(null)) try each.block(tokens[at..end]);
         at = end;
@@ -254,6 +267,13 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
                     }
                 }
             }
+        }
+
+        // Overlap layer i+1 expert flash reads with GPU execution of layer i Pass 2 + layer i+1 Pass 1.
+        // At n >= 128 tokens (top_k=8 across 256 experts), >98% of layer i+1's experts will be routed.
+        // Requiring capacity >= 2 * experts guarantees layer i's leased slots are never touched.
+        if (prefetchEnabled() and i + 1 < geometry.layers.len and n >= 128 and ec.capacity() >= 2 * c.experts) {
+            try ec.forecastLayer(i + 1);
         }
 
         // Pass 2: Routed MoE + shared expert + writeback across all chunks (100% cache hit).

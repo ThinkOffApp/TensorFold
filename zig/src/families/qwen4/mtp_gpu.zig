@@ -250,7 +250,7 @@ pub fn Draft(comptime G: type) type {
         /// The most rows the engine reads between two `took`s: a prefill block (prefill_layer_major.zig), a
         /// prompt window, a decode pair.
         pub fn tapRows(e: *const Engine) usize {
-            return @min(e.o.capacity, @max(@import("prefill_layer_major.zig").max_macro_tokens, @max(e.o.window, 2)));
+            return @min(e.o.capacity, @max(@import("prefill_layer_major.zig").maxMacroTokens(), @max(e.o.window, 2)));
         }
         /// The engine is drained: nothing queued reads the head's buffers.
         pub fn close(d: *Self) void {

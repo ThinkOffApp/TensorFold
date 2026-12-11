@@ -426,6 +426,18 @@ pub fn Cache(comptime B: type) type {
             if (s.every != 0 and s.demands % s.every == 0) s.report("run");
         }
 
+        /// Whole-layer async read-ahead for layer-major prefill: schedules all experts of `layer` onto the
+        /// arena's background read-ahead worker into unleased slots, overlapping flash I/O with GPU execution
+        /// of the current layer's Pass 2 and the next layer's Pass 1.
+        pub fn forecastLayer(s: *Self, layer: usize) !void {
+            const base = layer * keysPerLayer(s.experts);
+            const n = @min(s.experts, s.keys.len);
+            if (n == 0) return;
+            for (0..n) |id| s.keys[id] = base + id;
+            try s.arena.forecast(s.keys[0..n]);
+            s.forecasts += 1;
+        }
+
         /// Post-prefill cache warm-up: releases the last prefill layer's leases (caller has drained the GPU) and
         /// reads ahead `keys` (global expert keys across layers) via the arena's read-ahead worker so the first
         /// decode tokens hit early layers instead of starting cold.
