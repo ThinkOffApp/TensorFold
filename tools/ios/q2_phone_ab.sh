@@ -37,7 +37,7 @@ launch() {
   while true; do
     say "== $name (TF_QWEN4_EXPERT_Q2=$q) start $(date '+%H:%M:%S')"
     xcrun devicectl device process launch --device "$dev" --terminate-existing --console -e "$envj" \
-      "$bundle" -expertCacheMB $cache_mb > "$log" 2>&1 &
+      -- "$bundle" -expertCacheMB $cache_mb > "$log" 2>&1 &
     local pid=$! t=0 stop=""
     while kill -0 $pid 2>/dev/null; do
       sleep 2; t=$((t + 2))
