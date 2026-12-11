@@ -359,8 +359,12 @@ pub fn warmUp() void {
     };
     for (shapes) |s| _ = getOrCompileModel(s[0], s[1], s[2]);
     if (std.c.getenv("TF_WO_ANE_MOE")) |v| if (!std.mem.eql(u8, std.mem.span(v), "0")) {
-        _ = getOrCompileModelBatched(4, 64, 2048, 1024);
-        _ = getOrCompileModelBatched(4, 64, 512, 2048);
+        const m_w: usize = if (std.c.getenv("TF_WO_ANE_MOE_M")) |ptr| blk_w: {
+            const mv = std.fmt.parseInt(usize, std.mem.span(ptr), 10) catch 128;
+            break :blk_w if (mv == 64 or mv == 128) mv else 128;
+        } else 128;
+        _ = getOrCompileModelBatched(4, m_w, 2048, 1024);
+        _ = getOrCompileModelBatched(4, m_w, 512, 2048);
     };
 }
 

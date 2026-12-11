@@ -536,7 +536,13 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
                 const raw_am = std.c.getenv("TF_WO_ANE_MOE") orelse break :blk_am false;
                 break :blk_am !std.mem.eql(u8, std.mem.span(raw_am), "0");
             };
-            const ane_m_tile: usize = 64;
+            const ane_m_tile: usize = if (use_ane_moe) blk_m: {
+                if (std.c.getenv("TF_WO_ANE_MOE_M")) |ptr| {
+                    const v = std.fmt.parseInt(usize, std.mem.span(ptr), 10) catch 64;
+                    if (v == 64 or v == 128) break :blk_m v;
+                }
+                break :blk_m if (n >= 2048) 128 else 64;
+            } else 64;
             const ane_quota: usize = if (use_ane_moe) blk_q: {
                 if (std.c.getenv("TF_WO_ANE_MOE_EXP")) |ptr| {
                     break :blk_q std.fmt.parseInt(usize, std.mem.span(ptr), 10) catch 128;
