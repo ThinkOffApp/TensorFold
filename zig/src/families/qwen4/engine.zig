@@ -264,7 +264,6 @@ pub fn Engine(comptime G: type) type {
         }
         /// The same, with `each.block(tokens)` after every macro block (prefill_layer_major.zig, `runEach`).
         pub fn prefillLayerMajorEach(e: *Self, slot: *Slot, tokens: []const u32, p: *cfg.Problem, each: anytype) !bool {
-            if (slot.state.vision != null) return false;
             const lm = @import("prefill_layer_major.zig");
             if (!lm.canUse(e, slot, tokens.len)) return false;
             try lm.runEach(e, slot, tokens, p, each);

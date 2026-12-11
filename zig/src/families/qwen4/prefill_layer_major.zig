@@ -207,6 +207,25 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
     state.base_valid = true;
     state.phase = .working;
 
+    // Patch multimodal visual embedding spans into all residual streams of h_all.
+    if (state.vision) |v| {
+        const row_bytes = c.hidden * 2;
+        for (v.spans) |sp| {
+            const lo = @max(start_pos, sp.at);
+            const hi = @min(start_pos + n, sp.at + sp.n);
+            if (hi <= lo) continue;
+            var pos = lo;
+            while (pos < hi) : (pos += 1) {
+                const r_idx = pos - start_pos;
+                const vis_off = (sp.row + (pos - sp.at)) * row_bytes;
+                for (0..c.streams) |s_idx| {
+                    const dst_off = h_all.offset + (r_idx * c.streams + s_idx) * row_bytes;
+                    try e.backend.copy(h_all.buffer, dst_off, v.rows, vis_off, row_bytes);
+                }
+            }
+        }
+    }
+
     var ops: @import("gpu_ops.zig").Ops(G) = .{
         .gpu = &e.gpu,
         .model = &e.model,
