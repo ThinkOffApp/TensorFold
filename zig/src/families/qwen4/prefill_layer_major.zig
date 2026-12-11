@@ -568,10 +568,13 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
                 ops.hc_normed = null;
                 const x_s = rowsOf(mix_all, off, len);
                 const y_s = rowsOf(y_all, off, len);
-                const sg = try ops.project(r.shared.gate, x_s);
-                const su = try ops.project(r.shared.up, x_s);
-                const sa = try e.scratch.take(len, sg.width, .bf16);
-                try e.gpu.swiglu(sg, su, sa);
+                const sa = try e.scratch.take(len, @intCast(r.shared.gate.params.n), .bf16);
+                const fused_sh = if (comptime @hasDecl(G, "projectPairSwiglu")) try e.gpu.projectPairSwiglu(r.shared.gate, r.shared.up, x_s, sa) else false;
+                if (!fused_sh) {
+                    const sg = try ops.project(r.shared.gate, x_s);
+                    const su = try ops.project(r.shared.up, x_s);
+                    try e.gpu.swiglu(sg, su, sa);
+                }
                 try e.gpu.project(r.shared.down, sa, y_s);
             }
             if (prof_detail) { try e.gpu.submit(); try e.backend.drain(); ns_p2_sh += @TypeOf(ec.*).now() - t_sh; try e.gpu.begin(); }

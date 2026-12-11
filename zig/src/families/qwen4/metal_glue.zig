@@ -166,6 +166,29 @@ pub const text =
     \\    dst[i] = ushort((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
     \\  }
     \\}
+    \\[[kernel]] void qwen4_f16_to_bf16_strided(
+    \\    const device half* src [[buffer(0)]],
+    \\    device ushort* dst [[buffer(1)]],
+    \\    constant CopyStridedArgs& a [[buffer(2)]],
+    \\    uint2 gid [[thread_position_in_grid]]) {
+    \\  if (gid.x >= a.cols || gid.y >= a.rows) return;
+    \\  const uint bits = as_type<uint>(float(src[size_t(gid.y) * a.cols + gid.x]));
+    \\  dst[size_t(gid.y) * a.dst_stride + a.dst_col + gid.x] = ushort((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+    \\}
+    \\struct F16SwigluArgs { uint rows, n; };
+    \\[[kernel]] void qwen4_f16_swiglu_bf16(
+    \\    const device half* src [[buffer(0)]],
+    \\    device ushort* dst [[buffer(1)]],
+    \\    constant F16SwigluArgs& a [[buffer(2)]],
+    \\    uint2 gid [[thread_position_in_grid]]) {
+    \\  if (gid.x >= a.n || gid.y >= a.rows) return;
+    \\  const size_t base = size_t(gid.y) * (2u * a.n);
+    \\  const float g = float(src[base + gid.x]);
+    \\  const float u = float(src[base + a.n + gid.x]);
+    \\  const float v = (g / (1.0f + metal::precise::exp(-g))) * u;
+    \\  const uint bits = as_type<uint>(v);
+    \\  dst[size_t(gid.y) * a.n + gid.x] = ushort((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+    \\}
     \\struct DequantArgs { uint n, k; };
     \\[[kernel]] void qwen4_dequant_mlx4_f16(
     \\    const device uchar* w [[buffer(0)]],
@@ -218,6 +241,8 @@ pub fn Kernels(comptime metal: type) type {
         copy_strided: ?metal.Pipeline = null,
         bf16_to_f16: ?metal.Pipeline = null,
         f16_to_bf16: ?metal.Pipeline = null,
+        f16_to_bf16_strided: ?metal.Pipeline = null,
+        f16_swiglu_bf16: ?metal.Pipeline = null,
         dequant_mlx4: ?metal.Pipeline = null,
         dequant_mlx8: ?metal.Pipeline = null,
         pub fn load(device: metal.Device) !Self {
@@ -238,6 +263,8 @@ pub fn Kernels(comptime metal: type) type {
             } else |_| {}
             const bf16_to_f16 = metal.Pipeline.init(device, lib, "qwen4_bf16_to_f16", false) catch null;
             const f16_to_bf16 = metal.Pipeline.init(device, lib, "qwen4_f16_to_bf16", false) catch null;
+            const f16_to_bf16_strided = metal.Pipeline.init(device, lib, "qwen4_f16_to_bf16_strided", false) catch null;
+            const f16_swiglu_bf16 = metal.Pipeline.init(device, lib, "qwen4_f16_swiglu_bf16", false) catch null;
             const dequant_mlx4 = metal.Pipeline.init(device, lib, "qwen4_dequant_mlx4_f16", false) catch null;
             const dequant_mlx8 = metal.Pipeline.init(device, lib, "qwen4_dequant_mlx8_f16", false) catch null;
             return .{
@@ -248,6 +275,8 @@ pub fn Kernels(comptime metal: type) type {
                 .copy_strided = copy_strided,
                 .bf16_to_f16 = bf16_to_f16,
                 .f16_to_bf16 = f16_to_bf16,
+                .f16_to_bf16_strided = f16_to_bf16_strided,
+                .f16_swiglu_bf16 = f16_swiglu_bf16,
                 .dequant_mlx4 = dequant_mlx4,
                 .dequant_mlx8 = dequant_mlx8,
             };
@@ -255,6 +284,8 @@ pub fn Kernels(comptime metal: type) type {
         pub fn deinit(k: *Self) void {
             if (k.dequant_mlx8) |p| p.deinit();
             if (k.dequant_mlx4) |p| p.deinit();
+            if (k.f16_swiglu_bf16) |p| p.deinit();
+            if (k.f16_to_bf16_strided) |p| p.deinit();
             if (k.f16_to_bf16) |p| p.deinit();
             if (k.bf16_to_f16) |p| p.deinit();
             if (k.copy_strided) |p| p.deinit();
@@ -351,6 +382,29 @@ pub fn Kernels(comptime metal: type) type {
             e.setBuffer(dst, dst_off, 1);
             e.setBytes(std.mem.asBytes(&n), 2);
             e.dispatchThreads(metal.Size.of(count, 1, 1), metal.Size.of(256, 1, 1));
+            e.barrier();
+            return true;
+        }
+        pub fn encodeF16ToBf16Strided(k: *const Self, e: metal.ComputeEncoder, src: metal.Buffer, src_off: usize, dst: metal.Buffer, dst_off: usize, rows: usize, cols: usize, dst_stride: usize, dst_col: usize) bool {
+            const pipe = k.f16_to_bf16_strided orelse return false;
+            const args: CopyStridedArgs = .{ .rows = @intCast(rows), .cols = @intCast(cols), .dst_stride = @intCast(dst_stride), .dst_col = @intCast(dst_col) };
+            e.setPipeline(pipe);
+            e.setBuffer(src, src_off, 0);
+            e.setBuffer(dst, dst_off, 1);
+            e.setBytes(std.mem.asBytes(&args), 2);
+            e.dispatchThreads(metal.Size.of(cols, rows, 1), metal.Size.of(64, 4, 1));
+            e.barrier();
+            return true;
+        }
+        pub fn encodeF16SwigluBf16(k: *const Self, e: metal.ComputeEncoder, src: metal.Buffer, src_off: usize, dst: metal.Buffer, dst_off: usize, rows: usize, n: usize) bool {
+            const pipe = k.f16_swiglu_bf16 orelse return false;
+            const SwigluArgs = extern struct { rows: u32, n: u32 };
+            const args: SwigluArgs = .{ .rows = @intCast(rows), .n = @intCast(n) };
+            e.setPipeline(pipe);
+            e.setBuffer(src, src_off, 0);
+            e.setBuffer(dst, dst_off, 1);
+            e.setBytes(std.mem.asBytes(&args), 2);
+            e.dispatchThreads(metal.Size.of(n, rows, 1), metal.Size.of(@min(n, 64), 4, 1));
             e.barrier();
             return true;
         }

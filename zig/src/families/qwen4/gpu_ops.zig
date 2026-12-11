@@ -295,7 +295,16 @@ pub fn Ops(comptime G: type) type {
                 }
                 return out;
             }
-            for (matrices) |m| {
+            var mi: usize = 0;
+            while (mi < matrices.len) {
+                if (comptime @hasDecl(G, "projectPairStrided")) {
+                    if (mi + 1 < matrices.len and try o.gpu.projectPairStrided(matrices[mi], matrices[mi + 1], x, out, col)) {
+                        col += @as(usize, @intCast(matrices[mi].params.n)) + @as(usize, @intCast(matrices[mi + 1].params.n));
+                        mi += 2;
+                        continue;
+                    }
+                }
+                const m = matrices[mi];
                 const y = try o.project(m, x);
                 const used_compute = if (comptime @hasDecl(G, "copyStridedBf16")) try o.gpu.copyStridedBf16(y, out, col) else false;
                 if (!used_compute) {
@@ -303,6 +312,7 @@ pub fn Ops(comptime G: type) type {
                 }
                 col += y.width;
                 try o.scratch.rewind(mark);
+                mi += 1;
             }
             return out;
         }

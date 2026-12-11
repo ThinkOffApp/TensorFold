@@ -105,6 +105,9 @@ pub fn Gpu(comptime M: type) type {
             }
             if (tg32.bits() != 0) out.narrow = try Tg32.load(a, b.device) else if (std.c.getenv("TF_QWEN4_GPU_BW_STATE") != null) out.narrow = Tg32.load(a, b.device) catch null;
             if (comptime staged) @import("gpu_bw_state.zig").run(M, b.device, out.projection.?.mlx8_wide, if (out.narrow) |k| k.mlx8 else null, if (out.experts) |*k| k else null);
+            if (comptime @hasDecl(M, "ane_matmul")) {
+                if (std.c.getenv("TF_WO_ANE_GEMM")) |v| if (!std.mem.eql(u8, std.mem.span(v), "0")) M.ane_matmul.warmUp();
+            }
             return out;
         }
         fn drop(g: *Self) void {
@@ -219,6 +222,67 @@ pub fn Gpu(comptime M: type) type {
                 if (try k.project(try g.encoder(), p, try view(Tg32.View, x), raw(Tg32.View, w.weight), raw(Tg32.View, w.scales), raw(Tg32.View, w.biases), try view(Tg32.View, y), g.decode_rows == 2)) return;
             };
             try g.projection.?.encode(try g.encoder(), p, try view(Projection.View, x), raw(Projection.View, w.weight), raw(Projection.View, w.scales), raw(Projection.View, w.biases), try view(Projection.View, y));
+        }
+        /// Fused two-matrix ANE projection sharing x, writing [x.rows, n0+n1] directly into dst[:, dst_col..].
+        pub fn projectPairStrided(g: *Self, w0: Model.Matrix, w1: Model.Matrix, x: Tensor, dst: Tensor, dst_col: usize) !bool {
+            if (comptime !@hasDecl(M, "ane_matmul")) return false;
+            const raw_a = std.c.getenv("TF_WO_ANE_GEMM") orelse return false;
+            if (std.mem.eql(u8, std.mem.span(raw_a), "0")) return false;
+            if (g.moe == null or x.rows < 256) return false;
+            const p0 = w0.params;
+            const p1 = w1.params;
+            if (p0.k != p1.k or (p0.format != .mlx4 and p0.format != .mlx8) or (p1.format != .mlx4 and p1.format != .mlx8)) return false;
+            if (p0.group != 64 or p1.group != 64 or p0.scale_kind != .bf16 or p1.scale_kind != .bf16 or @rem(p0.k, 64) != 0) return false;
+            const m_u: usize = x.rows;
+            const k_u: usize = @intCast(p0.k);
+            const n0_u: usize = @intCast(p0.n);
+            const n1_u: usize = @intCast(p1.n);
+            const n_tot = n0_u + n1_u;
+            if (n_tot > 16384 or n_tot * k_u < 1024 * 1024) return false;
+            const m_pad = M.ane_matmul.bucketM(m_u) orelse return false;
+            const prep = M.ane_matmul.prepare(g.backend.device, m_pad, n_tot, k_u) orelse return false;
+            const moe = &g.moe.?;
+            const enc1 = try g.encoder();
+            if (!moe.encodeBf16ToF16(enc1, x.buffer, x.offset, prep.x_buf, 0, m_u * k_u)) return false;
+            if (!moe.encodeDequantToF16(enc1, p0.format == .mlx4, w0.weight, w0.scales, w0.biases, prep.w_buf, 0, n0_u, k_u)) return false;
+            if (!moe.encodeDequantToF16(enc1, p1.format == .mlx4, w1.weight, w1.scales, w1.biases, prep.w_buf, n0_u * k_u * 2, n1_u, k_u)) return false;
+            try g.submit();
+            try g.backend.drain();
+            const ok = M.ane_matmul.execute(prep);
+            try g.begin();
+            if (!ok) return false;
+            const enc2 = try g.encoder();
+            return moe.encodeF16ToBf16Strided(enc2, prep.y_buf, 0, dst.buffer, dst.offset, m_u, n_tot, dst.width, dst_col);
+        }
+        /// Fused gate+up ANE projection + SwiGLU directly into bf16 act [x.rows, n].
+        pub fn projectPairSwiglu(g: *Self, gate: Model.Matrix, up: Model.Matrix, x: Tensor, act: Tensor) !bool {
+            if (comptime !@hasDecl(M, "ane_matmul")) return false;
+            const raw_a = std.c.getenv("TF_WO_ANE_GEMM") orelse return false;
+            if (std.mem.eql(u8, std.mem.span(raw_a), "0")) return false;
+            if (g.moe == null or x.rows < 256) return false;
+            const p0 = gate.params;
+            const p1 = up.params;
+            if (p0.k != p1.k or p0.n != p1.n or (p0.format != .mlx4 and p0.format != .mlx8) or (p1.format != .mlx4 and p1.format != .mlx8)) return false;
+            if (p0.group != 64 or p1.group != 64 or p0.scale_kind != .bf16 or p1.scale_kind != .bf16 or @rem(p0.k, 64) != 0) return false;
+            const m_u: usize = x.rows;
+            const k_u: usize = @intCast(p0.k);
+            const n_u: usize = @intCast(p0.n);
+            const n_tot = 2 * n_u;
+            if (n_tot > 16384 or n_tot * k_u < 1024 * 1024) return false;
+            const m_pad = M.ane_matmul.bucketM(m_u) orelse return false;
+            const prep = M.ane_matmul.prepare(g.backend.device, m_pad, n_tot, k_u) orelse return false;
+            const moe = &g.moe.?;
+            const enc1 = try g.encoder();
+            if (!moe.encodeBf16ToF16(enc1, x.buffer, x.offset, prep.x_buf, 0, m_u * k_u)) return false;
+            if (!moe.encodeDequantToF16(enc1, p0.format == .mlx4, gate.weight, gate.scales, gate.biases, prep.w_buf, 0, n_u, k_u)) return false;
+            if (!moe.encodeDequantToF16(enc1, p1.format == .mlx4, up.weight, up.scales, up.biases, prep.w_buf, n_u * k_u * 2, n_u, k_u)) return false;
+            try g.submit();
+            try g.backend.drain();
+            const ok = M.ane_matmul.execute(prep);
+            try g.begin();
+            if (!ok) return false;
+            const enc2 = try g.encoder();
+            return moe.encodeF16SwigluBf16(enc2, prep.y_buf, 0, act.buffer, act.offset, m_u, n_u);
         }
         pub fn hcNorm(g: *Self, n: Model.Norm, x: Tensor, sums: Tensor, y: Tensor, eps: f32) !void {
             if (!n.prepared) return error.Qwen4NormNotPrepared;

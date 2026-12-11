@@ -340,6 +340,21 @@ pub const Prepared = struct {
     model: objc.Id,
 };
 
+/// Pre-compile standard Qwen4 ANE matmul shapes at model load so Turn 1 prefill pays zero compile latency.
+pub fn warmUp() void {
+    if (!ensureLoaded()) return;
+    const shapes = [_][3]usize{
+        .{ 1024, 2048, 12288 }, // gdn qkv+z, qsa q
+        .{ 1024, 4096, 2048 },  // gdn out
+        .{ 1024, 6144, 2048 },  // qsa out
+        .{ 1024, 8192, 256 },   // hc down
+        .{ 1024, 256, 8192 },   // hc up
+        .{ 1024, 2048, 1024 },  // shared gate+up
+        .{ 1024, 512, 2048 },   // shared down
+    };
+    for (shapes) |s| _ = getOrCompileModel(s[0], s[1], s[2]);
+}
+
 /// Prepare zero-copy IOSurface-backed Metal buffers + compiled ANE model for Y [m_pad, n] = X [m_pad, k] @ W [n, k]^T.
 pub fn prepare(device: Device, m_pad: usize, n: usize, k: usize) ?Prepared {
     if (!ensureLoaded()) return null;
