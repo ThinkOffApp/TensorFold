@@ -24,7 +24,7 @@ pub fn Kernels(comptime metal: type) type {
         pub const names = generation.names;
         device: metal.Device,
         geometry: qsa.Geometry,
-        pipes: [6]metal.Pipeline = undefined,
+        pipes: [7]metal.Pipeline = undefined,
         mrope_pipes: [2]metal.Pipeline = undefined,
         count: usize = 0,
         mrope_count: usize = 0,
@@ -102,14 +102,13 @@ pub fn Kernels(comptime metal: type) type {
             e.setBytes(std.mem.asBytes(&p.eps), 5);
             e.dispatchGroups(metal.Size.of(1, g.heads + g.kv + g.index_heads, p.rows), metal.Size.of(256, 1, 1));
             e.barrier();
-            const kv_row = g.kv * 256 * 2;
-            try session.copy(v[8].buffer, v[8].offset + p.start * kv_row, v[7].buffer, v[7].offset, p.rows * kv_row);
-            for (0..p.rows) |r| {
-                const pack_row = v[0].offset + r * g.projectionWidth() * 2;
-                try session.copy(v[9].buffer, v[9].offset + (p.start + r) * kv_row, v[0].buffer, pack_row + (2 * g.heads + g.kv) * 256 * 2, kv_row);
-                try session.copy(v[11].buffer, v[11].offset + (p.start + r) * g.index_dim * 2, v[0].buffer, pack_row + (2 * (g.heads + g.kv) * 256 + g.index_heads * g.index_dim) * 2, g.index_dim * 2);
-            }
-            e = try session.encoder();
+            const KvCopyArgs = extern struct { rows: u32, start: u32 };
+            const kv_args: KvCopyArgs = .{ .rows = @intCast(p.rows), .start = @intCast(p.start) };
+            e.setPipeline(k.pipes[6]);
+            bind(e, &.{ v[0], v[7], v[8], v[9], v[11] }, &.{ 0, 1, 2, 3, 4 });
+            e.setBytes(std.mem.asBytes(&kv_args), 5);
+            e.dispatchGroups(metal.Size.of(p.rows, 1, 1), metal.Size.of(256, 1, 1));
+            e.barrier();
             if (plan.pool_count > 0) {
                 const first: i32 = @intCast(plan.first_pool);
                 if (mrope) |mr| {

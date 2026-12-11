@@ -527,8 +527,8 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
             for (0..c.experts) |eid| {
                 const cnt: usize = exp_counts[eid];
                 var p_off: usize = 0;
-                while (p_off < cnt) : (p_off += 16) {
-                    const take = @min(16, cnt - p_off);
+                while (p_off < cnt) : (p_off += 32) {
+                    const take = @min(32, cnt - p_off);
                     var tile: ExpertTile = .{ .eid = @intCast(eid), .count = @intCast(take), .row = @splat(0), .out_idx = @splat(0) };
                     for (0..take) |t_i| {
                         tile.row[t_i] = sorted_rows[base_pair + p_off + t_i];
@@ -545,8 +545,8 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
             try e.gpu.moeExpertsGateUpActSg(pools, mix_all, buf, tiles_offset, n_tiles, act_all);
             try e.gpu.moeExpertsDownSg(pools, act_all, buf, tiles_offset, n_tiles, ys_all);
 
-            // 3. Shared expert in 64-token chunks (hits tf_wo_mlx8_gemm_sg) into y_all.
-            const sh_chunk: usize = 64;
+            // 3. Shared expert in 256-token chunks (hits tf_wo_mlx8_gemm_sg64) into y_all.
+            const sh_chunk: usize = 256;
             off = 0;
             while (off < n) : (off += sh_chunk) {
                 const len = @min(sh_chunk, n - off);

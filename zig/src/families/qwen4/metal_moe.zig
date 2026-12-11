@@ -63,8 +63,8 @@ pub const CombineArgs = extern struct {
 pub const ExpertTile = extern struct {
     eid: u32,
     count: u32,
-    row: [16]u32,
-    out_idx: [16]u32,
+    row: [32]u32,
+    out_idx: [32]u32,
 };
 
 pub const GateUpSgArgs = extern struct {
@@ -152,12 +152,12 @@ pub fn Kernels(comptime metal: type) type {
             errdefer experts_grouped.deinit();
             var experts_gate_up_sg: ?metal.Pipeline = null;
             if (metal.Pipeline.init(device, lib, "qwen4_nvfp4_experts_gate_up_swiglu_sg", false)) |p| {
-                if (p.maxThreads() >= 128 and p.simdWidth() == 32) experts_gate_up_sg = p else p.deinit();
+                if (p.maxThreads() >= 256 and p.simdWidth() == 32) experts_gate_up_sg = p else p.deinit();
             } else |_| {}
             errdefer if (experts_gate_up_sg) |p| p.deinit();
             var experts_down_sg: ?metal.Pipeline = null;
             if (metal.Pipeline.init(device, lib, "qwen4_nvfp4_experts_down_sg", false)) |p| {
-                if (p.maxThreads() >= 128 and p.simdWidth() == 32) experts_down_sg = p else p.deinit();
+                if (p.maxThreads() >= 256 and p.simdWidth() == 32) experts_down_sg = p else p.deinit();
             } else |_| {}
             errdefer if (experts_down_sg) |p| p.deinit();
             const group_buf = try device.buffer(group_buf_bytes, metal.ResourceOptions.private);
@@ -237,7 +237,7 @@ pub fn Kernels(comptime metal: type) type {
             e.setBuffer(slot_map.buffer, slot_map.offset, 8);
             e.setBuffer(act.buffer, act.offset, 9);
             e.setBytes(std.mem.asBytes(&args), 10);
-            e.dispatchGroups(metal.Size.of(@intCast(@divTrunc(args.n + 63, 64)), @intCast(args.n_tiles), 1), metal.Size.of(128, 1, 1));
+            e.dispatchGroups(metal.Size.of(@intCast(@divTrunc(args.n + 63, 64)), @intCast(args.n_tiles), 1), metal.Size.of(256, 1, 1));
             e.barrier();
         }
 
@@ -264,7 +264,7 @@ pub fn Kernels(comptime metal: type) type {
             e.setBuffer(slot_map.buffer, slot_map.offset, 5);
             e.setBuffer(ys.buffer, ys.offset, 6);
             e.setBytes(std.mem.asBytes(&args), 7);
-            e.dispatchGroups(metal.Size.of(@intCast(@divTrunc(args.n + 63, 64)), @intCast(args.n_tiles), 1), metal.Size.of(128, 1, 1));
+            e.dispatchGroups(metal.Size.of(@intCast(@divTrunc(args.n + 63, 64)), @intCast(args.n_tiles), 1), metal.Size.of(256, 1, 1));
             e.barrier();
         }
 

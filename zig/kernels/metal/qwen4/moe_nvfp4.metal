@@ -605,8 +605,8 @@ struct Qwen4CombineArgs {
 struct Qwen4ExpertTile {
     uint eid;
     uint count;
-    uint row[16];
-    uint out_idx[16];
+    uint row[32];
+    uint out_idx[32];
 };
 
 struct Qwen4Nvfp4GateUpSgArgs {
@@ -637,10 +637,9 @@ struct Qwen4Nvfp4DownSgArgs {
     float pad1;
 };
 
-// Fused gate + up + SwiGLU across up to 16 tokens sharing one expert (BM=16, BN=64, BK=32, 4 simdgroups).
-// Reads input rows ONCE, dequantizes NVFP4 gate and up tiles into threadgroup half memory, accumulates in FP32
-// simdgroup_float8x8, computes silu(gate) * up in FP32, and writes act[out_idx[r], col] as BF16.
-[[max_total_threads_per_threadgroup(128)]] [[kernel]] void qwen4_nvfp4_experts_gate_up_swiglu_sg(
+// Fused gate + up + SwiGLU across up to 32 tokens sharing one expert (BM=32, BN=64, BK=32, 8 simdgroups).
+// Zero-spill: 256 threads (2x4 grid of 16x16), each simdgroup holds 8 accumulators (4 gate + 4 up), 12.5 KB TG.
+[[max_total_threads_per_threadgroup(256)]] [[kernel]] void qwen4_nvfp4_experts_gate_up_swiglu_sg(
     device const ushort* x [[buffer(0)]],
     device const uchar* wg [[buffer(1)]],
     device const uchar* sg_buf [[buffer(2)]],
@@ -683,9 +682,14 @@ struct Qwen4Nvfp4DownSgArgs {
     const device uchar* es_u = su_buf + ulong(pslot) * p.su_stride;
     const float u_scale = p.use_gs_buf ? gsu[pslot] : p.gs_u;
 
-    threadgroup half As[16][40];
-    threadgroup half Bs[32][72];
-    threadgroup float Cs[16][64];
+    threadgroup union {
+        struct {
+            half As[32][40];
+            half Bg[64][40];
+            half Bu[64][40];
+        } ab;
+        float Cs[32][64];
+    } tg;
 
     simdgroup_float8x8 g00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 g01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -697,120 +701,99 @@ struct Qwen4Nvfp4DownSgArgs {
     simdgroup_float8x8 u10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 u11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-    const int a_row = int(lid >> 3);      // 0..15
+    const int a_row = int(lid >> 3);      // 0..31
     const int a_col = int(lid & 7u) * 4;  // 0, 4, ..., 28
     const bool a_valid = a_row < count;
     const ulong x_base = a_valid ? ulong(tile.row[a_row]) * ulong(K) : 0ul;
 
-    const int b_n  = int(lid & 63u);      // 0..63
-    const int b_kh = int(lid >> 6) * 16;  // 0 or 16 (exact 16-elem NVFP4 scale block!)
+    const int b_n = int(lid >> 2);        // 0..63 (4 consecutive lanes read 16 contiguous bytes!)
+    const int b_k = int(lid & 3u) * 8;    // 0, 8, 16, 24 (4 bytes = 8 nibbles per thread)
     const int col_b = col0 + b_n;
     const bool col_valid = col_b < N;
     const ulong w_col_off = ulong(col_b) * ulong(K >> 1);
     const ulong s_col_off = ulong(col_b) * ulong(K >> 4);
-    const int n_off = sg * 16;
+    const int sg_m = (sg >> 2) * 16;      // 0 or 16
+    const int n_off = (sg & 3) * 16;      // 0, 16, 32, 48
 
     for (int k0 = 0; k0 < K; k0 += 32) {
-        // 1. Load A tile [16, 32] ONCE for both gate and up.
         if (a_valid) {
             const device ushort* xp = x + x_base + ulong(k0 + a_col);
-            As[a_row][a_col + 0] = half(tf_wo_bf(xp[0]));
-            As[a_row][a_col + 1] = half(tf_wo_bf(xp[1]));
-            As[a_row][a_col + 2] = half(tf_wo_bf(xp[2]));
-            As[a_row][a_col + 3] = half(tf_wo_bf(xp[3]));
+            tg.ab.As[a_row][a_col + 0] = half(tf_wo_bf(xp[0]));
+            tg.ab.As[a_row][a_col + 1] = half(tf_wo_bf(xp[1]));
+            tg.ab.As[a_row][a_col + 2] = half(tf_wo_bf(xp[2]));
+            tg.ab.As[a_row][a_col + 3] = half(tf_wo_bf(xp[3]));
         } else {
-            As[a_row][a_col + 0] = half(0.0f);
-            As[a_row][a_col + 1] = half(0.0f);
-            As[a_row][a_col + 2] = half(0.0f);
-            As[a_row][a_col + 3] = half(0.0f);
+            tg.ab.As[a_row][a_col + 0] = half(0.0f);
+            tg.ab.As[a_row][a_col + 1] = half(0.0f);
+            tg.ab.As[a_row][a_col + 2] = half(0.0f);
+            tg.ab.As[a_row][a_col + 3] = half(0.0f);
         }
 
-        // 2. Load & dequantize Gate B tile [32, 64] (8 bytes = 16 nibbles per thread, 1 FP8 scale).
         if (col_valid) {
-            const int kb = k0 + b_kh;
-            const float sc = tf_fast_fp8(es_g[s_col_off + ulong(kb >> 4)]) * g_scale;
-            const device uchar* wp = ew_g + w_col_off + ulong(kb >> 1);
+            const int kb = k0 + b_k;
+            const float scg = tf_fast_fp8(es_g[s_col_off + ulong(kb >> 4)]) * g_scale;
+            const device uchar* wpg = ew_g + w_col_off + ulong(kb >> 1);
+            const float scu = tf_fast_fp8(es_u[s_col_off + ulong(kb >> 4)]) * u_scale;
+            const device uchar* wpu = ew_u + w_col_off + ulong(kb >> 1);
             #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const uchar byte = wp[j];
-                Bs[b_kh + j * 2 + 0][b_n] = half(TF_FP4_LUT[byte & 15u] * sc);
-                Bs[b_kh + j * 2 + 1][b_n] = half(TF_FP4_LUT[byte >> 4] * sc);
+            for (int j = 0; j < 4; ++j) {
+                const uchar bg = wpg[j];
+                tg.ab.Bg[b_n][b_k + j * 2 + 0] = half(TF_FP4_LUT[bg & 15u] * scg);
+                tg.ab.Bg[b_n][b_k + j * 2 + 1] = half(TF_FP4_LUT[bg >> 4] * scg);
+                const uchar bu = wpu[j];
+                tg.ab.Bu[b_n][b_k + j * 2 + 0] = half(TF_FP4_LUT[bu & 15u] * scu);
+                tg.ab.Bu[b_n][b_k + j * 2 + 1] = half(TF_FP4_LUT[bu >> 4] * scu);
             }
         } else {
             #pragma unroll
-            for (int j = 0; j < 16; ++j) Bs[b_kh + j][b_n] = half(0.0f);
+            for (int j = 0; j < 8; ++j) {
+                tg.ab.Bg[b_n][b_k + j] = half(0.0f);
+                tg.ab.Bu[b_n][b_k + j] = half(0.0f);
+            }
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma unroll
         for (int ks = 0; ks < 32; ks += 8) {
-            simdgroup_half8x8 a0, a1, b0, b1;
-            simdgroup_load(a0, &As[0][ks], 40);
-            simdgroup_load(a1, &As[8][ks], 40);
-            simdgroup_load(b0, &Bs[ks][n_off + 0], 72);
-            simdgroup_load(b1, &Bs[ks][n_off + 8], 72);
-            simdgroup_multiply_accumulate(g00, a0, b0, g00);
-            simdgroup_multiply_accumulate(g01, a0, b1, g01);
-            simdgroup_multiply_accumulate(g10, a1, b0, g10);
-            simdgroup_multiply_accumulate(g11, a1, b1, g11);
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // 3. Load & dequantize Up B tile [32, 64] into the same Bs buffer.
-        if (col_valid) {
-            const int kb = k0 + b_kh;
-            const float sc = tf_fast_fp8(es_u[s_col_off + ulong(kb >> 4)]) * u_scale;
-            const device uchar* wp = ew_u + w_col_off + ulong(kb >> 1);
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const uchar byte = wp[j];
-                Bs[b_kh + j * 2 + 0][b_n] = half(TF_FP4_LUT[byte & 15u] * sc);
-                Bs[b_kh + j * 2 + 1][b_n] = half(TF_FP4_LUT[byte >> 4] * sc);
-            }
-        } else {
-            #pragma unroll
-            for (int j = 0; j < 16; ++j) Bs[b_kh + j][b_n] = half(0.0f);
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        #pragma unroll
-        for (int ks = 0; ks < 32; ks += 8) {
-            simdgroup_half8x8 a0, a1, b0, b1;
-            simdgroup_load(a0, &As[0][ks], 40);
-            simdgroup_load(a1, &As[8][ks], 40);
-            simdgroup_load(b0, &Bs[ks][n_off + 0], 72);
-            simdgroup_load(b1, &Bs[ks][n_off + 8], 72);
-            simdgroup_multiply_accumulate(u00, a0, b0, u00);
-            simdgroup_multiply_accumulate(u01, a0, b1, u01);
-            simdgroup_multiply_accumulate(u10, a1, b0, u10);
-            simdgroup_multiply_accumulate(u11, a1, b1, u11);
+            simdgroup_half8x8 a0, a1, bg0, bg1, bu0, bu1;
+            simdgroup_load(a0, &tg.ab.As[sg_m + 0][ks], 40);
+            simdgroup_load(a1, &tg.ab.As[sg_m + 8][ks], 40);
+            simdgroup_load(bg0, &tg.ab.Bg[n_off + 0][ks], 40, ulong2(0, 0), true);
+            simdgroup_load(bg1, &tg.ab.Bg[n_off + 8][ks], 40, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(g00, a0, bg0, g00);
+            simdgroup_multiply_accumulate(g01, a0, bg1, g01);
+            simdgroup_multiply_accumulate(g10, a1, bg0, g10);
+            simdgroup_multiply_accumulate(g11, a1, bg1, g11);
+            simdgroup_load(bu0, &tg.ab.Bu[n_off + 0][ks], 40, ulong2(0, 0), true);
+            simdgroup_load(bu1, &tg.ab.Bu[n_off + 8][ks], 40, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(u00, a0, bu0, u00);
+            simdgroup_multiply_accumulate(u01, a0, bu1, u01);
+            simdgroup_multiply_accumulate(u10, a1, bu0, u10);
+            simdgroup_multiply_accumulate(u11, a1, bu1, u11);
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Store Gate to Cs, grab into registers, then store Up to Cs and fuse SwiGLU.
     const int out_row = int(lid >> 3);
     const int out_col = int(lid & 7u) * 8;
 
-    simdgroup_store(g00, &Cs[0][n_off + 0], 64);
-    simdgroup_store(g01, &Cs[0][n_off + 8], 64);
-    simdgroup_store(g10, &Cs[8][n_off + 0], 64);
-    simdgroup_store(g11, &Cs[8][n_off + 8], 64);
+    simdgroup_store(g00, &tg.Cs[sg_m + 0][n_off + 0], 64);
+    simdgroup_store(g01, &tg.Cs[sg_m + 0][n_off + 8], 64);
+    simdgroup_store(g10, &tg.Cs[sg_m + 8][n_off + 0], 64);
+    simdgroup_store(g11, &tg.Cs[sg_m + 8][n_off + 8], 64);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float gv[8];
     #pragma unroll
-    for (int j = 0; j < 8; ++j) gv[j] = Cs[out_row][out_col + j];
+    for (int j = 0; j < 8; ++j) gv[j] = tg.Cs[out_row][out_col + j];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    simdgroup_store(u00, &Cs[0][n_off + 0], 64);
-    simdgroup_store(u01, &Cs[0][n_off + 8], 64);
-    simdgroup_store(u10, &Cs[8][n_off + 0], 64);
-    simdgroup_store(u11, &Cs[8][n_off + 8], 64);
+    simdgroup_store(u00, &tg.Cs[sg_m + 0][n_off + 0], 64);
+    simdgroup_store(u01, &tg.Cs[sg_m + 0][n_off + 8], 64);
+    simdgroup_store(u10, &tg.Cs[sg_m + 8][n_off + 0], 64);
+    simdgroup_store(u11, &tg.Cs[sg_m + 8][n_off + 8], 64);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (out_row < count) {
@@ -819,7 +802,7 @@ struct Qwen4Nvfp4DownSgArgs {
         for (int j = 0; j < 8; ++j) {
             if (col0 + out_col + j < N) {
                 const float g = tf_wo_bf(tf_wo_round(gv[j]));
-                const float u = tf_wo_bf(tf_wo_round(Cs[out_row][out_col + j]));
+                const float u = tf_wo_bf(tf_wo_round(tg.Cs[out_row][out_col + j]));
                 const float silu = g / (1.0f + precise::exp(-g));
                 dst[j] = tf_wo_round(silu * u);
             }
@@ -827,8 +810,8 @@ struct Qwen4Nvfp4DownSgArgs {
     }
 }
 
-// Grouped NVFP4 down projection across up to 16 tokens sharing one expert (BM=16, BN=64, BK=32, 4 simdgroups).
-[[max_total_threads_per_threadgroup(128)]] [[kernel]] void qwen4_nvfp4_experts_down_sg(
+// Grouped NVFP4 down projection across up to 32 tokens sharing one expert (BM=32, BN=64, BK=32, 8 simdgroups).
+[[max_total_threads_per_threadgroup(256)]] [[kernel]] void qwen4_nvfp4_experts_down_sg(
     device const ushort* act [[buffer(0)]],
     device const uchar* w [[buffer(1)]],
     device const uchar* s [[buffer(2)]],
@@ -864,9 +847,13 @@ struct Qwen4Nvfp4DownSgArgs {
     const device uchar* es = s + ulong(pslot) * p.s_stride;
     const float gs = p.use_gs_buf ? global_scales[pslot] : p.gs;
 
-    threadgroup half As[16][40];
-    threadgroup half Bs[32][72];
-    threadgroup float Cs[16][64];
+    threadgroup union {
+        struct {
+            half As[32][40];
+            half Bs[64][40];
+        } ab;
+        float Cs[32][64];
+    } tg;
 
     simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -878,41 +865,42 @@ struct Qwen4Nvfp4DownSgArgs {
     const bool a_valid = a_row < count;
     const ulong x_base = a_valid ? ulong(tile.out_idx[a_row]) * ulong(K) : 0ul;
 
-    const int b_n  = int(lid & 63u);
-    const int b_kh = int(lid >> 6) * 16;
+    const int b_n = int(lid >> 2);
+    const int b_k = int(lid & 3u) * 8;
     const int col_b = col0 + b_n;
     const bool col_valid = col_b < N;
     const ulong w_col_off = ulong(col_b) * ulong(K >> 1);
     const ulong s_col_off = ulong(col_b) * ulong(K >> 4);
-    const int n_off = sg * 16;
+    const int sg_m = (sg >> 2) * 16;
+    const int n_off = (sg & 3) * 16;
 
     for (int k0 = 0; k0 < K; k0 += 32) {
         if (a_valid) {
             const device ushort* xp = act + x_base + ulong(k0 + a_col);
-            As[a_row][a_col + 0] = half(tf_wo_bf(xp[0]));
-            As[a_row][a_col + 1] = half(tf_wo_bf(xp[1]));
-            As[a_row][a_col + 2] = half(tf_wo_bf(xp[2]));
-            As[a_row][a_col + 3] = half(tf_wo_bf(xp[3]));
+            tg.ab.As[a_row][a_col + 0] = half(tf_wo_bf(xp[0]));
+            tg.ab.As[a_row][a_col + 1] = half(tf_wo_bf(xp[1]));
+            tg.ab.As[a_row][a_col + 2] = half(tf_wo_bf(xp[2]));
+            tg.ab.As[a_row][a_col + 3] = half(tf_wo_bf(xp[3]));
         } else {
-            As[a_row][a_col + 0] = half(0.0f);
-            As[a_row][a_col + 1] = half(0.0f);
-            As[a_row][a_col + 2] = half(0.0f);
-            As[a_row][a_col + 3] = half(0.0f);
+            tg.ab.As[a_row][a_col + 0] = half(0.0f);
+            tg.ab.As[a_row][a_col + 1] = half(0.0f);
+            tg.ab.As[a_row][a_col + 2] = half(0.0f);
+            tg.ab.As[a_row][a_col + 3] = half(0.0f);
         }
 
         if (col_valid) {
-            const int kb = k0 + b_kh;
+            const int kb = k0 + b_k;
             const float sc = tf_fast_fp8(es[s_col_off + ulong(kb >> 4)]) * gs;
             const device uchar* wp = ew + w_col_off + ulong(kb >> 1);
             #pragma unroll
-            for (int j = 0; j < 8; ++j) {
+            for (int j = 0; j < 4; ++j) {
                 const uchar byte = wp[j];
-                Bs[b_kh + j * 2 + 0][b_n] = half(TF_FP4_LUT[byte & 15u] * sc);
-                Bs[b_kh + j * 2 + 1][b_n] = half(TF_FP4_LUT[byte >> 4] * sc);
+                tg.ab.Bs[b_n][b_k + j * 2 + 0] = half(TF_FP4_LUT[byte & 15u] * sc);
+                tg.ab.Bs[b_n][b_k + j * 2 + 1] = half(TF_FP4_LUT[byte >> 4] * sc);
             }
         } else {
             #pragma unroll
-            for (int j = 0; j < 16; ++j) Bs[b_kh + j][b_n] = half(0.0f);
+            for (int j = 0; j < 8; ++j) tg.ab.Bs[b_n][b_k + j] = half(0.0f);
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -920,10 +908,10 @@ struct Qwen4Nvfp4DownSgArgs {
         #pragma unroll
         for (int ks = 0; ks < 32; ks += 8) {
             simdgroup_half8x8 a0, a1, b0, b1;
-            simdgroup_load(a0, &As[0][ks], 40);
-            simdgroup_load(a1, &As[8][ks], 40);
-            simdgroup_load(b0, &Bs[ks][n_off + 0], 72);
-            simdgroup_load(b1, &Bs[ks][n_off + 8], 72);
+            simdgroup_load(a0, &tg.ab.As[sg_m + 0][ks], 40);
+            simdgroup_load(a1, &tg.ab.As[sg_m + 8][ks], 40);
+            simdgroup_load(b0, &tg.ab.Bs[n_off + 0][ks], 40, ulong2(0, 0), true);
+            simdgroup_load(b1, &tg.ab.Bs[n_off + 8][ks], 40, ulong2(0, 0), true);
             simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
             simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
             simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
@@ -933,10 +921,10 @@ struct Qwen4Nvfp4DownSgArgs {
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    simdgroup_store(acc00, &Cs[0][n_off + 0], 64);
-    simdgroup_store(acc01, &Cs[0][n_off + 8], 64);
-    simdgroup_store(acc10, &Cs[8][n_off + 0], 64);
-    simdgroup_store(acc11, &Cs[8][n_off + 8], 64);
+    simdgroup_store(acc00, &tg.Cs[sg_m + 0][n_off + 0], 64);
+    simdgroup_store(acc01, &tg.Cs[sg_m + 0][n_off + 8], 64);
+    simdgroup_store(acc10, &tg.Cs[sg_m + 8][n_off + 0], 64);
+    simdgroup_store(acc11, &tg.Cs[sg_m + 8][n_off + 8], 64);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const int out_row = int(lid >> 3);
@@ -945,7 +933,7 @@ struct Qwen4Nvfp4DownSgArgs {
         device ushort* dst = ys + ulong(tile.out_idx[out_row]) * ulong(N) + ulong(col0 + out_col);
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            if (col0 + out_col + j < N) dst[j] = tf_wo_round(Cs[out_row][out_col + j]);
+            if (col0 + out_col + j < N) dst[j] = tf_wo_round(tg.Cs[out_row][out_col + j]);
         }
     }
 }

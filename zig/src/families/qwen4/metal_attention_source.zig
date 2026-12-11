@@ -4,7 +4,7 @@ const edit = @import("../flashnext/geometry_source.zig");
 const qsa = @import("cuda_attention.zig");
 const root = "../../../kernels/metal/flashnext/";
 pub const parts: usize = 16;
-pub const names = [_][]const u8{ "qwen4_attn_prep", "qwen4_idx_pool", "qwen4_idx_scores", "qwen4_idx_select", "qwen4_attn_parts", "qwen4_attn_merge" };
+pub const names = [_][]const u8{ "qwen4_attn_prep", "qwen4_idx_pool", "qwen4_idx_scores", "qwen4_idx_select", "qwen4_attn_parts", "qwen4_attn_merge", "qwen4_attn_kv_copy" };
 const files = [_][]const u8{
     @embedFile(root ++ "q4_attn_prep_63a42a6cd8e0434a.metal"),
     @embedFile(root ++ "q4_idx_pool_6d826f5ebecec197.metal"),
@@ -37,7 +37,7 @@ pub fn from(a: std.mem.Allocator, g: qsa.Geometry, texts: [6][]const u8) ![]u8 {
     defer arena.deinit();
     const mem = arena.allocator();
     var body: [6][]const u8 = undefined;
-    for (texts, old_names, names, 0..) |text, old, name, i| {
+    for (texts, old_names, names[0..6], 0..) |text, old, name, i| {
         const threads: usize = if (i == 3) 1024 else if (i == 1) 128 else 256;
         body[i] = try edit.once(mem, try edit.reservedFunction(mem, text, old, "[[kernel]]", threads), old, name);
     }
@@ -99,6 +99,35 @@ pub fn from(a: std.mem.Allocator, g: qsa.Geometry, texts: [6][]const u8) ![]u8 {
         "\n",
         body[5],
         "\n",
+        try std.fmt.allocPrint(mem,
+            \\struct Qwen4KvCopyArgs {{ uint rows, start; }};
+            \\[[max_total_threads_per_threadgroup(256)]] [[kernel]] void qwen4_attn_kv_copy(
+            \\    const device ushort* P [[buffer(0)]],
+            \\    const device ushort* K_rot [[buffer(1)]],
+            \\    device ushort* K_cache [[buffer(2)]],
+            \\    device ushort* V_cache [[buffer(3)]],
+            \\    device ushort* K_idx_cache [[buffer(4)]],
+            \\    constant Qwen4KvCopyArgs& a [[buffer(5)]],
+            \\    uint lid [[thread_index_in_threadgroup]],
+            \\    uint r [[threadgroup_position_in_grid]]) {{
+            \\  if (r >= a.rows) return;
+            \\  constexpr uint KV = {d};
+            \\  constexpr uint IDIM = {d};
+            \\  constexpr uint PW = {d};
+            \\  constexpr uint V_OFF = {d};
+            \\  constexpr uint IDX_OFF = {d};
+            \\  const size_t dst_row = size_t(a.start + r);
+            \\  const device ushort* pr = P + size_t(r) * PW;
+            \\  for (uint d = lid; d < KV; d += 256) {{
+            \\    K_cache[dst_row * KV + d] = K_rot[size_t(r) * KV + d];
+            \\    V_cache[dst_row * KV + d] = pr[V_OFF + d];
+            \\  }}
+            \\  for (uint d = lid; d < IDIM; d += 256) {{
+            \\    K_idx_cache[dst_row * IDIM + d] = pr[IDX_OFF + d];
+            \\  }}
+            \\}}
+            \\
+        , .{ g.kv * 256, g.index_dim, g.projectionWidth(), (2 * g.heads + g.kv) * 256, 2 * (g.heads + g.kv) * 256 + g.index_heads * g.index_dim }),
     });
 }
 pub fn mropeSource(a: std.mem.Allocator, g: qsa.Geometry) ![]u8 {
