@@ -25,6 +25,7 @@ pub fn Kernels(comptime metal: type) type {
         device: metal.Device,
         geometry: qsa.Geometry,
         pipes: [7]metal.Pipeline = undefined,
+        flash16_sg: ?metal.Pipeline = null,
         mrope_pipes: [2]metal.Pipeline = undefined,
         count: usize = 0,
         mrope_count: usize = 0,
@@ -41,6 +42,9 @@ pub fn Kernels(comptime metal: type) type {
                 const n: usize = if (i == 3) 1024 else if (i == 1) 128 else 256;
                 if (out.pipes[i].maxThreads() < n or out.pipes[i].simdWidth() != 32) return error.Qwen4AttentionThreads;
             }
+            if (metal.Pipeline.init(device, lib, "qwen4_attn_flash16_sg", false)) |p| {
+                if (p.maxThreads() >= 256 and p.simdWidth() == 32) out.flash16_sg = p else p.deinit();
+            } else |_| {}
             const mrope_text = try generation.mropeSource(a, g);
             defer a.free(mrope_text);
             const mrope_lib = try metal.Library.fromSource(device, mrope_text, metal.CompileOptions.mlx());
@@ -55,6 +59,7 @@ pub fn Kernels(comptime metal: type) type {
         /// The owner drains its inference session before releasing pipelines referenced by earlier encoders.
         pub fn deinit(k: *Self) void {
             for (k.mrope_pipes[0..k.mrope_count]) |pipe| pipe.deinit();
+            if (k.flash16_sg) |pipe| pipe.deinit();
             for (k.pipes[0..k.count]) |pipe| pipe.deinit();
             k.* = undefined;
         }
@@ -154,6 +159,21 @@ pub fn Kernels(comptime metal: type) type {
                 e.barrier();
             }
             const scale: f32 = 0.0625;
+            const use_flash16 = !any_sparse and p.rows >= 16 and k.flash16_sg != null and blk_f: {
+                const raw_f = std.c.getenv("TF_QWEN4_QSA_FLASH16");
+                break :blk_f if (raw_f) |ptr| !std.mem.eql(u8, std.mem.span(ptr), "0") else true;
+            };
+            if (use_flash16) {
+                const Flash16Args = extern struct { rows: i32, scale: f32 };
+                const fa: Flash16Args = .{ .rows = @intCast(p.rows), .scale = scale };
+                e.setPipeline(k.flash16_sg.?);
+                bind(e, &.{ v[6], v[8], v[9], v[17] }, &.{ 0, 1, 2, 4 });
+                ints(e, plan.keys[0..p.rows], 3);
+                e.setBytes(std.mem.asBytes(&fa), 5);
+                e.dispatchGroups(metal.Size.of((p.rows + 15) / 16, g.heads, 1), metal.Size.of(256, 1, 1));
+                e.barrier();
+                return;
+            }
             e.setPipeline(k.pipes[4]);
             bind(e, &.{ v[6], v[8], v[9], v[14], v[15], v[16] }, &.{ 0, 1, 3, 4, 9, 10 });
             ints(e, &.{ 1, @intCast(g.kv), @intCast(p.capacity), 256 }, 2);

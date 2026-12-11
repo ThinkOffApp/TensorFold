@@ -80,7 +80,7 @@ pub fn from(a: std.mem.Allocator, g: qsa.Geometry, texts: [6][]const u8) ![]u8 {
     // Output gating uses the same explicit rounding-policy operator on both backends.
     const rotary = try edit.once(mem, try edit.function(texts[0], "inline TF_RotaryScalar tf_rotary_scalar("), "(float(i) / 32.0f)", try std.fmt.allocPrint(mem, "(float(i) / {d}.0f)", .{@max(@as(usize, 1), g.rotary / 2)}));
     return std.mem.concat(a, u8, &.{
-        "#include <metal_stdlib>\nusing namespace metal;\ntypedef bfloat bfloat16_t;\nstruct TF_RotaryScalar { float frequency, angle, cosine, sine, co, si; };\n",
+        "#include <metal_stdlib>\n#include <metal_simdgroup_matrix>\nusing namespace metal;\ntypedef bfloat bfloat16_t;\nstruct TF_RotaryScalar { float frequency, angle, cosine, sine, co, si; };\n",
         rotary,
         "\n",
         try edit.function(texts[3], "inline uint tf_key("),
@@ -127,7 +127,231 @@ pub fn from(a: std.mem.Allocator, g: qsa.Geometry, texts: [6][]const u8) ![]u8 {
             \\  }}
             \\}}
             \\
-        , .{ g.kv * 256, g.index_dim, g.projectionWidth(), (2 * g.heads + g.kv) * 256, 2 * (g.heads + g.kv) * 256 + g.index_heads * g.index_dim }),
+            \\struct Qwen4Flash16Args {{ int rows; float scale; }};
+            \\[[max_total_threads_per_threadgroup(256)]] [[kernel]] void qwen4_attn_flash16_sg(
+            \\    const device bfloat* Q [[buffer(0)]],
+            \\    const device bfloat* Kc [[buffer(1)]],
+            \\    const device bfloat* Vc [[buffer(2)]],
+            \\    constant int* keys [[buffer(3)]],
+            \\    device bfloat* OUT [[buffer(4)]],
+            \\    constant Qwen4Flash16Args& a [[buffer(5)]],
+            \\    uint lid [[thread_index_in_threadgroup]],
+            \\    uint2 group [[threadgroup_position_in_grid]]) {{
+            \\  constexpr int H = {d};
+            \\  constexpr int KVH = {d};
+            \\  constexpr int GQA = H / KVH;
+            \\  constexpr int D = 256;
+            \\  const int r0 = int(group.x) * 16;
+            \\  const int h = int(group.y);
+            \\  if (r0 >= a.rows || h >= H) return;
+            \\  const int kvh = h / GQA;
+            \\  const int m_cnt = min(16, a.rows - r0);
+            \\  const int max_k = keys[r0 + m_cnt - 1];
+            \\  const int sg = int(lid >> 5);
+            \\
+            \\  threadgroup union {{
+            \\    struct {{
+            \\      half Qs[16][72];
+            \\      half Ks[16][72];
+            \\    }} qk;
+            \\    struct {{
+            \\      half Ps[16][24];
+            \\      half Vs[16][264];
+            \\    }} pv;
+            \\    float Os[16][128];
+            \\  }} tg;
+            \\  threadgroup float S0[16][16];
+            \\  threadgroup float S1[16][16];
+            \\  threadgroup float D0[8][8];
+            \\  threadgroup float D1[8][8];
+            \\  threadgroup float row_m[16];
+            \\  threadgroup float row_l[16];
+            \\
+            \\  if (lid < 16u) {{ row_m[lid] = -1e30f; row_l[lid] = 0.0f; }}
+            \\  if (lid < 64u) {{ D0[lid >> 3][lid & 7u] = 0.0f; D1[lid >> 3][lid & 7u] = 0.0f; }}
+            \\
+            \\  simdgroup_float8x8 o00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            \\  simdgroup_float8x8 o01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            \\  simdgroup_float8x8 o02 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            \\  simdgroup_float8x8 o03 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            \\  simdgroup_float8x8 o10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            \\  simdgroup_float8x8 o11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            \\  simdgroup_float8x8 o12 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            \\  simdgroup_float8x8 o13 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            \\
+            \\  const int ld_r = int(lid >> 4);
+            \\  const int ld_c = int(lid & 15u) * 4;
+            \\  const int half_id = sg >> 2;
+            \\  const int sub = sg & 3;
+            \\  const int sm = (sub >> 1) * 8;
+            \\  const int sn = (sub & 1) * 8;
+            \\  const int ks_off = half_id * 32;
+            \\  const int v_r = int(lid >> 4);
+            \\  const int v_d = int(lid & 15u) * 16;
+            \\  const int d_sg = sg * 32;
+            \\
+            \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+            \\
+            \\  for (int k0 = 0; k0 < max_k; k0 += 16) {{
+            \\    simdgroup_float8x8 sacc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            \\    for (int d0 = 0; d0 < D; d0 += 64) {{
+            \\      if (ld_r < m_cnt) {{
+            \\        const device bfloat* qp = Q + (size_t(r0 + ld_r) * H + h) * D + d0 + ld_c;
+            \\        #pragma unroll
+            \\        for (int j = 0; j < 4; ++j) tg.qk.Qs[ld_r][ld_c + j] = half(float(qp[j]));
+            \\      }} else {{
+            \\        #pragma unroll
+            \\        for (int j = 0; j < 4; ++j) tg.qk.Qs[ld_r][ld_c + j] = half(0.0f);
+            \\      }}
+            \\      if (k0 + ld_r < max_k) {{
+            \\        const device bfloat* kp = Kc + (size_t(k0 + ld_r) * KVH + kvh) * D + d0 + ld_c;
+            \\        #pragma unroll
+            \\        for (int j = 0; j < 4; ++j) tg.qk.Ks[ld_r][ld_c + j] = half(float(kp[j]));
+            \\      }} else {{
+            \\        #pragma unroll
+            \\        for (int j = 0; j < 4; ++j) tg.qk.Ks[ld_r][ld_c + j] = half(0.0f);
+            \\      }}
+            \\      threadgroup_barrier(mem_flags::mem_threadgroup);
+            \\      #pragma unroll
+            \\      for (int ks = 0; ks < 32; ks += 8) {{
+            \\        simdgroup_half8x8 qm, km;
+            \\        simdgroup_load(qm, &tg.qk.Qs[sm][ks_off + ks], 72);
+            \\        simdgroup_load(km, &tg.qk.Ks[sn][ks_off + ks], 72, ulong2(0, 0), true);
+            \\        simdgroup_multiply_accumulate(sacc, qm, km, sacc);
+            \\      }}
+            \\      threadgroup_barrier(mem_flags::mem_threadgroup);
+            \\    }}
+            \\    if (half_id == 0) simdgroup_store(sacc, &S0[sm][sn], 16);
+            \\    else simdgroup_store(sacc, &S1[sm][sn], 16);
+            \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+            \\
+            \\    if (lid < 16u) {{
+            \\      const int r = int(lid);
+            \\      const int n_valid = (r < m_cnt) ? keys[r0 + r] : 0;
+            \\      float sv[16];
+            \\      float mb = -1e30f;
+            \\      #pragma unroll
+            \\      for (int j = 0; j < 16; ++j) {{
+            \\        const float val = (k0 + j < n_valid) ? (S0[r][j] + S1[r][j]) * a.scale : -1e30f;
+            \\        sv[j] = val;
+            \\        mb = max(mb, val);
+            \\      }}
+            \\      const float m_old = row_m[r];
+            \\      const float m_new = max(m_old, mb);
+            \\      const float corr = (row_l[r] > 0.0f) ? exp(m_old - m_new) : 0.0f;
+            \\      float lb = 0.0f;
+            \\      #pragma unroll
+            \\      for (int j = 0; j < 16; ++j) {{
+            \\        const float p = (k0 + j < n_valid) ? exp(sv[j] - m_new) : 0.0f;
+            \\        tg.pv.Ps[r][j] = half(p);
+            \\        lb += p;
+            \\      }}
+            \\      row_m[r] = m_new;
+            \\      row_l[r] = row_l[r] * corr + lb;
+            \\      if (r < 8) D0[r][r] = corr;
+            \\      else D1[r - 8][r - 8] = corr;
+            \\    }}
+            \\    if (k0 + v_r < max_k) {{
+            \\      const device bfloat* vp = Vc + (size_t(k0 + v_r) * KVH + kvh) * D + v_d;
+            \\      #pragma unroll
+            \\      for (int j = 0; j < 16; ++j) tg.pv.Vs[v_r][v_d + j] = half(float(vp[j]));
+            \\    }} else {{
+            \\      #pragma unroll
+            \\      for (int j = 0; j < 16; ++j) tg.pv.Vs[v_r][v_d + j] = half(0.0f);
+            \\    }}
+            \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+            \\
+            \\    simdgroup_float8x8 dm0, dm1;
+            \\    simdgroup_load(dm0, &D0[0][0], 8);
+            \\    simdgroup_load(dm1, &D1[0][0], 8);
+            \\    simdgroup_multiply(o00, dm0, o00);
+            \\    simdgroup_multiply(o01, dm0, o01);
+            \\    simdgroup_multiply(o02, dm0, o02);
+            \\    simdgroup_multiply(o03, dm0, o03);
+            \\    simdgroup_multiply(o10, dm1, o10);
+            \\    simdgroup_multiply(o11, dm1, o11);
+            \\    simdgroup_multiply(o12, dm1, o12);
+            \\    simdgroup_multiply(o13, dm1, o13);
+            \\
+            \\    #pragma unroll
+            \\    for (int ks = 0; ks < 16; ks += 8) {{
+            \\      simdgroup_half8x8 p0, p1, v0, v1, v2, v3;
+            \\      simdgroup_load(p0, &tg.pv.Ps[0][ks], 24);
+            \\      simdgroup_load(p1, &tg.pv.Ps[8][ks], 24);
+            \\      simdgroup_load(v0, &tg.pv.Vs[ks][d_sg + 0], 264);
+            \\      simdgroup_load(v1, &tg.pv.Vs[ks][d_sg + 8], 264);
+            \\      simdgroup_load(v2, &tg.pv.Vs[ks][d_sg + 16], 264);
+            \\      simdgroup_load(v3, &tg.pv.Vs[ks][d_sg + 24], 264);
+            \\      simdgroup_multiply_accumulate(o00, p0, v0, o00);
+            \\      simdgroup_multiply_accumulate(o01, p0, v1, o01);
+            \\      simdgroup_multiply_accumulate(o02, p0, v2, o02);
+            \\      simdgroup_multiply_accumulate(o03, p0, v3, o03);
+            \\      simdgroup_multiply_accumulate(o10, p1, v0, o10);
+            \\      simdgroup_multiply_accumulate(o11, p1, v1, o11);
+            \\      simdgroup_multiply_accumulate(o12, p1, v2, o12);
+            \\      simdgroup_multiply_accumulate(o13, p1, v3, o13);
+            \\    }}
+            \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+            \\  }}
+            \\
+            \\  if (lid < 16u) {{
+            \\    const float inv = (row_l[lid] > 0.0f) ? (1.0f / row_l[lid]) : 0.0f;
+            \\    if (lid < 8u) D0[lid][lid] = inv;
+            \\    else D1[lid - 8u][lid - 8u] = inv;
+            \\  }}
+            \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+            \\  simdgroup_float8x8 iv0, iv1;
+            \\  simdgroup_load(iv0, &D0[0][0], 8);
+            \\  simdgroup_load(iv1, &D1[0][0], 8);
+            \\  simdgroup_multiply(o00, iv0, o00);
+            \\  simdgroup_multiply(o01, iv0, o01);
+            \\  simdgroup_multiply(o02, iv0, o02);
+            \\  simdgroup_multiply(o03, iv0, o03);
+            \\  simdgroup_multiply(o10, iv1, o10);
+            \\  simdgroup_multiply(o11, iv1, o11);
+            \\  simdgroup_multiply(o12, iv1, o12);
+            \\  simdgroup_multiply(o13, iv1, o13);
+            \\
+            \\  const int out_r = int(lid >> 4);
+            \\  const int out_c = int(lid & 15u) * 8;
+            \\  if (sg < 4) {{
+            \\    const int c0 = sg * 32;
+            \\    simdgroup_store(o00, &tg.Os[0][c0 + 0], 128);
+            \\    simdgroup_store(o01, &tg.Os[0][c0 + 8], 128);
+            \\    simdgroup_store(o02, &tg.Os[0][c0 + 16], 128);
+            \\    simdgroup_store(o03, &tg.Os[0][c0 + 24], 128);
+            \\    simdgroup_store(o10, &tg.Os[8][c0 + 0], 128);
+            \\    simdgroup_store(o11, &tg.Os[8][c0 + 8], 128);
+            \\    simdgroup_store(o12, &tg.Os[8][c0 + 16], 128);
+            \\    simdgroup_store(o13, &tg.Os[8][c0 + 24], 128);
+            \\  }}
+            \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+            \\  if (out_r < m_cnt) {{
+            \\    device bfloat* dst = OUT + (size_t(r0 + out_r) * H + h) * D + out_c;
+            \\    #pragma unroll
+            \\    for (int j = 0; j < 8; ++j) dst[j] = bfloat(tg.Os[out_r][out_c + j]);
+            \\  }}
+            \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+            \\  if (sg >= 4) {{
+            \\    const int c0 = (sg - 4) * 32;
+            \\    simdgroup_store(o00, &tg.Os[0][c0 + 0], 128);
+            \\    simdgroup_store(o01, &tg.Os[0][c0 + 8], 128);
+            \\    simdgroup_store(o02, &tg.Os[0][c0 + 16], 128);
+            \\    simdgroup_store(o03, &tg.Os[0][c0 + 24], 128);
+            \\    simdgroup_store(o10, &tg.Os[8][c0 + 0], 128);
+            \\    simdgroup_store(o11, &tg.Os[8][c0 + 8], 128);
+            \\    simdgroup_store(o12, &tg.Os[8][c0 + 16], 128);
+            \\    simdgroup_store(o13, &tg.Os[8][c0 + 24], 128);
+            \\  }}
+            \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+            \\  if (out_r < m_cnt) {{
+            \\    device bfloat* dst = OUT + (size_t(r0 + out_r) * H + h) * D + 128 + out_c;
+            \\    #pragma unroll
+            \\    for (int j = 0; j < 8; ++j) dst[j] = bfloat(tg.Os[out_r][out_c + j]);
+            \\  }}
+            \\}}
+            \\
+        , .{ g.kv * 256, g.index_dim, g.projectionWidth(), (2 * g.heads + g.kv) * 256, 2 * (g.heads + g.kv) * 256 + g.index_heads * g.index_dim, g.heads, g.kv }),
     });
 }
 pub fn mropeSource(a: std.mem.Allocator, g: qsa.Geometry) ![]u8 {
@@ -146,7 +370,7 @@ pub fn mropeSource(a: std.mem.Allocator, g: qsa.Geometry) ![]u8 {
     pool = try edit.once(mem, pool, "device bfloat16_t* OUT [[buffer(5)]],", "device bfloat16_t* OUT [[buffer(5)]],\n  const constant int32_t* BPOS [[buffer(6)]],");
     pool = try edit.once(mem, pool, "tf_rotary_scalar(i, RATIO * b, LOG2BASE)", "tf_rotary_scalar(i, BPOS[j * 3 + " ++ axis_expr ++ "], LOG2BASE)");
     return std.mem.concat(a, u8, &.{
-        "#include <metal_stdlib>\nusing namespace metal;\ntypedef bfloat bfloat16_t;\nstruct TF_RotaryScalar { float frequency, angle, cosine, sine, co, si; };\n",
+        "#include <metal_stdlib>\n#include <metal_simdgroup_matrix>\nusing namespace metal;\ntypedef bfloat bfloat16_t;\nstruct TF_RotaryScalar { float frequency, angle, cosine, sine, co, si; };\n",
         try std.fmt.allocPrint(mem, "constant constexpr int RATIO = {d};\n", .{g.ratio}),
         rotary,
         "\n",
