@@ -154,7 +154,7 @@ pub fn Gpu(comptime M: type) type {
             p.rows = @intCast(x.rows);
             if (y.rows != x.rows or y.width != w.params.n) return error.Qwen4ProjectionShape;
             if (comptime @hasDecl(M, "ane_matmul")) {
-                const use_ane = x.rows >= 256 and (p.format == .mlx4 or p.format == .mlx8) and p.group == 64 and p.scale_kind == .bf16 and @rem(p.k, 64) == 0 and p.n >= 1024 and p.k >= 1024 and @as(usize, @intCast(p.n)) * @as(usize, @intCast(p.k)) >= 4 * 1024 * 1024 and blk_a: {
+                const use_ane = x.rows >= 256 and (p.format == .mlx4 or p.format == .mlx8) and p.group == 64 and p.scale_kind == .bf16 and @rem(p.k, 64) == 0 and p.n >= 256 and p.k >= 256 and @as(usize, @intCast(p.n)) * @as(usize, @intCast(p.k)) >= 1024 * 1024 and blk_a: {
                     const raw_a = std.c.getenv("TF_WO_ANE_GEMM") orelse break :blk_a false;
                     break :blk_a !std.mem.eql(u8, std.mem.span(raw_a), "0");
                 };

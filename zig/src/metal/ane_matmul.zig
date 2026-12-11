@@ -184,7 +184,7 @@ const ModelEntry = struct {
 var model_cache: [32]ModelEntry = @splat(.{});
 var model_count: usize = 0;
 
-var surface_cache: [12]SurfaceSlot = @splat(.{});
+var surface_cache: [20]SurfaceSlot = @splat(.{});
 var surface_count: usize = 0;
 
 fn getSurface(device: Device, rows: usize, cols: usize, exclude_a: ?usize, exclude_b: ?usize) ?usize {
