@@ -20,6 +20,11 @@ pub fn prefetchEnabled() bool {
     return !std.mem.eql(u8, std.mem.span(raw), "0");
 }
 
+pub fn moeSgEnabled() bool {
+    const raw = std.c.getenv("TF_QWEN4_PREFILL_MOE_SG") orelse return true;
+    return !std.mem.eql(u8, std.mem.span(raw), "0");
+}
+
 pub fn enabled() bool {
     const raw = std.c.getenv("TF_QWEN4_PREFILL_LAYER_MAJOR") orelse return true;
     return !std.mem.eql(u8, std.mem.span(raw), "0");
@@ -108,12 +113,21 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
     var ls: [cfg.max_layers]graph.Layer = undefined;
     const geometry = try graph.geometry(c, try graph.layers(c, &ls));
 
+    const ExpertTile = @import("metal_moe.zig").ExpertTile;
+    const use_moe_sg = comptime @hasDecl(G, "hasMoeSgGemm");
+    const moe_sg = use_moe_sg and moeSgEnabled() and n >= 32 and e.gpu.hasMoeSgGemm();
+    const max_tiles = if (moe_sg) c.experts + (n * c.top_k + 15) / 16 else 0;
+
     const h_bytes = align256(n * wide * 2);
     const mix_bytes = align256(n * c.hidden * 2);
     const inj_bytes = align256(n * c.streams * 2);
     const picks_bytes = align256(n * slots * 4);
     const weights_bytes = align256(n * slots * 4);
-    const total_bytes = h_bytes + mix_bytes + inj_bytes + picks_bytes + weights_bytes;
+    const act_bytes = if (moe_sg) align256(n * slots * c.moe_intermediate * 2) else 0;
+    const ys_bytes = if (moe_sg) align256(n * slots * c.hidden * 2) else 0;
+    const y_bytes = if (moe_sg) align256(n * c.hidden * 2) else 0;
+    const tiles_bytes = if (moe_sg) align256(max_tiles * @sizeOf(ExpertTile)) else 0;
+    const total_bytes = h_bytes + mix_bytes + inj_bytes + picks_bytes + weights_bytes + act_bytes + ys_bytes + y_bytes + tiles_bytes;
 
     const buf = try e.backend.allocate(total_bytes);
     var drained = false;
@@ -127,6 +141,22 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
     const inj_all: Tensor = .{ .buffer = buf, .offset = h_bytes + mix_bytes, .rows = n, .width = c.streams, .kind = .bf16 };
     const picks_all: Tensor = .{ .buffer = buf, .offset = h_bytes + mix_bytes + inj_bytes, .rows = n, .width = slots, .kind = .f32 };
     const weights_all: Tensor = .{ .buffer = buf, .offset = h_bytes + mix_bytes + inj_bytes + picks_bytes, .rows = n, .width = slots, .kind = .f32 };
+    const base_sg = h_bytes + mix_bytes + inj_bytes + picks_bytes + weights_bytes;
+    const act_all: Tensor = .{ .buffer = buf, .offset = base_sg, .rows = n * slots, .width = c.moe_intermediate, .kind = .bf16 };
+    const ys_all: Tensor = .{ .buffer = buf, .offset = base_sg + act_bytes, .rows = n * slots, .width = c.hidden, .kind = .bf16 };
+    const y_all: Tensor = .{ .buffer = buf, .offset = base_sg + act_bytes + ys_bytes, .rows = n, .width = c.hidden, .kind = .bf16 };
+    const tiles_offset = base_sg + act_bytes + ys_bytes + y_bytes;
+
+    const tiles_host = try e.a.alloc(ExpertTile, max_tiles);
+    defer e.a.free(tiles_host);
+    const exp_counts = try e.a.alloc(u32, if (moe_sg) c.experts else 0);
+    defer e.a.free(exp_counts);
+    const exp_cursor = try e.a.alloc(u32, if (moe_sg) c.experts else 0);
+    defer e.a.free(exp_cursor);
+    const sorted_rows = try e.a.alloc(u32, if (moe_sg) n * c.top_k else 0);
+    defer e.a.free(sorted_rows);
+    const sorted_slots = try e.a.alloc(u32, if (moe_sg) n * c.top_k else 0);
+    defer e.a.free(sorted_slots);
 
     const picks_host = try e.a.alloc(u32, n * slots);
     defer e.a.free(picks_host);
@@ -184,7 +214,12 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
     const last_only_marker: [1]usize = .{0};
     ops.head_rows = &last_only_marker;
 
+    const profile = std.c.getenv("TF_QWEN4_PREFILL_PROFILE") != null;
+    var ns_pass1: u64 = 0;
+    var ns_pass2: u64 = 0;
+
     for (geometry.layers, 0..) |layer, i| {
+        const tp1 = if (profile) @TypeOf(ec.*).now() else 0;
         const l = state.layout.layers[i];
         const r = e.model.layers[i].routed orelse return error.Qwen4RoutedLayer;
         const pools = r.pools orelse return error.Qwen4RoutedLayer;
@@ -236,6 +271,7 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
         try e.gpu.read(picks_all, std.mem.sliceAsBytes(picks_host));
         const t1 = @TypeOf(ec.*).now();
         ec.ns_drain += t1 - t0;
+        if (profile) ns_pass1 += t1 - tp1;
 
         @memset(seen, false);
         var u: usize = 0;
@@ -276,17 +312,105 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
             try ec.forecastLayer(i + 1);
         }
 
-        // Pass 2: Routed MoE + shared expert + writeback across all chunks (100% cache hit).
-        off = 0;
-        while (off < n) : (off += chunk) {
-            const len = @min(chunk, n - off);
-            try e.scratch.rewind(0);
-            ops.hc_normed = null;
-            const y_c = try e.scratch.take(len, c.hidden, .bf16);
-            try ops.routedLoaded(pools, r.shared, rowsOf(mix_all, off, len), rowsOf(picks_all, off, len), rowsOf(weights_all, off, len), y_c, len * slots);
-            _ = try ops.writeback(rowsOf(h_all, off, len), y_c, rowsOf(inj_all, off, len));
-            try ops.flushWriteback();
+        // Pass 2: Routed MoE + shared expert + writeback across all tokens (100% cache hit).
+        const tp2 = if (profile) @TypeOf(ec.*).now() else 0;
+        if (moe_sg) {
+            // 1. Counting-sort all (row, slot) routed pairs by expert id into BM=16 tiles on host (<0.1 ms).
+            @memset(exp_counts, 0);
+            for (0..n) |row| {
+                for (0..c.top_k) |k_idx| {
+                    exp_counts[picks_host[row * slots + k_idx]] += 1;
+                }
+            }
+            var total_pairs: u32 = 0;
+            for (0..c.experts) |eid| {
+                exp_cursor[eid] = total_pairs;
+                total_pairs += exp_counts[eid];
+            }
+            for (0..n) |row| {
+                for (0..c.top_k) |k_idx| {
+                    const out_idx: u32 = @intCast(row * slots + k_idx);
+                    const eid = picks_host[out_idx];
+                    const dst = exp_cursor[eid];
+                    exp_cursor[eid] = dst + 1;
+                    sorted_rows[dst] = @intCast(row);
+                    sorted_slots[dst] = out_idx;
+                }
+            }
+            var n_tiles: usize = 0;
+            var base_pair: usize = 0;
+            for (0..c.experts) |eid| {
+                const cnt: usize = exp_counts[eid];
+                var p_off: usize = 0;
+                while (p_off < cnt) : (p_off += 16) {
+                    const take = @min(16, cnt - p_off);
+                    var tile: ExpertTile = .{ .eid = @intCast(eid), .count = @intCast(take), .row = @splat(0), .out_idx = @splat(0) };
+                    for (0..take) |t_i| {
+                        tile.row[t_i] = sorted_rows[base_pair + p_off + t_i];
+                        tile.out_idx[t_i] = sorted_slots[base_pair + p_off + t_i];
+                    }
+                    tiles_host[n_tiles] = tile;
+                    n_tiles += 1;
+                }
+                base_pair += cnt;
+            }
+            try e.backend.write(buf, tiles_offset, std.mem.sliceAsBytes(tiles_host[0..n_tiles]));
+
+            // 2. Full-macro fused Gate+Up+SwiGLU and Down simdgroup_matrix GEMM across all N tokens.
+            try e.gpu.moeExpertsGateUpActSg(pools, mix_all, buf, tiles_offset, n_tiles, act_all);
+            try e.gpu.moeExpertsDownSg(pools, act_all, buf, tiles_offset, n_tiles, ys_all);
+
+            // 3. Shared expert in 64-token chunks (hits tf_wo_mlx8_gemm_sg) into y_all.
+            const sh_chunk: usize = 64;
+            off = 0;
+            while (off < n) : (off += sh_chunk) {
+                const len = @min(sh_chunk, n - off);
+                try e.scratch.rewind(0);
+                ops.hc_normed = null;
+                const x_s = rowsOf(mix_all, off, len);
+                const y_s = rowsOf(y_all, off, len);
+                const sg = try ops.project(r.shared.gate, x_s);
+                const su = try ops.project(r.shared.up, x_s);
+                const sa = try e.scratch.take(len, sg.width, .bf16);
+                try e.gpu.swiglu(sg, su, sa);
+                try e.gpu.project(r.shared.down, sa, y_s);
+            }
+
+            // 4. Combine routed + shared and writeback into h_all.
+            try e.gpu.moeCombineShared(ys_all, weights_all, y_all, c.top_k);
+            off = 0;
+            while (off < n) : (off += chunk) {
+                const len = @min(chunk, n - off);
+                try e.scratch.rewind(0);
+                ops.hc_normed = null;
+                _ = try ops.writeback(rowsOf(h_all, off, len), rowsOf(y_all, off, len), rowsOf(inj_all, off, len));
+                try ops.flushWriteback();
+            }
+        } else {
+            off = 0;
+            while (off < n) : (off += chunk) {
+                const len = @min(chunk, n - off);
+                try e.scratch.rewind(0);
+                ops.hc_normed = null;
+                const y_c = try e.scratch.take(len, c.hidden, .bf16);
+                try ops.routedLoaded(pools, r.shared, rowsOf(mix_all, off, len), rowsOf(picks_all, off, len), rowsOf(weights_all, off, len), y_c, len * slots);
+                _ = try ops.writeback(rowsOf(h_all, off, len), y_c, rowsOf(inj_all, off, len));
+                try ops.flushWriteback();
+            }
         }
+        if (profile) {
+            try e.gpu.submit();
+            try e.backend.drain();
+            ns_pass2 += @TypeOf(ec.*).now() - tp2;
+            try e.gpu.begin();
+        }
+    }
+    if (profile) {
+        std.debug.print("QWEN4_PREFILL_PROFILE rows={d} pass1_ms={d:.1} pass2_ms={d:.1}\n", .{
+            n,
+            @as(f64, @floatFromInt(ns_pass1)) / 1e6,
+            @as(f64, @floatFromInt(ns_pass2)) / 1e6,
+        });
     }
 
     // Every row's streams after the last layer (the readout below norms the last row alone).

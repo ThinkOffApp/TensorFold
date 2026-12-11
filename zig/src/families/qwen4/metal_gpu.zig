@@ -339,6 +339,63 @@ pub fn Gpu(comptime M: type) type {
             if (ys.rows != out.rows * (topk + 1) or ys.width != out.width or weight.rows != out.rows or weight.width != topk + 1) return error.Qwen4RoutedShape;
             try g.experts.?.encodeCombine(try g.encoder(), .{ .buffer = ys.buffer, .offset = ys.offset }, .{ .buffer = weight.buffer, .offset = weight.offset }, .{ .buffer = out.buffer, .offset = out.offset }, out.rows, .{ .hidden = @intCast(out.width), .topk = @intCast(topk), .shared_in_out = 1 });
         }
+        pub fn hasMoeSgGemm(g: *const Self) bool {
+            return if (g.experts) |ex| ex.hasSgGemm() else false;
+        }
+        pub fn moeExpertsGateUpActSg(g: *Self, pools: Model.Pools, x: Tensor, tiles: M.Buffer, tiles_offset: usize, n_tiles: usize, act: Tensor) !void {
+            const gate = pools.gate;
+            const up = pools.up;
+            if (x.kind != .bf16 or act.kind != .bf16 or x.width != gate.k or act.width != gate.n) return error.Qwen4RoutedShape;
+            const args: @import("metal_moe.zig").GateUpSgArgs = .{
+                .n_tiles = @intCast(n_tiles),
+                .n = @intCast(gate.n),
+                .k = @intCast(gate.k),
+                .use_map = 1,
+                .use_gs_buf = 1,
+                .wg_stride = gate.w_stride,
+                .sg_stride = gate.s_stride,
+                .wu_stride = up.w_stride,
+                .su_stride = up.s_stride,
+            };
+            try g.experts.?.encodeGateUpSg(
+                try g.encoder(),
+                .{ .buffer = x.buffer, .offset = x.offset },
+                .{ .buffer = gate.weight, .offset = gate.w_offset },
+                .{ .buffer = gate.scales, .offset = gate.s_offset },
+                .{ .buffer = gate.globals },
+                .{ .buffer = up.weight, .offset = up.w_offset },
+                .{ .buffer = up.scales, .offset = up.s_offset },
+                .{ .buffer = up.globals },
+                .{ .buffer = tiles, .offset = tiles_offset },
+                .{ .buffer = pools.slot_map, .offset = pools.map_offset },
+                .{ .buffer = act.buffer, .offset = act.offset },
+                args,
+            );
+        }
+        pub fn moeExpertsDownSg(g: *Self, pools: Model.Pools, act: Tensor, tiles: M.Buffer, tiles_offset: usize, n_tiles: usize, ys: Tensor) !void {
+            const down = pools.down;
+            if (act.kind != .bf16 or ys.kind != .bf16 or act.width != down.k or ys.width != down.n) return error.Qwen4RoutedShape;
+            const args: @import("metal_moe.zig").DownSgArgs = .{
+                .n_tiles = @intCast(n_tiles),
+                .n = @intCast(down.n),
+                .k = @intCast(down.k),
+                .use_map = 1,
+                .use_gs_buf = 1,
+                .w_stride = down.w_stride,
+                .s_stride = down.s_stride,
+            };
+            try g.experts.?.encodeDownSg(
+                try g.encoder(),
+                .{ .buffer = act.buffer, .offset = act.offset },
+                .{ .buffer = down.weight, .offset = down.w_offset },
+                .{ .buffer = down.scales, .offset = down.s_offset },
+                .{ .buffer = down.globals },
+                .{ .buffer = tiles, .offset = tiles_offset },
+                .{ .buffer = pools.slot_map, .offset = pools.map_offset },
+                .{ .buffer = ys.buffer, .offset = ys.offset },
+                args,
+            );
+        }
         pub fn swiglu(g: *Self, gate: Tensor, up: Tensor, y: Tensor) !void {
             try g.hc.?.encode(try g.encoder(), .act, .{ .rows = gate.rows, .width = gate.width }, &.{ try view(Hc.View, gate), try view(Hc.View, up), try view(Hc.View, y) });
         }

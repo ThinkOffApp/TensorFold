@@ -60,6 +60,41 @@ pub const CombineArgs = extern struct {
     pad: i32 = 0,
 };
 
+pub const ExpertTile = extern struct {
+    eid: u32,
+    count: u32,
+    row: [16]u32,
+    out_idx: [16]u32,
+};
+
+pub const GateUpSgArgs = extern struct {
+    n_tiles: i32,
+    n: i32,
+    k: i32,
+    use_map: i32,
+    use_gs_buf: i32,
+    pad0: i32 = 0,
+    wg_stride: u64,
+    sg_stride: u64,
+    wu_stride: u64,
+    su_stride: u64,
+    gs_g: f32 = 1.0,
+    gs_u: f32 = 1.0,
+};
+
+pub const DownSgArgs = extern struct {
+    n_tiles: i32,
+    n: i32,
+    k: i32,
+    use_map: i32,
+    use_gs_buf: i32,
+    pad0: i32 = 0,
+    w_stride: u64,
+    s_stride: u64,
+    gs: f32 = 1.0,
+    pad1: f32 = 0.0,
+};
+
 pub const unmapped_slot: u32 = 0xffff_ffff;
 
 pub fn source(a: std.mem.Allocator) ![]u8 {
@@ -90,6 +125,8 @@ pub fn Kernels(comptime metal: type) type {
         experts_serial_tg32: metal.Pipeline,
         group_slots: metal.Pipeline,
         experts_grouped: metal.Pipeline,
+        experts_gate_up_sg: ?metal.Pipeline = null,
+        experts_down_sg: ?metal.Pipeline = null,
         group_buf: metal.Buffer,
         route: metal.Pipeline,
         combine: metal.Pipeline,
@@ -113,6 +150,16 @@ pub fn Kernels(comptime metal: type) type {
             errdefer group_slots.deinit();
             const experts_grouped = try metal.Pipeline.init(device, lib, "qwen4_nvfp4_experts_grouped", false);
             errdefer experts_grouped.deinit();
+            var experts_gate_up_sg: ?metal.Pipeline = null;
+            if (metal.Pipeline.init(device, lib, "qwen4_nvfp4_experts_gate_up_swiglu_sg", false)) |p| {
+                if (p.maxThreads() >= 128 and p.simdWidth() == 32) experts_gate_up_sg = p else p.deinit();
+            } else |_| {}
+            errdefer if (experts_gate_up_sg) |p| p.deinit();
+            var experts_down_sg: ?metal.Pipeline = null;
+            if (metal.Pipeline.init(device, lib, "qwen4_nvfp4_experts_down_sg", false)) |p| {
+                if (p.maxThreads() >= 128 and p.simdWidth() == 32) experts_down_sg = p else p.deinit();
+            } else |_| {}
+            errdefer if (experts_down_sg) |p| p.deinit();
             const group_buf = try device.buffer(group_buf_bytes, metal.ResourceOptions.private);
             errdefer group_buf.deinit();
             const route = try metal.Pipeline.init(device, lib, "qwen4_route", false);
@@ -133,6 +180,8 @@ pub fn Kernels(comptime metal: type) type {
                 .experts_serial_tg32 = experts_serial_tg32,
                 .group_slots = group_slots,
                 .experts_grouped = experts_grouped,
+                .experts_gate_up_sg = experts_gate_up_sg,
+                .experts_down_sg = experts_down_sg,
                 .group_buf = group_buf,
                 .route = route,
                 .combine = combine,
@@ -143,6 +192,8 @@ pub fn Kernels(comptime metal: type) type {
             self.combine.deinit();
             self.route.deinit();
             self.group_buf.deinit();
+            if (self.experts_down_sg) |p| p.deinit();
+            if (self.experts_gate_up_sg) |p| p.deinit();
             self.experts_grouped.deinit();
             self.group_slots.deinit();
             self.experts_fast.deinit();
@@ -151,6 +202,70 @@ pub fn Kernels(comptime metal: type) type {
             self.experts_serial.deinit();
             self.experts.deinit();
             self.* = undefined;
+        }
+
+        pub fn hasSgGemm(self: *const Self) bool {
+            return self.experts_gate_up_sg != null and self.experts_down_sg != null;
+        }
+
+        pub fn encodeGateUpSg(
+            self: *const Self,
+            e: metal.ComputeEncoder,
+            x: Buf,
+            wg: Buf,
+            sg_buf: Buf,
+            gsg: Buf,
+            wu: Buf,
+            su_buf: Buf,
+            gsu: Buf,
+            tiles: Buf,
+            slot_map: Buf,
+            act: Buf,
+            args: GateUpSgArgs,
+        ) !void {
+            const pipe = self.experts_gate_up_sg orelse return error.Qwen4MoeSgUnavailable;
+            if (args.n_tiles <= 0 or args.n <= 0 or args.k <= 0 or @rem(args.k, 32) != 0) return error.InvalidQwen4MoeArgs;
+            e.setPipeline(pipe);
+            e.setBuffer(x.buffer, x.offset, 0);
+            e.setBuffer(wg.buffer, wg.offset, 1);
+            e.setBuffer(sg_buf.buffer, sg_buf.offset, 2);
+            e.setBuffer(gsg.buffer, gsg.offset, 3);
+            e.setBuffer(wu.buffer, wu.offset, 4);
+            e.setBuffer(su_buf.buffer, su_buf.offset, 5);
+            e.setBuffer(gsu.buffer, gsu.offset, 6);
+            e.setBuffer(tiles.buffer, tiles.offset, 7);
+            e.setBuffer(slot_map.buffer, slot_map.offset, 8);
+            e.setBuffer(act.buffer, act.offset, 9);
+            e.setBytes(std.mem.asBytes(&args), 10);
+            e.dispatchGroups(metal.Size.of(@intCast(@divTrunc(args.n + 63, 64)), @intCast(args.n_tiles), 1), metal.Size.of(128, 1, 1));
+            e.barrier();
+        }
+
+        pub fn encodeDownSg(
+            self: *const Self,
+            e: metal.ComputeEncoder,
+            act: Buf,
+            w: Buf,
+            s: Buf,
+            gs: Buf,
+            tiles: Buf,
+            slot_map: Buf,
+            ys: Buf,
+            args: DownSgArgs,
+        ) !void {
+            const pipe = self.experts_down_sg orelse return error.Qwen4MoeSgUnavailable;
+            if (args.n_tiles <= 0 or args.n <= 0 or args.k <= 0 or @rem(args.k, 32) != 0) return error.InvalidQwen4MoeArgs;
+            e.setPipeline(pipe);
+            e.setBuffer(act.buffer, act.offset, 0);
+            e.setBuffer(w.buffer, w.offset, 1);
+            e.setBuffer(s.buffer, s.offset, 2);
+            e.setBuffer(gs.buffer, gs.offset, 3);
+            e.setBuffer(tiles.buffer, tiles.offset, 4);
+            e.setBuffer(slot_map.buffer, slot_map.offset, 5);
+            e.setBuffer(ys.buffer, ys.offset, 6);
+            e.setBytes(std.mem.asBytes(&args), 7);
+            e.dispatchGroups(metal.Size.of(@intCast(@divTrunc(args.n + 63, 64)), @intCast(args.n_tiles), 1), metal.Size.of(128, 1, 1));
+            e.barrier();
         }
 
         /// Indexed NVFP4 expert projection: slot i reads expert `ids[i]` (mapped via `slot_map` if `use_map != 0`)
