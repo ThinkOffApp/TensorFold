@@ -3,6 +3,11 @@ const std = @import("std");
 const cfg = @import("config.zig");
 const core = @import("core");
 const warm = @import("gpu_warm.zig");
+/// TF_QWEN4_RESIDENT_Q4=1: the resident matrices are 4-bit codes (device_weights.zig residentBits).
+fn residentFour() bool {
+    const v = std.c.getenv("TF_QWEN4_RESIDENT_Q4") orelse return false;
+    return std.mem.eql(u8, std.mem.span(v), "1");
+}
 pub fn Gpu(comptime M: type) type {
     const B = @import("metal_storage.zig").Backend(M);
     const Model = @import("model.zig").Model(B);
@@ -77,6 +82,8 @@ pub fn Gpu(comptime M: type) type {
             out.pointwise = try Pointwise.Kernels.load(b.device, pointwise_text, false);
             out.hc = try Hc.load(a, b.device, .{ .hidden = c.hidden, .streams = c.streams });
             if (@import("metal_fused.zig").enabled()) out.fused = try Fused.load(a, b.device, c.hidden, c.streams);
+            // TF_QWEN4_RESIDENT_Q4 with TF_QWEN4_FUSED_Q4: the fused kernels over 4-bit codes too.
+            if (out.fused) |*f| if (@import("metal_fused.zig").fourEnabled() and residentFour()) try f.loadFour(a);
             var linear = false;
             var has_indexed = false;
             for (c.kinds[0..c.layers]) |layer_kind| {
@@ -165,7 +172,7 @@ pub fn Gpu(comptime M: type) type {
         /// Whether the hyper-connection down (and inject) projections and their activations run as one dispatch.
         pub fn fusesDownInject(g: *const Self, down: Model.Matrix, inject: ?Model.Matrix) bool {
             if (g.fused == null or g.trace != null) return false;
-            return Fused.downInjectFits(down.params, if (inject) |i| i.params else null);
+            return g.fused.?.downInjectFits(down.params, if (inject) |i| i.params else null);
         }
         /// low = hc activation(down . x); with `inject`, inj = hc injection(inject . x): one dispatch.
         pub fn hcDownInject(g: *Self, down: Model.Matrix, inject: ?Model.Matrix, x: Tensor, low: Tensor, inj: ?Tensor) !void {
@@ -190,7 +197,7 @@ pub fn Gpu(comptime M: type) type {
             try g.fused.?.encodeUpMix(try g.encoder(), low.rows, try view(FV, low), raw(FV, up.weight), raw(FV, up.scales), raw(FV, up.biases), up.params, try view(FV, normed), try view(FV, mixed));
         }
         pub fn fusesGateUp(g: *const Self, gate: Model.Matrix, up: Model.Matrix) bool {
-            return g.fused != null and g.trace == null and Fused.gateUpFits(gate.params, up.params);
+            return g.fused != null and g.trace == null and g.fused.?.gateUpFits(gate.params, up.params);
         }
         /// act = bf16(silu(gate . x) * (up . x)): one dispatch.
         pub fn gateUpAct(g: *Self, gate: Model.Matrix, up: Model.Matrix, x: Tensor, act: Tensor) !void {

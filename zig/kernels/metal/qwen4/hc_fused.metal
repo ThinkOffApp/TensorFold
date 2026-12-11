@@ -7,6 +7,10 @@
 //  - qwen4_router_pair: qwen4_router_f32 for two routers (this layer's and the next layer's prediction) at once.
 //  - qwen4_hc_down_inject_deep, qwen4_hc_wb_norm_wide (TF_QWEN4_HC_DEEP): the first two with a shorter path per
 //    thread.
+// With TF_HC_FOUR defined (metal_fused.zig compiles the text a second time for TF_QWEN4_RESIDENT_Q4) the projections'
+// weights are 4-bit codes (mlx4: two a byte, the first in the low half, as qwen4_mlx4_gemv_tg32 and
+// tf_wo_mlx4_gemv_wide read them); every value after a code is read is the 8-bit kernels' arithmetic, so the fused
+// kernels' outputs are those of the unfused 4-bit path.
 #include <metal_stdlib>
 using namespace metal;
 #define TF_INLINE inline
@@ -24,6 +28,13 @@ inline float tf_hc_silu(float x){const float e=metal::precise::exp(-metal::abs(x
 #define TF_HC_SIGMOID tf_hc_sigmoid
 #define TF_HC_SILU tf_hc_silu
 // TF_HC_ACTIVATION_HEADER
+#ifdef TF_HC_FOUR
+#define TF_HC_ROW(K) ((K) / 2)
+#define TF_HC_CODE(wc, k) float(((wc)[(k) >> 1] >> (((k) & 1) * 4)) & 15)
+#else
+#define TF_HC_ROW(K) (K)
+#define TF_HC_CODE(wc, k) float((wc)[k])
+#endif
 
 struct Qwen4HcDownInject { int streams, down_groups, inject; };
 
@@ -62,12 +73,12 @@ struct Qwen4HcDownInject { int streams, down_groups, inject; };
       const float a1 = tf_wo_bf(xr[k1]);
       float part[4];
       for (int j = 0; j < 4; ++j) {
-        const device uchar* wc = w + ulong(c[j]) * ulong(K);
+        const device uchar* wc = w + ulong(c[j]) * ulong(TF_HC_ROW(K));
         const ulong gi = ulong(c[j]) * ulong(G) + ulong(g);
         const float scale = tf_wo_bf(sc[gi]);
         const float bias = tf_wo_bf(bi[gi]);
-        const float w0 = fma(float(wc[k0]), scale, bias);
-        const float w1 = fma(float(wc[k1]), scale, bias);
+        const float w0 = fma(TF_HC_CODE(wc, k0), scale, bias);
+        const float w1 = fma(TF_HC_CODE(wc, k1), scale, bias);
         part[j] = fma(a1, w1, fma(a0, w0, 0.0f));
       }
       for (ushort off = 16; off > 0; off >>= 1)
@@ -142,12 +153,12 @@ struct Qwen4HcDownInject { int streams, down_groups, inject; };
       const float a1 = tf_wo_bf(xr[k1]);
       float part[4];
       for (int j = 0; j < 4; ++j) {
-        const device uchar* wc = w + ulong(c[j]) * ulong(K);
+        const device uchar* wc = w + ulong(c[j]) * ulong(TF_HC_ROW(K));
         const ulong gi = ulong(c[j]) * ulong(G) + ulong(g);
         const float scale = tf_wo_bf(sc[gi]);
         const float bias = tf_wo_bf(bi[gi]);
-        const float w0 = fma(float(wc[k0]), scale, bias);
-        const float w1 = fma(float(wc[k1]), scale, bias);
+        const float w0 = fma(TF_HC_CODE(wc, k0), scale, bias);
+        const float w1 = fma(TF_HC_CODE(wc, k1), scale, bias);
         part[j] = fma(a1, w1, fma(a0, w0, 0.0f));
       }
       for (ushort off = 16; off > 0; off >>= 1)
@@ -333,12 +344,12 @@ inline void qwen4_mlx8_cols4(const device ushort* xr, int K, const device uchar*
     const float a1 = tf_wo_bf(xr[k1]);
     float part[4];
     for (int j = 0; j < 4; ++j) {
-      const device uchar* wc = w[j] + ulong(c[j]) * ulong(K);
+      const device uchar* wc = w[j] + ulong(c[j]) * ulong(TF_HC_ROW(K));
       const ulong gi = ulong(c[j]) * ulong(G) + ulong(g);
       const float scale = tf_wo_bf(sc[j][gi]);
       const float bias = tf_wo_bf(bi[j][gi]);
-      const float w0 = fma(float(wc[k0]), scale, bias);
-      const float w1 = fma(float(wc[k1]), scale, bias);
+      const float w0 = fma(TF_HC_CODE(wc, k0), scale, bias);
+      const float w1 = fma(TF_HC_CODE(wc, k1), scale, bias);
       part[j] = fma(a1, w1, fma(a0, w0, 0.0f));
     }
     for (ushort off = 16; off > 0; off >>= 1)
