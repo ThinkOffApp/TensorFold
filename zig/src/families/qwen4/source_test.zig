@@ -151,7 +151,7 @@ test "Qwen4 QSA source: checked KV4, causal token-major caches and separate outp
     const g: q.Geometry = .{ .heads = 24, .kv = 4, .index_heads = 4, .index_dim = 128, .rotary = 64, .ratio = 8, .top = 128 };
     const text = try s.source(std.testing.allocator, g);
     defer std.testing.allocator.free(text);
-    try std.testing.expectEqual(@as(usize, 6), std.mem.count(u8, text, "[[max_total_threads_per_threadgroup("));
+    try std.testing.expectEqual(@as(usize, 8), std.mem.count(u8, text, "[[max_total_threads_per_threadgroup("));
     try std.testing.expect(std.mem.indexOf(u8, text, "constexpr int NKV = 4;") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "constexpr int PW = 14976;") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "constexpr int RATIO = 8;") != null);
