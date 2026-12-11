@@ -1,0 +1,137 @@
+#!/bin/zsh
+# iPhone A/B of the 2-bit expert cache (TF_QWEN4_EXPERT_Q2). It launches the test app that is already installed
+# (it installs nothing and changes no setting); run it only with the phone owner's OK that the phone is free.
+# Order: the teacher-forced 400-token decode (prompt [9419], ids from the app bundle's forced400.bin) with Q2=0, Q2=1,
+# Q2=0, then one short chat turn with Q2=0 and with Q2=1. Every launch uses the measured iPhone env
+# (docs/ios-phone.md) and a 1536 MB expert cache (-expertCacheMB 1536).
+# Heat: the app prints its thermal state before it loads anything and refuses to run at 3 (critical); this script
+# then stops the whole sequence. A launch that reaches 3 while running is stopped, and so is the sequence.
+# Locked phone: the launch fails; with WAIT_UNLOCK_S > 0 the script retries every 3 s for that long. It never unlocks.
+# usage: TFQWEN4_BUNDLE_ID=your.bundle.id tools/ios/q2_phone_ab.sh DEVICE OUT_DIR
+#   GAP_S (default 20) pause between launches; RUN_MAX_S (default 1200) stops a launch that runs longer;
+#   CHAT_PROMPT (default "Explain in three sentences why the sky is blue.");
+#   Q2_FILE: a pre-converted 2-bit expert file in the app's Documents (TF_QWEN4_EXPERT_Q2_FILE, a bare name); when
+#   set, a forced run and a chat turn with it follow the Q2=1 ones;
+#   FLASH (default 1): first a flash read test, no GPU work (TF_QWEN4_AUTOFLASH=1: every routed expert read through
+#   the cache's reader pool cold, then again, then shuffled; QWEN4_FLASH lines with GB/s);
+#   LAT (default 1): TF_QWEN4_LAT=1, the per-token time split (QWEN4_LAT_SUMMARY). Every run also sets
+#   TF_QWEN4_EXPERT_READ_TIME=1: the readers' pread and 4-to-2-bit conversion times (QWEN4_EXPERT_READ_TIME).
+# Output: OUT_DIR/<run>.log (the app's console) and OUT_DIR/summary.txt.
+set -u
+dev=${1:?DEVICE}; out=${2:?OUT_DIR}
+bundle=${TFQWEN4_BUNDLE_ID:?set TFQWEN4_BUNDLE_ID to the installed test app bundle id}
+wait_unlock=${WAIT_UNLOCK_S:-0}; gap=${GAP_S:-20}; run_max=${RUN_MAX_S:-1200}
+chat_prompt=${CHAT_PROMPT:-Explain in three sentences why the sky is blue.}
+cache_mb=1536
+G=/usr/bin/grep
+mkdir -p "$out"
+summary=$out/summary.txt
+: > "$summary"
+say() { print -r -- "$*" | tee -a "$summary"; }
+
+base='"TF_QWEN4_ROUTED":"1","TF_QWEN4_RESIDENT_Q8":"1","TF_QWEN4_GPU_WARM":"1","TF_QWEN4_GPU_WARM_GAP_US":"1000",'
+base+='"TF_QWEN4_EXPERT_SPLIT":"1","TF_QWEN4_EXPERT_FORECAST_SRC":"1","TF_QWEN4_EXPERT_FORECAST":"2",'
+base+='"TF_QWEN4_TG32":"3","TF_QWEN4_MOE_SERIAL":"3","TF_QWEN4_MOE_SERIAL_T":"1",'
+base+="\"TF_QWEN4_EXPERT_CACHE_MB\":\"$cache_mb\",\"TF_QWEN4_STOP_THERMAL\":\"3\",\"TF_QWEN4_EXPERT_READ_TIME\":\"1\""
+[[ ${LAT:-1} == 1 ]] && base+=',"TF_QWEN4_LAT":"1"'
+q2_file=${Q2_FILE:-}
+
+json_str() { /usr/bin/python3 -I -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1"; }
+
+# launch NAME Q2 EXTRA_JSON -> 0 ran, 3 thermal stop, 2 still locked, 1 failed. Console in OUT_DIR/NAME.log.
+launch() {
+  local name=$1 q=$2 extra=$3 log=$out/$1.log waited=0
+  local envj="{$base,\"TF_QWEN4_EXPERT_Q2\":\"$q\",$extra}"
+  while true; do
+    say "== $name (TF_QWEN4_EXPERT_Q2=$q) start $(date '+%H:%M:%S')"
+    xcrun devicectl device process launch --device "$dev" --terminate-existing --console -e "$envj" \
+      -- "$bundle" -expertCacheMB $cache_mb > "$log" 2>&1 &
+    local pid=$! t=0 stop=""
+    while kill -0 $pid 2>/dev/null; do
+      sleep 2; t=$((t + 2))
+      if $G -qE 'TFQ4 event .* thermal [3-9] ' "$log"; then stop="thermal reached 3 during the run"; kill -INT $pid; break; fi
+      if (( t >= run_max )); then stop="ran longer than ${run_max} s"; kill -INT $pid; break; fi
+    done
+    wait $pid 2>/dev/null
+    local th=$($G -oE 'TFQ4 thermal_start [0-9]+' "$log" | awk '{print $3}')
+    [[ -n $th ]] && say "   thermal before the run: $th"
+    if $G -q 'TFQ4 thermal_stop' "$log"; then say "   STOP: thermal $th is critical, the app did not run"; return 3; fi
+    if [[ -n $stop ]]; then say "   STOP: $stop"; return 3; fi
+    if [[ -z $th ]] && $G -qiE 'not unlocked|locked' "$log"; then
+      if (( waited < wait_unlock )); then sleep 3; waited=$((waited + 3)); continue; fi
+      say "   STOP: the phone is locked (launch refused)"; return 2
+    fi
+    [[ -z $th ]] && { say "   STOP: the launch failed, see $log"; tail -5 "$log" | tee -a "$summary"; return 1; }
+    return 0
+  done
+}
+
+# The numbers of one run's log.
+cache_close() { $G -E '^QWEN4_EXPERT_CACHE close ' "$1" | tail -1; }
+kv() { print -r -- "$1" | $G -oE "(^| )$2=[^ ]+" | head -1 | sed 's/.*=//'; }
+slots() { $G -oE '^QWEN4_EXPERT_CACHE slots=[0-9]+' "$1" | head -1 | sed 's/.*=//'; }
+
+report_forced() {
+  local log=$out/$1.log c line tok misses
+  line=$($G -E '^TFQ4 autogreedy rc ' "$log" | tail -1)
+  c=$(cache_close "$log")
+  tok=$(print -r -- "$line" | sed -nE 's/.*\(([0-9]+) tokens.*/\1/p')
+  misses=$(kv "$c" misses)
+  say "   $(print -r -- "$line" | sed -E 's/^TFQ4 autogreedy //')"
+  say "   slots $(slots "$log")  hit_rate $(kv "$c" hit_rate)  misses $misses ($(awk -v m="${misses:-0}" -v t="${tok:-0}" 'BEGIN{ if (t > 0) printf "%.1f", m / t; else print "?" }') per token)  read_mb $(kv "$c" read_mb)  reads $(kv "$c" reads)"
+  timing "$log"
+}
+
+# Where the time went: the cache's host waits, the readers' pread and conversion time, the per-token split.
+timing() {
+  $G -E '^QWEN4_EXPERT_CACHE_TIME close|^QWEN4_EXPERT_READ_TIME|^QWEN4_DECODE_GPU_S|^QWEN4_LAT_SUMMARY per_token' "$1" | sed 's/^/   /' | tee -a "$summary"
+}
+
+report_chat() {
+  local log=$out/$1.log c
+  c=$(cache_close "$log")
+  say "   $($G -E '^TFQ4 rc ' "$log" | tail -1 | sed 's/^TFQ4 //')"
+  say "   slots $(slots "$log")  hit_rate $(kv "$c" hit_rate)  misses $(kv "$c" misses)  read_mb $(kv "$c" read_mb)"
+  $G -E '^QWEN4_EXPERT_READ_TIME' "$log" | sed 's/^/   /' | tee -a "$summary"
+  say "   reply:"
+  awk '/^TFQ4 reply: /{on=1; sub(/^TFQ4 reply: /,"")} /^TFQ4 rc /{on=0} on' "$log" | sed 's/^/     /' | tee -a "$summary"
+}
+
+ids_of() { $G -E '^TFQ4 autogreedy ids ' "$out/$1.log" | tail -1 | sed 's/^TFQ4 autogreedy ids //'; }
+
+say "q2 phone A/B on $dev, $bundle, cache $cache_mb MB, $(date '+%Y-%m-%d %H:%M:%S %Z')"
+forced='"TF_QWEN4_AUTOGREEDY":"400","TF_QWEN4_FORCED_IDS":"forced400.bin"'
+if [[ ${FLASH:-1} == 1 ]]; then
+  launch flash 0 '"TF_QWEN4_AUTOFLASH":"1"' || exit $?
+  $G -E '^QWEN4_FLASH|^TFQ4 autoflash' "$out/flash.log" | sed 's/^/   /' | tee -a "$summary"
+  sleep $gap
+fi
+file_env=""
+[[ -n $q2_file ]] && file_env=",\"TF_QWEN4_EXPERT_Q2_FILE\":$(json_str "$q2_file")"
+runs=(forced_q0a 0 "" forced_q1 1 "")
+[[ -n $q2_file ]] && runs+=(forced_q2f 1 "$file_env")
+runs+=(forced_q0b 0 "")
+first=1
+for name q extra in "${runs[@]}"; do
+  (( first )) || sleep $gap; first=0
+  launch $name $q "$forced$extra" || exit $?
+  report_forced $name
+done
+chat="\"TF_QWEN4_AUTOCHAT\":$(json_str "$chat_prompt")"
+runs=(chat_q0 0 "" chat_q1 1 "")
+[[ -n $q2_file ]] && runs+=(chat_q2f 1 "$file_env")
+for name q extra in "${runs[@]}"; do
+  sleep $gap
+  launch $name $q "$chat$extra" || exit $?
+  report_chat $name
+done
+
+# Top-1 agreement of the 2-bit run with the exact runs: same forced inputs, so position i compares like with like.
+a=(${=$(ids_of forced_q0a)}); b=(${=$(ids_of forced_q1)}); c=(${=$(ids_of forced_q0b)})
+same() { local -a x y; x=(${(P)1}); y=(${(P)2}); local n=0 i; (( ${#x} )) || { print "?"; return; }; for i in {1..${#x}}; do [[ ${x[i]} == ${y[i]:-} ]] && n=$((n + 1)); done; print "$n/${#x}"; }
+say "top-1 agreement: q1 vs q0a $(same b a), q0b vs q0a $(same c a)"
+if [[ -n $q2_file ]]; then
+  f=(${=$(ids_of forced_q2f)})
+  say "2-bit file vs on-the-fly 2-bit (same slot bytes, expect all): $(same f b)"
+fi
+say "done $(date '+%H:%M:%S'); logs in $out"

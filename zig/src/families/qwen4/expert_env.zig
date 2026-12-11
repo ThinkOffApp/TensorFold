@@ -28,3 +28,10 @@ pub fn pipeline() bool {
     const raw = std.c.getenv("TF_QWEN4_EXPERT_PIPELINE") orelse return true;
     return !std.mem.eql(u8, std.mem.span(raw), "0");
 }
+
+/// TF_QWEN4_EXPERT_Q2=1 (fast mode, default off): the cache's slots hold the experts' codes at 2 bits a weight
+/// (expert_q2.zig), so the same slab holds about 1.8 times the experts; replies may differ from exact mode's.
+pub fn q2() bool {
+    const raw = std.c.getenv("TF_QWEN4_EXPERT_Q2") orelse return false;
+    return std.mem.eql(u8, std.mem.span(raw), "1");
+}

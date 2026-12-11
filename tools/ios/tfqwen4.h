@@ -58,3 +58,7 @@ int tf_qwen4_prime(TFQwen4Session *session, TFQwen4Stats *stats);
 // Forgets the conversation; the model stays loaded. Returns 0 on success.
 int tf_qwen4_reset(TFQwen4Session *session);
 void tf_qwen4_close(TFQwen4Session *session);
+// The flash read speed the expert cache sees, with no GPU work and no model load: every routed expert read through
+// the cache's reader pool, a cold pass, the same bytes again and a shuffled pass, each printed to stderr as a
+// QWEN4_FLASH line (bytes, seconds, GB/s). Returns 0 on success, else stats->error_name names the error.
+int tf_qwen4_flash_bench(const char *model_dir, TFQwen4Stats *stats);

@@ -193,6 +193,10 @@ TF_QWEN4_EXPERT_CACHE_MB=1536
 
 </details>
 
+`TF_QWEN4_EXPERT_Q2=1` (off by default, not exact) makes the expert cache hold routed experts at 2 bits, converted from the 4-bit file as they are read, so about 1.8x as many fit. The test app passes it from the launch environment like the other switches. For headless runs the app also takes `TF_QWEN4_AUTOGREEDY=N` (a greedy decode of N tokens after prompt [9419], teacher forced when `TF_QWEN4_FORCED_IDS` names a file; `forced400.bin` in the app bundle holds 400 ids) and `TF_QWEN4_AUTOCHAT=TEXT` (one chat turn). Both print the thermal state first and refuse to run at 3 (critical). `tools/ios/q2_phone_ab.sh` runs the 2-bit A/B with them over `xcrun devicectl device process launch --console`.
+
+`TF_QWEN4_EXPERT_Q2_FILE=NAME` (with `TF_QWEN4_EXPERT_Q2=1`) reads the 2-bit codes from a pre-converted file instead of converting the 4-bit codes on each miss: a bare name is looked up in the model folder, and `TF_QWEN4_EXPERT_Q2_WRITE=1` writes it once (7.53 GiB for Qwen4-35B-A3B; the slots hold the same bytes either way, so replies are identical). `TF_QWEN4_EXPERT_READ_TIME=1` prints the reader threads' pread and conversion time at close (`QWEN4_EXPERT_READ_TIME`). `TF_QWEN4_AUTOFLASH=1` (test app) or `qwen4-app-check MODEL_DIR flash` reads every routed expert through the cache's reader pool with no GPU work and prints the flash read speed (`QWEN4_FLASH`: a cold pass, the same bytes again, a shuffled pass).
+
 ---
 
 ## Verifying on macOS

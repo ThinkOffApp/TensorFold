@@ -98,13 +98,19 @@ pub const DownSgArgs = extern struct {
 pub const unmapped_slot: u32 = 0xffff_ffff;
 
 pub fn source(a: std.mem.Allocator) ![]u8 {
+    return sourceOf(a, false);
+}
+
+/// `q2`: the text with TF_QWEN4_Q2 defined, whose expert kernels read the cache's 2-bit codes (TF_QWEN4_EXPERT_Q2,
+/// expert_q2.zig) instead of NVFP4's; without it the text is `source`'s.
+pub fn sourceOf(a: std.mem.Allocator, q2: bool) ![]u8 {
     const header = @embedFile("../../../kernels/metal/core/weight_only.h");
     const template = @embedFile("../../../kernels/metal/qwen4/moe_nvfp4.metal");
     const marker = "// TF_WEIGHT_ONLY_HEADER";
     if (std.mem.count(u8, template, marker) != 1) return error.Qwen4MoeSourceMarker;
     const body = try std.mem.replaceOwned(u8, a, template, marker, header);
     defer a.free(body);
-    return std.mem.concat(a, u8, &.{ body, @embedFile("../../../kernels/metal/qwen4/moe_nvfp4_tg32.metal") });
+    return std.mem.concat(a, u8, &.{ if (q2) "#define TF_QWEN4_Q2 1\n" else "", body, @embedFile("../../../kernels/metal/qwen4/moe_nvfp4_tg32.metal") });
 }
 
 pub fn Kernels(comptime metal: type) type {
@@ -130,6 +136,24 @@ pub fn Kernels(comptime metal: type) type {
         group_buf: metal.Buffer,
         route: metal.Pipeline,
         combine: metal.Pipeline,
+        /// TF_QWEN4_EXPERT_Q2: the fast forms over 2-bit codes (`loadQ2`); the reference form has none.
+        q2: ?Q2 = null,
+
+        pub const Q2 = struct {
+            fast: metal.Pipeline,
+            serial: metal.Pipeline,
+            tg32: metal.Pipeline,
+            serial_tg32: metal.Pipeline,
+            grouped: metal.Pipeline,
+
+            fn deinit(q: *Q2) void {
+                q.grouped.deinit();
+                q.serial_tg32.deinit();
+                q.tg32.deinit();
+                q.serial.deinit();
+                q.fast.deinit();
+            }
+        };
 
         pub fn load(a: std.mem.Allocator, device: metal.Device) !Self {
             const text = try source(a);
@@ -188,7 +212,31 @@ pub fn Kernels(comptime metal: type) type {
             };
         }
 
+        /// The 2-bit forms (TF_QWEN4_EXPERT_Q2), compiled from `sourceOf(q2)`.
+        pub fn loadQ2(self: *Self, a: std.mem.Allocator) !void {
+            if (self.q2 != null) return;
+            const text = try sourceOf(a, true);
+            defer a.free(text);
+            const lib = try metal.Library.fromSource(self.device, text, metal.CompileOptions.mlx());
+            defer lib.deinit();
+            const fast = try metal.Pipeline.init(self.device, lib, "qwen4_nvfp4_experts_fast", false);
+            errdefer fast.deinit();
+            const serial = try metal.Pipeline.init(self.device, lib, "qwen4_nvfp4_experts_serial", false);
+            errdefer serial.deinit();
+            const tg32 = try metal.Pipeline.init(self.device, lib, "qwen4_nvfp4_experts_tg32", false);
+            errdefer tg32.deinit();
+            const serial_tg32 = try metal.Pipeline.init(self.device, lib, "qwen4_nvfp4_experts_serial_tg32", false);
+            errdefer serial_tg32.deinit();
+            const grouped = try metal.Pipeline.init(self.device, lib, "qwen4_nvfp4_experts_grouped", false);
+            errdefer grouped.deinit();
+            if (fast.maxThreads() < 128 or fast.simdWidth() != 32 or serial.maxThreads() < 128) return error.Qwen4MoeThreads;
+            if (tg32.maxThreads() < 32 or tg32.simdWidth() != 32 or serial_tg32.maxThreads() < 32) return error.Qwen4MoeThreads;
+            if (grouped.maxThreads() < 128 or grouped.simdWidth() != 32) return error.Qwen4MoeThreads;
+            self.q2 = .{ .fast = fast, .serial = serial, .tg32 = tg32, .serial_tg32 = serial_tg32, .grouped = grouped };
+        }
+
         pub fn deinit(self: *Self) void {
+            if (self.q2) |*q| q.deinit();
             self.combine.deinit();
             self.route.deinit();
             self.group_buf.deinit();
@@ -271,10 +319,11 @@ pub fn Kernels(comptime metal: type) type {
         /// Indexed NVFP4 expert projection: slot i reads expert `ids[i]` (mapped via `slot_map` if `use_map != 0`)
         /// on input row `i / repeat`, bit-exact with `tf_weight_only_projection` at format=4.
         pub fn encodeExperts(self: *const Self, e: metal.ComputeEncoder, x: Buf, w: Buf, s: Buf, global_scales: Buf, ids: Buf, slot_map: Buf, out: Buf, args: ExpertsArgs) !void {
-            return self.encodeExpertsOf(e, x, w, s, global_scales, ids, slot_map, out, args, true);
+            return self.encodeExpertsOf(e, x, w, s, global_scales, ids, slot_map, out, args, true, false);
         }
         /// The same; `may_group` false keeps more than 10 slots off the grouped kernel (the slots are two decode
-        /// rows', not a prompt's).
+        /// rows', not a prompt's). `q2`: `w` holds 2-bit codes (TF_QWEN4_EXPERT_Q2; `loadQ2`), which only the fast
+        /// forms read: the reference form (TF_QWEN4_MOE_FAST=0, or a group or K the fast forms do not take) is refused.
         pub fn encodeExpertsOf(
             self: *const Self,
             e: metal.ComputeEncoder,
@@ -287,6 +336,7 @@ pub fn Kernels(comptime metal: type) type {
             out: Buf,
             args: ExpertsArgs,
             may_group: bool,
+            q2: bool,
         ) !void {
             if (args.slots <= 0 or args.n <= 0 or args.k <= 0 or args.group <= 0 or args.repeat <= 0) return error.InvalidQwen4MoeArgs;
             if (@rem(args.k, 16) != 0) return error.InvalidQwen4MoeArgs;
@@ -298,6 +348,8 @@ pub fn Kernels(comptime metal: type) type {
                 const raw = std.c.getenv("TF_QWEN4_MOE_GROUPED");
                 break :blk if (raw) |ptr| !std.mem.eql(u8, std.mem.span(ptr), "0") else true;
             };
+            const two: ?*const Q2 = if (!q2) null else if (self.q2) |*k| k else return error.Qwen4ExpertQ2Kernels;
+            if (two != null and !use_fast) return error.Qwen4ExpertQ2NeedsFastForms;
             if (use_grouped) {
                 e.setPipeline(self.group_slots);
                 e.setBuffer(ids.buffer, ids.offset, 0);
@@ -308,7 +360,7 @@ pub fn Kernels(comptime metal: type) type {
                 e.dispatchGroups(metal.Size.of(1, 1, 1), metal.Size.of(256, 1, 1));
                 e.barrier();
 
-                e.setPipeline(self.experts_grouped);
+                e.setPipeline(if (two) |k| k.grouped else self.experts_grouped);
                 e.setBuffer(x.buffer, x.offset, 0);
                 e.setBuffer(w.buffer, w.offset, 1);
                 e.setBuffer(s.buffer, s.offset, 2);
@@ -322,14 +374,25 @@ pub fn Kernels(comptime metal: type) type {
                 e.dispatchGroups(metal.Size.of(gx, gy, 1), metal.Size.of(128, 1, 1));
                 return;
             }
-            self.encodeForm(e, form(args.n, args.k, use_fast), x, w, s, global_scales, ids, slot_map, out, args);
+            self.encodeFormOf(e, form(args.n, args.k, use_fast), x, w, s, global_scales, ids, slot_map, out, args, two);
         }
 
         /// One dispatch of the indexed experts by the kernel `which` names (the caller has checked the arguments).
         pub fn encodeForm(self: *const Self, e: metal.ComputeEncoder, which: Form, x: Buf, w: Buf, s: Buf, global_scales: Buf, ids: Buf, slot_map: Buf, out: Buf, base: ExpertsArgs) void {
+            self.encodeFormOf(e, which, x, w, s, global_scales, ids, slot_map, out, base, null);
+        }
+
+        /// The same by the 2-bit kernels `two` when given (`which` not the reference form).
+        pub fn encodeFormOf(self: *const Self, e: metal.ComputeEncoder, which: Form, x: Buf, w: Buf, s: Buf, global_scales: Buf, ids: Buf, slot_map: Buf, out: Buf, base: ExpertsArgs, two: ?*const Q2) void {
             var args = base;
             if (which == .serial) args.parts = which.serial;
-            e.setPipeline(switch (which) {
+            e.setPipeline(if (two) |k| switch (which) {
+                .reference => unreachable,
+                .fast => k.fast,
+                .serial => k.serial,
+                .fast32 => k.tg32,
+                .serial32 => k.serial_tg32,
+            } else switch (which) {
                 .reference => self.experts,
                 .fast => self.experts_fast,
                 .serial => self.experts_serial,
