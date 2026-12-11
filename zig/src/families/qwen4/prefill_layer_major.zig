@@ -25,6 +25,11 @@ pub fn moeSgEnabled() bool {
     return !std.mem.eql(u8, std.mem.span(raw), "0");
 }
 
+pub fn p1WideEnabled() bool {
+    const raw = std.c.getenv("TF_QWEN4_PREFILL_P1_WIDE") orelse return true;
+    return !std.mem.eql(u8, std.mem.span(raw), "0");
+}
+
 pub fn enabled() bool {
     const raw = std.c.getenv("TF_QWEN4_PREFILL_LAYER_MAJOR") orelse return true;
     return !std.mem.eql(u8, std.mem.span(raw), "0");
@@ -218,51 +223,162 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
     var ns_pass1: u64 = 0;
     var ns_pass2: u64 = 0;
 
+    const p1_wide = moe_sg and p1WideEnabled() and n >= 64;
+    var p1_scratch = e.scratch;
+    if (p1_wide) {
+        p1_scratch.buffer = buf;
+        p1_scratch.capacity = base_sg + act_bytes + ys_bytes;
+        p1_scratch.used = base_sg;
+        p1_scratch.peak = base_sg;
+    }
+    var ops_p1 = ops;
+    ops_p1.scratch = &p1_scratch;
+    const chunk_p1: usize = if (n >= 128) 128 else 64;
+
     for (geometry.layers, 0..) |layer, i| {
         const tp1 = if (profile) @TypeOf(ec.*).now() else 0;
         const l = state.layout.layers[i];
         const r = e.model.layers[i].routed orelse return error.Qwen4RoutedLayer;
         const pools = r.pools orelse return error.Qwen4RoutedLayer;
 
-        // Pass 1: PLE + Attention + MLP HC + Router across all chunks for layer i.
+        // Pass 1: PLE + Attention + MLP HC + Router across all tokens for layer i.
         var off: usize = 0;
-        while (off < n) : (off += chunk) {
-            const len = @min(chunk, n - off);
-            const src_frame: usize = if (state.lean) 2 else len + 1;
-            state.base_pos = start_pos + off;
-            state.pos = start_pos + off;
-            state.rows = len;
-            state.recorded[i] = false;
-
-            try e.scratch.rewind(0);
-            ops.hc_normed = null;
-            var h_c = rowsOf(h_all, off, len);
-
+        if (p1_wide) {
             if (layer.ple) {
-                h_c = try ops.ple(i, state, tokens[off..][0..len], h_c);
-                try copyLayerRange(e.backend, state, src_frame, l.ple);
+                while (off < n) : (off += chunk) {
+                    const len = @min(chunk, n - off);
+                    const src_frame: usize = if (state.lean) 2 else len + 1;
+                    state.base_pos = start_pos + off;
+                    state.pos = start_pos + off;
+                    state.rows = len;
+                    state.recorded[i] = false;
+                    try e.scratch.rewind(0);
+                    ops.hc_normed = null;
+                    _ = try ops.ple(i, state, tokens[off..][0..len], rowsOf(h_all, off, len));
+                    try copyLayerRange(e.backend, state, src_frame, l.ple);
+                }
             }
-            const attn = try hyper(&ops, geometry, i, .attention, h_c, true);
-            const branch = switch (layer.kind) {
-                .linear_attention => try ops.delta(i, state, attn.mixed),
-                .indexed_attention => try ops.indexed(i, state, attn.mixed),
-            };
-            if (layer.kind == .linear_attention) {
-                try copyLayerRange(e.backend, state, src_frame, l.conv);
-                try copyLayerRange(e.backend, state, src_frame, l.recurrent);
+
+            // 1b. Attention HC in chunk_p1 batches (hits simdgroup_matrix GEMM).
+            off = 0;
+            while (off < n) : (off += chunk_p1) {
+                const len = @min(chunk_p1, n - off);
+                try p1_scratch.rewind(base_sg);
+                ops_p1.hc_normed = null;
+                const attn = try hyper(&ops_p1, geometry, i, .attention, rowsOf(h_all, off, len), true);
+                const mix_c = rowsOf(mix_all, off, len);
+                const inj_c = rowsOf(inj_all, off, len);
+                try e.backend.copy(mix_c.buffer, mix_c.offset, attn.mixed.buffer, attn.mixed.offset, len * c.hidden * 2);
+                try e.backend.copy(inj_c.buffer, inj_c.offset, attn.injection.?.buffer, attn.injection.?.offset, len * c.streams * 2);
             }
-            h_c = try ops.writeback(h_c, branch, attn.injection.?);
-            const mlp = try hyper(&ops, geometry, i, .mlp, h_c, true);
-            try ops.flushWriteback();
 
-            const mix_c = rowsOf(mix_all, off, len);
-            const inj_c = rowsOf(inj_all, off, len);
-            try e.backend.copy(mix_c.buffer, mix_c.offset, mlp.mixed.buffer, mlp.mixed.offset, len * c.hidden * 2);
-            try e.backend.copy(inj_c.buffer, inj_c.offset, mlp.injection.?.buffer, mlp.injection.?.offset, len * c.streams * 2);
+            // 1c. Attention / GDN: batched input/output Q8 GEMM (chunk_p1), recurrence/attention in chunk=16 sub-chunks.
+            off = 0;
+            while (off < n) : (off += chunk_p1) {
+                const len = @min(chunk_p1, n - off);
+                try p1_scratch.rewind(base_sg);
+                ops_p1.hc_normed = null;
+                const x_p = rowsOf(mix_all, off, len);
+                switch (e.model.layers[i].mixer) {
+                    .linear => |w| {
+                        const input = try ops_p1.pack(x_p, &.{ w.qkv, w.z, w.b, w.a });
+                        const out = try p1_scratch.take(len, c.valueWidth(), .bf16);
+                        const sums = try p1_scratch.take(len, c.valueWidth() / 32, .f32);
+                        const prev_last_only = if (@hasField(G, "gdn_last_only")) e.gpu.gdn_last_only else false;
+                        if (@hasField(G, "gdn_last_only")) e.gpu.gdn_last_only = true;
+                        defer if (@hasField(G, "gdn_last_only")) {
+                            e.gpu.gdn_last_only = prev_last_only;
+                        };
+                        var sub: usize = 0;
+                        while (sub < len) : (sub += chunk) {
+                            const slen = @min(chunk, len - sub);
+                            const src_frame: usize = if (state.lean) 2 else slen + 1;
+                            state.base_pos = start_pos + off + sub;
+                            state.pos = start_pos + off + sub;
+                            state.rows = slen;
+                            state.recorded[i] = false;
+                            try e.gpu.delta(w, state, i, rowsOf(input, sub, slen), rowsOf(out, sub, slen), rowsOf(sums, sub, slen));
+                            try state.captured(i);
+                            try copyLayerRange(e.backend, state, src_frame, l.conv);
+                            try copyLayerRange(e.backend, state, src_frame, l.recurrent);
+                        }
+                        try e.gpu.project(w.out, out, rowsOf(y_all, off, len));
+                    },
+                    .indexed => |w| {
+                        const input = try ops_p1.pack(x_p, &.{ w.q, w.k, w.v, w.index });
+                        const out = try p1_scratch.take(len, c.heads * c.head_dim, .bf16);
+                        var sub: usize = 0;
+                        while (sub < len) : (sub += chunk) {
+                            const slen = @min(chunk, len - sub);
+                            try e.scratch.rewind(0);
+                            state.base_pos = start_pos + off + sub;
+                            state.pos = start_pos + off + sub;
+                            state.rows = slen;
+                            state.recorded[i] = false;
+                            try e.gpu.indexed(&e.scratch, w, state, i, rowsOf(input, sub, slen), rowsOf(out, sub, slen));
+                            try state.captured(i);
+                        }
+                        try e.gpu.project(w.out, out, rowsOf(y_all, off, len));
+                    },
+                }
+            }
 
-            const logits = try e.scratch.take(len, c.experts + 1, .f32);
-            try e.gpu.routerLogits(r.router, r.shared_gate, mlp.mixed, logits);
-            try e.gpu.moeRoute(logits, rowsOf(picks_all, off, len), rowsOf(weights_all, off, len), c.experts, c.top_k);
+            // 1d. Writeback + MLP HC + Router in chunk_p1 batches.
+            off = 0;
+            while (off < n) : (off += chunk_p1) {
+                const len = @min(chunk_p1, n - off);
+                try p1_scratch.rewind(base_sg);
+                ops_p1.hc_normed = null;
+                const h_c = try ops_p1.writeback(rowsOf(h_all, off, len), rowsOf(y_all, off, len), rowsOf(inj_all, off, len));
+                const mlp = try hyper(&ops_p1, geometry, i, .mlp, h_c, true);
+                try ops_p1.flushWriteback();
+                const mix_c = rowsOf(mix_all, off, len);
+                const inj_c = rowsOf(inj_all, off, len);
+                try e.backend.copy(mix_c.buffer, mix_c.offset, mlp.mixed.buffer, mlp.mixed.offset, len * c.hidden * 2);
+                try e.backend.copy(inj_c.buffer, inj_c.offset, mlp.injection.?.buffer, mlp.injection.?.offset, len * c.streams * 2);
+                const logits = try p1_scratch.take(len, c.experts + 1, .f32);
+                try e.gpu.routerLogits(r.router, r.shared_gate, mlp.mixed, logits);
+                try e.gpu.moeRoute(logits, rowsOf(picks_all, off, len), rowsOf(weights_all, off, len), c.experts, c.top_k);
+            }
+        } else {
+            while (off < n) : (off += chunk) {
+                const len = @min(chunk, n - off);
+                const src_frame: usize = if (state.lean) 2 else len + 1;
+                state.base_pos = start_pos + off;
+                state.pos = start_pos + off;
+                state.rows = len;
+                state.recorded[i] = false;
+
+                try e.scratch.rewind(0);
+                ops.hc_normed = null;
+                var h_c = rowsOf(h_all, off, len);
+
+                if (layer.ple) {
+                    h_c = try ops.ple(i, state, tokens[off..][0..len], h_c);
+                    try copyLayerRange(e.backend, state, src_frame, l.ple);
+                }
+                const attn = try hyper(&ops, geometry, i, .attention, h_c, true);
+                const branch = switch (layer.kind) {
+                    .linear_attention => try ops.delta(i, state, attn.mixed),
+                    .indexed_attention => try ops.indexed(i, state, attn.mixed),
+                };
+                if (layer.kind == .linear_attention) {
+                    try copyLayerRange(e.backend, state, src_frame, l.conv);
+                    try copyLayerRange(e.backend, state, src_frame, l.recurrent);
+                }
+                h_c = try ops.writeback(h_c, branch, attn.injection.?);
+                const mlp = try hyper(&ops, geometry, i, .mlp, h_c, true);
+                try ops.flushWriteback();
+
+                const mix_c = rowsOf(mix_all, off, len);
+                const inj_c = rowsOf(inj_all, off, len);
+                try e.backend.copy(mix_c.buffer, mix_c.offset, mlp.mixed.buffer, mlp.mixed.offset, len * c.hidden * 2);
+                try e.backend.copy(inj_c.buffer, inj_c.offset, mlp.injection.?.buffer, mlp.injection.?.offset, len * c.streams * 2);
+
+                const logits = try e.scratch.take(len, c.experts + 1, .f32);
+                try e.gpu.routerLogits(r.router, r.shared_gate, mlp.mixed, logits);
+                try e.gpu.moeRoute(logits, rowsOf(picks_all, off, len), rowsOf(weights_all, off, len), c.experts, c.top_k);
+            }
         }
 
         // Single drain + single deduplicated expert demand for layer i across all N tokens.

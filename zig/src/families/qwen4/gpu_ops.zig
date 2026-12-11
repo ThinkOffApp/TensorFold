@@ -158,7 +158,7 @@ pub fn Ops(comptime G: type) type {
             stages.at(if (b == .readout) .head else .mixer);
             const h = o.hc(layer, b);
             if (comptime fusing) if (o.fuses()) {
-                if (p == .down and o.gpu.fusesDownInject(h.down, h.inject)) {
+                if (p == .down and x.rows < 64 and o.gpu.fusesDownInject(h.down, h.inject)) {
                     // The down and inject projections and both activations: one dispatch. hcActivate and
                     // hcInjection then hand back these outputs.
                     if (o.fused_low != null or o.fused_inj != null or o.fused_inj_out != null) return error.Qwen4FusedOrder;
@@ -169,7 +169,7 @@ pub fn Ops(comptime G: type) type {
                     o.fused_inj = inj;
                     return low;
                 }
-                if (p == .up and o.gpu.fusesUpMix(h.up)) if (o.hc_normed) |normed| {
+                if (p == .up and x.rows < 64 and o.gpu.fusesUpMix(h.up)) if (o.hc_normed) |normed| {
                     // The up projection and the mix: one dispatch. `up` keeps its place (unwritten); hcMix
                     // hands back the mix.
                     if (o.fused_mix != null) return error.Qwen4FusedOrder;
