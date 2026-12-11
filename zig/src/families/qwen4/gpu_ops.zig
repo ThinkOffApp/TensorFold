@@ -517,7 +517,7 @@ pub fn Ops(comptime G: type) type {
             const n = rows * slots;
             const out = try o.take(rows, c.hidden);
             const mark = o.scratch.used;
-            stages.at(.mixer);
+            stages.at(.router);
             const cached = comptime @TypeOf(pools.cache) != ?*anyopaque;
             // With the cache, the next layer's router also runs on this layer's input (its prediction of the next
             // layer's experts); its picks share the one drain and are read ahead while this layer's experts run.

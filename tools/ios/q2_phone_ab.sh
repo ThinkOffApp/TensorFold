@@ -22,6 +22,11 @@
 #   (MTP_PROMPT) with MTP off, on (TF_QWEN4_MTP=1, one token drafted a forward), off, on. MTP needs the model's own
 #   tokens, so its runs are chat turns, not forced ids. Each turn prints QWEN4_DECODE (TF_QWEN4_DECODE_LOG=1):
 #   tokens a forward, decode tok/s, GPU ms a forward (and a token, computed); the replies must be the same.
+#   SEQ=stages: instead, one forced 400-token decode with the 2-bit file (Q2_FILE, default as for mtp) and the
+#   per-stage GPU timing on (TF_QWEN4_GPU_STAGES=STAGES_LEVEL, default 3: every dispatch its own compute pass with
+#   a GPU timestamp at its start and end, so the routed experts split into gate/up/SwiGLU/down and the lm_head is a
+#   line of its own; 1: by stage only, fewer passes). The QWEN4_GPU_STAGES lines go into the summary; with
+#   MODEL_HOST_DIR (the checkpoint on this Mac) tools/ios/decode_bytes.py sets each stage's bytes beside its time.
 # Output: OUT_DIR/<run>.log (the app's console) and OUT_DIR/summary.txt.
 set -u
 dev=${1:?DEVICE}; out=${2:?OUT_DIR}
@@ -135,6 +140,18 @@ if [[ ${SEQ:-q2} == mtp ]]; then
   for name in chat_mtp1a chat_mtp0b chat_mtp1b; do
     [[ "$(reply_of $name)" == "$ref" ]] && say "reply $name: same as chat_mtp0a" || say "reply $name: DIFFERS from chat_mtp0a"
   done
+  say "done $(date '+%H:%M:%S'); logs in $out"
+  exit 0
+fi
+if [[ ${SEQ:-q2} == stages ]]; then
+  q2_file=${Q2_FILE:-Qwen4-35B-A3B-NVFP4.experts_q2}
+  level=${STAGES_LEVEL:-3}
+  launch forced_stages 1 "$forced,\"TF_QWEN4_EXPERT_Q2_FILE\":$(json_str "$q2_file"),\"TF_QWEN4_GPU_STAGES\":\"$level\"" || exit $?
+  report_forced forced_stages
+  $G -E '^QWEN4_GPU_STAGES' "$out/forced_stages.log" | sed 's/^/   /' | tee -a "$summary"
+  if [[ -n ${MODEL_HOST_DIR:-} ]]; then
+    ${PYTHON:-/opt/homebrew/bin/python3.13} -I "${0:A:h}/decode_bytes.py" "$MODEL_HOST_DIR" "$out/forced_stages.log" | sed 's/^/   /' | tee -a "$summary"
+  fi
   say "done $(date '+%H:%M:%S'); logs in $out"
   exit 0
 fi

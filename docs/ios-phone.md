@@ -197,6 +197,8 @@ TF_QWEN4_EXPERT_CACHE_MB=1536
 
 `TF_QWEN4_EXPERT_Q2_FILE=NAME` (with `TF_QWEN4_EXPERT_Q2=1`) reads the 2-bit codes from a pre-converted file instead of converting the 4-bit codes on each miss: a bare name is looked up in the model folder, and `TF_QWEN4_EXPERT_Q2_WRITE=1` writes it once (7.53 GiB for Qwen4-35B-A3B; the slots hold the same bytes either way, so replies are identical). `TF_QWEN4_EXPERT_READ_TIME=1` prints the reader threads' pread and conversion time at close (`QWEN4_EXPERT_READ_TIME`). `TF_QWEN4_AUTOFLASH=1` (test app) or `qwen4-app-check MODEL_DIR flash` reads every routed expert through the cache's reader pool with no GPU work and prints the flash read speed (`QWEN4_FLASH`: a cold pass, the same bytes again, a shuffled pass).
 
+Where a decode token's GPU time goes: `TF_QWEN4_GPU_STAGES=1` (off by default; the tokens are the same) puts a GPU timestamp at each compute pass's start and end and prints, at close, the time a token by stage (`QWEN4_GPU_STAGES_SUMMARY`: mixer, router, attention, gdn, shared, ahead, early and late routed experts, head); `3` gives every dispatch its own pass and adds a line per kernel (the routed gate, up, SwiGLU and down, the lm_head), at about 5% more GPU time on the Mac. `SEQ=stages tools/ios/q2_phone_ab.sh` runs one forced 400-token decode with it and the 2-bit file. `tools/ios/decode_bytes.py MODEL_DIR [LOG]` counts the bytes each stage reads a token in the iPhone profile (resident Q8, 2-bit expert slots, the lm_head) and, given a level-3 log, sets them beside the measured times.
+
 ---
 
 ## Verifying on macOS

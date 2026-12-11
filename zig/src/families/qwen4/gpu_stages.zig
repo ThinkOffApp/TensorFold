@@ -12,8 +12,8 @@
 //! load and one at each resolve. Without the timestamp counter set, stage sampling or a plain (Metal 3) queue the
 //! switch says so once and does nothing.
 //!
-//! The stages: ple; mixer (both hyper-connection mixers of a layer, the deferred writebacks they apply, the router
-//! and the route); attention (indexed) and gdn (linear), each with its input pack and output projection; dense (a
+//! The stages: ple; mixer (both hyper-connection mixers of a layer and the deferred writebacks they apply); router
+//! (the router's logits and the route, with the next layer's when both run here); attention (indexed) and gdn (linear), each with its input pack and output projection; dense (a
 //! dense feed-forward); shared (the shared expert); ahead (TF_QWEN4_EXPERT_FORECAST_SRC=1's prediction); early (the
 //! routed experts before the gate's wait, TF_QWEN4_EXPERT_SPLIT) and late (the routed experts after it, and the
 //! combine); head (the readout mixer and the head). Blits are in no stage; `blits` counts them. Beside each stage's
@@ -29,7 +29,7 @@
 //! an idle costs the work that follows it. Blits between two passes are inside their gap.
 const std = @import("std");
 
-pub const Stage = enum { other, ple, mixer, attention, gdn, dense, shared, ahead, early, late, head };
+pub const Stage = enum { other, ple, mixer, router, attention, gdn, dense, shared, ahead, early, late, head };
 const stages = std.enums.values(Stage);
 const places = 12;
 const cap = 2040; // passes sampled between two drains: two 8-byte samples each, in a 32 KiB sample buffer
