@@ -287,7 +287,9 @@ struct Exl3EpiCombineArgs { uint rows, topk, hidden, experts; };
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
     uint t [[thread_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
   const uint pair = tg.y, base = tg.x * 128u;
-  const device TfExl3Expert* d = (sg == 0u ? desc_g : desc_u) + ids[pair];
+  const uint expert = ids[pair];
+  if (expert == 0xffffffffu) return;
+  const device TfExl3Expert* d = (sg == 0u ? desc_g : desc_u) + expert;
   const device float* sums = sg == 0u ? sums_g : sums_u;
   threadgroup float rot[2][128];
   float v[4];

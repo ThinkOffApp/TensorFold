@@ -54,6 +54,11 @@ pub fn Backend(comptime metal: type) type {
             @memcpy(buffer.contents()[0..bytes.len], bytes);
             return buffer;
         }
+        /// Load-time placement straight into a shared buffer that no queued work reads yet.
+        pub fn fill(self: *Self, to: Buffer, offset: usize, bytes: []const u8) !void {
+            try self.span(to, offset, bytes.len);
+            @memcpy(to.contents()[offset..][0..bytes.len], bytes);
+        }
         /// A retained command buffer owns the immutable staging buffer after its blit has been encoded.
         pub fn write(self: *Self, to: Buffer, offset: usize, bytes: []const u8) !void {
             try self.span(to, offset, bytes.len);

@@ -85,7 +85,10 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             slot.has_logits = true;
         }
         fn prefill(p: *anyopaque, s: *L.Stream) !void {
-            while (!try step(p, s, 0)) {}
+            while (!s.yields()) if (try step(p, s, 0)) return; // a warm pass steps aside between chunks
+            const lane = try self(p).find(s);
+            s.keepInterruptedPrefill(@intCast(lane.filled)); // the cache keeps what it filled
+            return error.Yielded;
         }
         /// One prompt-pass chunk of the engine's own window. `_: u32` keeps that window's grid.
         fn step(p: *anyopaque, s: *L.Stream, _: u32) !bool {

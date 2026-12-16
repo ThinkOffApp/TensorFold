@@ -110,12 +110,14 @@ pub fn decodeRowsBf16(
     }
 }
 
-pub const EmbedFormat = enum { bf16, fp8, nvfp4, exl3 };
+pub const EmbedFormat = enum { bf16, fp8, nvfp4, exl3, exl3_ring };
 
 pub const TargetFormat = struct {
     fp8_attn: bool = false,
     fp8_unembed: bool = false,
     fp8_embed: bool = false,
+    exl3_attn: bool = false,
+    exl3_unembed: bool = false,
     embed_format: EmbedFormat = .bf16,
 };
 
@@ -150,9 +152,12 @@ pub fn detectTargetFormat(gpa: std.mem.Allocator, files: []const [:0]const u8) !
     defer arena.deinit();
     var embed_dtype: ?st.DType = null;
     var embed_exl3 = false;
+    var embed_signs = false;
     var unembed_dtype: ?st.DType = null;
+    var unembed_exl3 = false;
     var attn_fp8: usize = 0;
     var attn_bf16: usize = 0;
+    var attn_exl3: usize = 0;
     for (files) |path| {
         const entries = try parseHeaderFd(arena.allocator(), path, "model.llm.");
         var it = entries.iterator();
@@ -163,15 +168,23 @@ pub fn detectTargetFormat(gpa: std.mem.Allocator, files: []const [:0]const u8) !
                 embed_dtype = dtype;
             } else if (std.mem.eql(u8, key, "model.llm.embed.trellis")) {
                 embed_exl3 = true;
+            } else if (std.mem.eql(u8, key, "model.llm.embed.signs")) {
+                embed_signs = true;
             } else if (std.mem.eql(u8, key, unembed_name)) {
                 unembed_dtype = dtype;
+            } else if (std.mem.eql(u8, key, "model.llm.unembed.trellis")) {
+                unembed_exl3 = true;
+            } else if (std.mem.endsWith(u8, key, ".trellis") and std.mem.indexOf(u8, key, ".attn.") != null) {
+                attn_exl3 += 1;
             } else if (isAttnDenseName(key)) {
                 if (dtype == .f8_e4m3) attn_fp8 += 1 else if (dtype == .bf16) attn_bf16 += 1 else return error.UnexpectedInkling2Tensor;
             }
         }
     }
     if (attn_fp8 > 0 and attn_bf16 > 0) return error.UnexpectedInkling2Tensor;
-    const embed_format: EmbedFormat = if (embed_exl3)
+    const embed_format: EmbedFormat = if (embed_exl3 and embed_signs)
+        .exl3_ring
+    else if (embed_exl3)
         .exl3
     else if (embed_dtype == .u8)
         .nvfp4
@@ -183,6 +196,8 @@ pub fn detectTargetFormat(gpa: std.mem.Allocator, files: []const [:0]const u8) !
         .fp8_attn = attn_fp8 > 0,
         .fp8_unembed = unembed_dtype == .f8_e4m3,
         .fp8_embed = embed_format == .fp8,
+        .exl3_attn = attn_exl3 > 0,
+        .exl3_unembed = unembed_exl3,
         .embed_format = embed_format,
     };
 }

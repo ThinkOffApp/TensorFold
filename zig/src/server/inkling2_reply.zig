@@ -147,6 +147,7 @@ fn finishTool(a: Allocator, payload: []const u8, tools: []const Value, calls: *s
         }
     }
     if (!offered) {
+        @import("log.zig").line("inkling2 tool call rejected: unoffered tool '{s}' ({d} offered)", .{ name, tools.len });
         rejected.* += 1;
         return;
     }

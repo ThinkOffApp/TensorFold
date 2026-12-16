@@ -275,6 +275,10 @@ FUSE_DECODE(BF16, 16, false)
 FUSE_DECODE(BF16, 16, true)
 FUSE_DECODE(BF16, 32, false)
 FUSE_DECODE(BF16, 32, true)
+FUSE_DECODE(FP8G, 16, false)
+FUSE_DECODE(FP8G, 16, true)
+FUSE_DECODE(FP8G, 32, false)
+FUSE_DECODE(FP8G, 32, true)
 #undef FUSE_DECODE
 // Prompt tiles retain the same m16n8k16 chains and fused slice boundaries as the 64x64 instances.
 #define BF16_PROMPT(F32, FUSE) \
@@ -317,6 +321,211 @@ __global__ void __launch_bounds__(256, 2) qmmf_prompt_k32_kernel(
 BF16_K32(false)
 BF16_K32(true)
 #undef BF16_K32
+
+// Native W8A8 FP8 Tensor Core 64x128 prompt tile for FP8G weights: 3 stages = 49.5 KiB SMEM, ~76 regs -> 2 blocks/SM, zero spills.
+struct PromptFp8gTile {
+    static constexpr int BM = 64, BN = 128, WM = 2, WN = 4, STAGES = 3;
+    static constexpr int THREADS = WM * WN * 32;
+    static constexpr int MT = BM / WM / 16;
+    static constexpr int NT = BN / WN / 8;
+    static constexpr int ROW = GS * 2;
+    static constexpr int CHUNKS = ROW / 16;
+    static constexpr int X = BM * ROW;
+    static constexpr int W = BN * GS;
+    static constexpr int S = BN * 4;
+    static constexpr int STAGE = (X + W + S + 127) / 128 * 128;
+    static constexpr int SMEM = STAGES * STAGE;
+};
+static_assert(PromptFp8gTile::SMEM == 50688, "FP8G 64x128 3-stage shared bytes");
+
+#if __CUDA_ARCH__ >= 890
+__device__ __forceinline__ float4 bf16x2_pair_to_f4(uint32_t u0, uint32_t u1) {
+    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u0));
+    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u1));
+    return make_float4(f0.x, f0.y, f1.x, f1.y);
+}
+__device__ __forceinline__ float max_abs_f4_(float4 f) {
+    return fmaxf(fmaxf(fabsf(f.x), fabsf(f.y)), fmaxf(fabsf(f.z), fabsf(f.w)));
+}
+__device__ __forceinline__ uint32_t f4_to_e4m3x4_(float4 f, float inv) {
+    uint16_t e0, e1;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e0) : "f"(f.x * inv), "f"(f.y * inv));
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e1) : "f"(f.z * inv), "f"(f.w * inv));
+    return static_cast<uint32_t>(e0) | (static_cast<uint32_t>(e1) << 16);
+}
+__device__ __forceinline__ void mma_fp8_zero_(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    const float z = 0.0f;
+    asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %10, %10, %10};\n"
+        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "f"(z));
+}
+__device__ __forceinline__ void mma_fp8_acc_(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+#endif
+
+template <bool F32>
+__device__ __forceinline__ void qmmf_prompt_fp8g_kernel(
+        const __nv_bfloat16* __restrict__ x, const unsigned char* __restrict__ w, const uint8_t* __restrict__ bs,
+        float scale, void* __restrict__ out, float* __restrict__ part, int M, int N, int K, int SK, int npad, int ldx,
+        int group) {
+    (void)part; (void)SK; (void)npad;
+    using T = PromptFp8gTile;
+    extern __shared__ __align__(128) unsigned char buf[];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = warp / T::WN, wn = warp % T::WN;
+    const int KG = K / GS;
+    const int2 at = tile_of(blockIdx.x, M, N, T::BM, T::BN, group);
+    const int m0 = at.x, n0 = at.y;
+    auto stage = [&](int s) { return buf + s * T::STAGE; };
+    auto load = [&](int s, int g) {
+        unsigned char* p = stage(s);
+        for (int c = tid; c < T::BM * T::CHUNKS; c += T::THREADS) {
+            const int r = c / T::CHUNKS, ch = c % T::CHUNKS;
+            const int row = min(m0 + r, M - 1);
+            cp16z(p + r * T::ROW + swz<T::CHUNKS>(r, ch) * 16, x + static_cast<size_t>(row) * ldx + g * GS + ch * 8,
+                  m0 + r < M);
+        }
+        unsigned char* pw = p + T::X;
+        constexpr int TILE_BYTES = 64 * GS;
+        for (int c = tid; c < T::W / 16; c += T::THREADS) {
+            const int t = c / (TILE_BYTES / 16), off = c % (TILE_BYTES / 16);
+            cp16(pw + c * 16, w + (static_cast<size_t>(n0 / 64 + t) * KG + g) * TILE_BYTES + off * 16);
+        }
+        unsigned char* ps = pw + T::W;
+        constexpr int STILE_BYTES = 64 * 4;
+        for (int c = tid; c < T::S / 16; c += T::THREADS) {
+            const int t = c / (STILE_BYTES / 16), off = c % (STILE_BYTES / 16);
+            cp16(ps + c * 16, bs + (static_cast<size_t>(n0 / 64 + t) * KG + g) * STILE_BYTES + off * 16);
+        }
+    };
+    float acc[T::MT][T::NT][4];
+#pragma unroll
+    for (int i = 0; i < T::MT; ++i)
+#pragma unroll
+        for (int j = 0; j < T::NT; ++j)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
+#pragma unroll
+    for (int s = 0; s < T::STAGES - 1; ++s) {
+        if (s < KG) load(s, s);
+        commit();
+    }
+    for (int it = 0; it < KG; ++it) {
+        wait<T::STAGES - 2>();
+        __syncthreads();
+        const int next = it + T::STAGES - 1;
+        if (next < KG) load(next % T::STAGES, next);
+        commit();
+        const unsigned char* p = stage(it % T::STAGES);
+        const unsigned char* pw = p + T::X;
+        const uint8_t* ps = pw + T::W;
+        uint4 wq[T::NT];
+        float s0[T::NT], s1[T::NT];
+#pragma unroll
+        for (int j = 0; j < T::NT; ++j) {
+            const int jj = wn * T::NT + j;
+            const int col = wn * (T::BN / T::WN) + j * 8 + (lane & 3) * 2;
+            const uint2 sv = *reinterpret_cast<const uint2*>(ps + col * 4);
+            s0[j] = __uint_as_float(sv.x);
+            s1[j] = __uint_as_float(sv.y);
+            wq[j] = reinterpret_cast<const uint4*>(pw)[jj * 32 + lane];
+        }
+#if __CUDA_ARCH__ >= 890
+        uint32_t qa0[T::MT][4], qa1[T::MT][4];
+        float xsa[T::MT], xsb[T::MT];
+#pragma unroll
+        for (int i = 0; i < T::MT; ++i) {
+            uint32_t a0[4], a1[4], a2[4], a3[4];
+            const int r = wm * (T::BM / T::WM) + i * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+            ldmatrix4(a0, p + r * T::ROW + swz<T::CHUNKS>(r, 0 + (lane >> 4)) * 16);
+            ldmatrix4(a1, p + r * T::ROW + swz<T::CHUNKS>(r, 2 + (lane >> 4)) * 16);
+            ldmatrix4(a2, p + r * T::ROW + swz<T::CHUNKS>(r, 4 + (lane >> 4)) * 16);
+            ldmatrix4(a3, p + r * T::ROW + swz<T::CHUNKS>(r, 6 + (lane >> 4)) * 16);
+            const float4 fa0 = bf16x2_pair_to_f4(a0[0], a0[2]);
+            const float4 fa1 = bf16x2_pair_to_f4(a1[0], a1[2]);
+            const float4 fa2 = bf16x2_pair_to_f4(a2[0], a2[2]);
+            const float4 fa3 = bf16x2_pair_to_f4(a3[0], a3[2]);
+            const float4 fb0 = bf16x2_pair_to_f4(a0[1], a0[3]);
+            const float4 fb1 = bf16x2_pair_to_f4(a1[1], a1[3]);
+            const float4 fb2 = bf16x2_pair_to_f4(a2[1], a2[3]);
+            const float4 fb3 = bf16x2_pair_to_f4(a3[1], a3[3]);
+            float ama = fmaxf(fmaxf(max_abs_f4_(fa0), max_abs_f4_(fa1)), fmaxf(max_abs_f4_(fa2), max_abs_f4_(fa3)));
+            float amb = fmaxf(fmaxf(max_abs_f4_(fb0), max_abs_f4_(fb1)), fmaxf(max_abs_f4_(fb2), max_abs_f4_(fb3)));
+            ama = fmaxf(ama, __shfl_xor_sync(0xffffffffu, ama, 1));
+            ama = fmaxf(ama, __shfl_xor_sync(0xffffffffu, ama, 2));
+            amb = fmaxf(amb, __shfl_xor_sync(0xffffffffu, amb, 1));
+            amb = fmaxf(amb, __shfl_xor_sync(0xffffffffu, amb, 2));
+            const float inva = ama > 0.0f ? (448.0f / ama) : 0.0f;
+            const float invb = amb > 0.0f ? (448.0f / amb) : 0.0f;
+            xsa[i] = ama * (1.0f / 448.0f);
+            xsb[i] = amb * (1.0f / 448.0f);
+            qa0[i][0] = f4_to_e4m3x4_(fa0, inva);
+            qa0[i][1] = f4_to_e4m3x4_(fb0, invb);
+            qa0[i][2] = f4_to_e4m3x4_(fa1, inva);
+            qa0[i][3] = f4_to_e4m3x4_(fb1, invb);
+            qa1[i][0] = f4_to_e4m3x4_(fa2, inva);
+            qa1[i][1] = f4_to_e4m3x4_(fb2, invb);
+            qa1[i][2] = f4_to_e4m3x4_(fa3, inva);
+            qa1[i][3] = f4_to_e4m3x4_(fb3, invb);
+        }
+#pragma unroll
+        for (int j = 0; j < T::NT; ++j) {
+#pragma unroll
+            for (int i = 0; i < T::MT; ++i) {
+                float d[4];
+                mma_fp8_zero_(d, qa0[i], wq[j].x, wq[j].y);
+                mma_fp8_acc_(d, qa1[i], wq[j].z, wq[j].w);
+                acc[i][j][0] = __fmaf_rn(d[0], s0[j] * xsa[i], acc[i][j][0]);
+                acc[i][j][1] = __fmaf_rn(d[1], s1[j] * xsa[i], acc[i][j][1]);
+                acc[i][j][2] = __fmaf_rn(d[2], s0[j] * xsb[i], acc[i][j][2]);
+                acc[i][j][3] = __fmaf_rn(d[3], s1[j] * xsb[i], acc[i][j][3]);
+            }
+        }
+#endif
+    }
+    wait<0>();
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < T::MT; ++i)
+#pragma unroll
+        for (int j = 0; j < T::NT; ++j) {
+            const int col = n0 + wn * (T::BN / T::WN) + j * 8 + (lane & 3) * 2;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int row = m0 + wm * (T::BM / T::WM) + i * 16 + (lane >> 2) + h * 8;
+                if (row >= M) continue;
+                const float v0 = acc[i][j][2 * h] * scale, v1 = acc[i][j][2 * h + 1] * scale;
+                if constexpr (F32) {
+                    float* dst = reinterpret_cast<float*>(out) + static_cast<size_t>(row) * N + col;
+                    if (col < N) dst[0] = v0;
+                    if (col + 1 < N) dst[1] = v1;
+                } else {
+                    __nv_bfloat16* dst = reinterpret_cast<__nv_bfloat16*>(out) + static_cast<size_t>(row) * N + col;
+                    if (col + 1 < N && (N & 1) == 0)
+                        *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(v0, v1);
+                    else {
+                        if (col < N) dst[0] = __float2bfloat16_rn(v0);
+                        if (col + 1 < N) dst[1] = __float2bfloat16_rn(v1);
+                    }
+                }
+            }
+        }
+}
+extern "C" __global__ void __launch_bounds__(256, 2) tf_qmmf_prompt_fp8g_bf16(
+        const __nv_bfloat16* __restrict__ x, const unsigned char* __restrict__ w, const uint8_t* __restrict__ bs,
+        float scale, void* __restrict__ out, float* __restrict__ part, int M, int N, int K, int SK, int npad, int ldx,
+        int group) {
+    qmmf_prompt_fp8g_kernel<false>(x, w, bs, scale, out, part, M, N, K, SK, npad, ldx, group);
+}
+extern "C" __global__ void __launch_bounds__(256, 2) tf_qmmf_prompt_fp8g_f32(
+        const __nv_bfloat16* __restrict__ x, const unsigned char* __restrict__ w, const uint8_t* __restrict__ bs,
+        float scale, void* __restrict__ out, float* __restrict__ part, int M, int N, int K, int SK, int npad, int ldx,
+        int group) {
+    qmmf_prompt_fp8g_kernel<true>(x, w, bs, scale, out, part, M, N, K, SK, npad, ldx, group);
+}
 
 // A grouped launch's projection: weights, output, scale, shape, K slices, first block (qmmf_group.zig Seg).
 struct GroupSeg {

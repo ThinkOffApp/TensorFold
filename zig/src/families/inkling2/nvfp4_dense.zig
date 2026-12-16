@@ -210,7 +210,7 @@ pub fn selectDFlash2Bits(is_nvfp4: bool, q4_env: ?u32, q8_env: ?u32) ?u8 {
     return null;
 }
 
-pub const EmbedQuantKind = enum(u32) { nvfp4 = 0, exl3 = 1 };
+pub const EmbedQuantKind = enum(u32) { nvfp4 = 0, exl3 = 1, exl3_ring = 2 };
 pub const CodebookMode = enum(u32) { bf16 = 0, fp8 = 1, nvfp4 = 2 };
 
 pub const Exl3EmbedMeta = struct {

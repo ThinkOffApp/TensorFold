@@ -45,9 +45,76 @@ inline void exl3_sm_body(
   if (count == 0u || w0 >= a.n) return;
   const uint K = a.k;
   device const TfExl3Expert* d = descriptors + expert;
-  const uint steps = K / 128u;
   const ulong ks = d->tile_k_stride, ns = d->tile_n_stride;
   const uint tn0 = w0 / 16u;
+  const ulong mbase = ulong(expert) * a.cap;
+#if defined(EXL3_SM_STATIC_FAST) && (EXL3_SM_STATIC_FAST == 6) && defined(TF_INK_UNITS_CODEBOOK) && (TF_INK_UNITS_CODEBOOK == 2u)
+  if (MAX_M == 1u && count == 1u) {
+    // Stream-order 8-SG split-K M=1 matvec for 3-bit mul1 experts (avoids 15/16 zero-padded matmul2d on A20/M5).
+    const uint pair = members[mbase];
+    const uint col_lo = lane >> 2u;
+    const uint r_mid = lane & 3u;
+    const uint p0 = lane * 8u;
+    const uint start0 = ((p0 + 1u) * 3u + 768u - 16u) % 768u;
+    const uint wi0 = start0 >> 5u;
+    const uint off0 = start0 & 31u;
+    const uint wi1 = (wi0 + 1u == 24u) ? 0u : (wi0 + 1u);
+    const uint wi2 = (wi1 + 1u == 24u) ? 0u : (wi1 + 1u);
+    const uint sh_c = (32u - off0) & 31u;
+    const uint has_off = 0u - uint(off0 != 0u);
+    device const half* xp = X + ulong(exl3_x_row(pair, x_div)) * K;
+    device const uchar* col0 = d->trellis + ulong(tn0) * ns;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (uint kb = sg * 16u; kb < K; kb += 128u) {
+      device const uchar* base0 = col0 + ulong(kb >> 4u) * ks;
+      device const uint* t0 = reinterpret_cast<device const uint*>(base0);
+      device const uint* t1 = reinterpret_cast<device const uint*>(base0 + ns);
+      const half2 xlo = *reinterpret_cast<device const half2*>(xp + kb + (r_mid << 1u));
+      const half2 xhi = *reinterpret_cast<device const half2*>(xp + kb + (r_mid << 1u) + 8u);
+      const float x0 = float(xlo.x), x1 = float(xlo.y), x2 = float(xhi.x), x3 = float(xhi.y);
+      const uint a0 = t0[wi0], a1 = t0[wi1], a2 = t0[wi2];
+      const uint c0 = t1[wi0], c1 = t1[wi1], c2 = t1[wi2];
+      const ulong p6 = (ulong((a0 << off0) | ((a1 >> sh_c) & has_off)) << 32u) | ulong((a1 << off0) | ((a2 >> sh_c) & has_off));
+      const ulong q6 = (ulong((c0 << off0) | ((c1 >> sh_c) & has_off)) << 32u) | ulong((c1 << off0) | ((c2 >> sh_c) & has_off));
+      const ulong p6_2 = (p6 << 12u) | (ulong(a2 << off0) >> 20u);
+      const ulong q6_2 = (q6 << 12u) | (ulong(c2 << off0) >> 20u);
+      acc0 = fma(x0, float(exl3_sm_lutv(lut, 0u, uint(ushort(p6 >> 48u)))), acc0);
+      acc0 = fma(x1, float(exl3_sm_lutv(lut, 0u, uint(ushort(p6 >> 45u)))), acc0);
+      acc0 = fma(x2, float(exl3_sm_lutv(lut, 0u, uint(ushort(p6 >> 42u)))), acc0);
+      acc0 = fma(x3, float(exl3_sm_lutv(lut, 0u, uint(ushort(p6 >> 39u)))), acc0);
+      acc1 = fma(x0, float(exl3_sm_lutv(lut, 0u, uint(ushort(p6_2 >> 48u)))), acc1);
+      acc1 = fma(x1, float(exl3_sm_lutv(lut, 0u, uint(ushort(p6_2 >> 45u)))), acc1);
+      acc1 = fma(x2, float(exl3_sm_lutv(lut, 0u, uint(ushort(p6_2 >> 42u)))), acc1);
+      acc1 = fma(x3, float(exl3_sm_lutv(lut, 0u, uint(ushort(p6_2 >> 39u)))), acc1);
+      acc2 = fma(x0, float(exl3_sm_lutv(lut, 0u, uint(ushort(q6 >> 48u)))), acc2);
+      acc2 = fma(x1, float(exl3_sm_lutv(lut, 0u, uint(ushort(q6 >> 45u)))), acc2);
+      acc2 = fma(x2, float(exl3_sm_lutv(lut, 0u, uint(ushort(q6 >> 42u)))), acc2);
+      acc2 = fma(x3, float(exl3_sm_lutv(lut, 0u, uint(ushort(q6 >> 39u)))), acc2);
+      acc3 = fma(x0, float(exl3_sm_lutv(lut, 0u, uint(ushort(q6_2 >> 48u)))), acc3);
+      acc3 = fma(x1, float(exl3_sm_lutv(lut, 0u, uint(ushort(q6_2 >> 45u)))), acc3);
+      acc3 = fma(x2, float(exl3_sm_lutv(lut, 0u, uint(ushort(q6_2 >> 42u)))), acc3);
+      acc3 = fma(x3, float(exl3_sm_lutv(lut, 0u, uint(ushort(q6_2 >> 39u)))), acc3);
+    }
+    acc0 += simd_shuffle_xor(acc0, 1u); acc0 += simd_shuffle_xor(acc0, 2u);
+    acc1 += simd_shuffle_xor(acc1, 1u); acc1 += simd_shuffle_xor(acc1, 2u);
+    acc2 += simd_shuffle_xor(acc2, 1u); acc2 += simd_shuffle_xor(acc2, 2u);
+    acc3 += simd_shuffle_xor(acc3, 1u); acc3 += simd_shuffle_xor(acc3, 2u);
+    if (r_mid == 0u) {
+      part[sg * 32u + col_lo] = acc0;
+      part[sg * 32u + col_lo + 8u] = acc1;
+      part[sg * 32u + col_lo + 16u] = acc2;
+      part[sg * 32u + col_lo + 24u] = acc3;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      const float s0 = (part[0u * 32u + lane] + part[1u * 32u + lane]) + (part[2u * 32u + lane] + part[3u * 32u + lane]);
+      const float s1 = (part[4u * 32u + lane] + part[5u * 32u + lane]) + (part[6u * 32u + lane] + part[7u * 32u + lane]);
+      sums[ulong(pair) * a.n + w0 + lane] = s0 + s1;
+    }
+    return;
+  }
+#endif
+  const uint steps = K / 128u;
 #ifdef TF_INK_UNITS_CODEBOOK
   const uint cb = 0u;
 #else
@@ -55,7 +122,6 @@ inline void exl3_sm_body(
 #endif
   const short2 home = tfp::frag_home(ushort(lane));
   const uint hx = uint(home.x), hy = uint(home.y);
-  const ulong mbase = ulong(expert) * a.cap;
   const uint k_sg = sg * steps;
   device const uchar* r0 = d->trellis + ulong(k_sg) * ks + ulong(tn0) * ns;
   device const uchar* r1 = r0 + ns;
@@ -201,6 +267,87 @@ EXL3_SM_KERNEL(tf_exl3_units_v3_m1_1kb, 1u, 256)
 EXL3_SM_KERNEL(tf_exl3_units_v3_m2_2kb, 2u, 512)
 EXL3_SM_KERNEL(tf_exl3_units_v3_m4_4kb, 4u, 1024)
 EXL3_SM_KERNEL(tf_exl3_units_v3_m8_8kb, 8u, 2048)
+
+#if defined(EXL3_SM_STATIC_FAST) && (EXL3_SM_STATIC_FAST == 6) && defined(TF_INK_UNITS_CODEBOOK) && (TF_INK_UNITS_CODEBOOK == 2u)
+struct Exl3RoutedM1Args {
+  uint k, n, experts, x_div;
+};
+
+inline float exl3_mul1_bsum(uint s) {
+  const uint x = s * 0x83DCD12Du;
+  const uint t = (x & 0x00ff00ffu) + ((x >> 8u) & 0x00ff00ffu);
+  return float((t & 0xffffu) + (t >> 16u));
+}
+
+// Direct-dispatched 128-thread (4-SG) split-K M=1 matvec for 3-bit mul1 routed experts.
+// 1 tile (16 cols) per TG, 2 accumulators per lane -> half the register pressure and higher occupancy on 6-core A20 Pro;
+// reads ids[tg.y] directly so rows==1 skips group_compact_w7 and supports 0xffffffffu HIT/MISS sentinels.
+// Factors mul1 affine scale S and bias B2 out of the inner K-loop: sum(x*(h*S+B2)) = S*sum(x*h) + B2*sum(x).
+[[kernel, max_total_threads_per_threadgroup(128)]] void tf_exl3_routed_m1_k3(
+    device const half* X [[buffer(0)]],
+    const device TfExl3Expert* descriptors [[buffer(1)]],
+    device const uint* ids [[buffer(2)]],
+    device float* sums [[buffer(3)]],
+    constant Exl3RoutedM1Args& a [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint pair = tg.y;
+  const uint expert = ids[pair];
+  if (expert >= a.experts) return;
+  const uint w0 = tg.x * 16u;
+  if (w0 >= a.n) return;
+  const uint K = a.k;
+  device const TfExl3Expert* d = descriptors + expert;
+  const ulong ks = d->tile_k_stride, ns = d->tile_n_stride;
+  const uint col_lo = lane >> 2u;
+  const uint r_mid = lane & 3u;
+  const uint p0 = lane * 8u;
+  const uint start0 = ((p0 + 1u) * 3u + 768u - 16u) % 768u;
+  const uint wi0 = start0 >> 5u;
+  const uint off0 = start0 & 31u;
+  const uint wi1 = (wi0 + 1u == 24u) ? 0u : (wi0 + 1u);
+  const uint wi2 = (wi1 + 1u == 24u) ? 0u : (wi1 + 1u);
+  const uint sh_c = (32u - off0) & 31u;
+  const uint has_off = 0u - uint(off0 != 0u);
+  device const half* xp = X + ulong(exl3_x_row(pair, a.x_div)) * K;
+  device const uchar* col0 = d->trellis + ulong(tg.x) * ns;
+  float acc0 = 0.0f, acc1 = 0.0f, xsum = 0.0f;
+  for (uint kb = sg * 16u; kb < K; kb += 64u) {
+    device const uint* t0 = reinterpret_cast<device const uint*>(col0 + ulong(kb >> 4u) * ks);
+    const half2 xlo = *reinterpret_cast<device const half2*>(xp + kb + (r_mid << 1u));
+    const half2 xhi = *reinterpret_cast<device const half2*>(xp + kb + (r_mid << 1u) + 8u);
+    const float x0 = float(xlo.x), x1 = float(xlo.y), x2 = float(xhi.x), x3 = float(xhi.y);
+    xsum += (x0 + x1) + (x2 + x3);
+    const uint a0 = t0[wi0], a1 = t0[wi1], a2 = t0[wi2];
+    const ulong p6 = (ulong((a0 << off0) | ((a1 >> sh_c) & has_off)) << 32u) | ulong((a1 << off0) | ((a2 >> sh_c) & has_off));
+    const ulong p6_2 = (p6 << 12u) | (ulong(a2 << off0) >> 20u);
+    acc0 = fma(x0, exl3_mul1_bsum(uint(ushort(p6 >> 48u))), acc0);
+    acc0 = fma(x1, exl3_mul1_bsum(uint(ushort(p6 >> 45u))), acc0);
+    acc0 = fma(x2, exl3_mul1_bsum(uint(ushort(p6 >> 42u))), acc0);
+    acc0 = fma(x3, exl3_mul1_bsum(uint(ushort(p6 >> 39u))), acc0);
+    acc1 = fma(x0, exl3_mul1_bsum(uint(ushort(p6_2 >> 48u))), acc1);
+    acc1 = fma(x1, exl3_mul1_bsum(uint(ushort(p6_2 >> 45u))), acc1);
+    acc1 = fma(x2, exl3_mul1_bsum(uint(ushort(p6_2 >> 42u))), acc1);
+    acc1 = fma(x3, exl3_mul1_bsum(uint(ushort(p6_2 >> 39u))), acc1);
+  }
+  const float S = float(as_type<half>(ushort(0x1EEEu)));
+  const float B2 = fma(1024.0f, S, float(as_type<half>(ushort(0xC931u))));
+  acc0 = fma(acc0, S, xsum * B2);
+  acc1 = fma(acc1, S, xsum * B2);
+  acc0 += simd_shuffle_xor(acc0, 1u); acc0 += simd_shuffle_xor(acc0, 2u);
+  acc1 += simd_shuffle_xor(acc1, 1u); acc1 += simd_shuffle_xor(acc1, 2u);
+  threadgroup float part[64];
+  if (r_mid == 0u) {
+    part[sg * 16u + col_lo] = acc0;
+    part[sg * 16u + col_lo + 8u] = acc1;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u && lane < 16u) {
+    sums[ulong(pair) * a.n + w0 + lane] = (part[lane] + part[16u + lane]) + (part[32u + lane] + part[48u + lane]);
+  }
+}
+#endif
 
 #undef EXL3_SM_KERNEL
 #undef EXL3_SM_STATIC_FAST

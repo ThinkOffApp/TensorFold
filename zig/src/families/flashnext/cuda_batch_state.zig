@@ -49,10 +49,12 @@ pub const att_rows: usize = 256;
 pub const pocket_stride: usize = 128;
 /// Prompt rows one fused attention launch takes (their selections staged att_rows at a time).
 pub const fused_rows: usize = 1024;
-/// Lanes one attention launch takes at once (fn_lanes MAX); the table: [lane][4] cache addresses, ints, row lanes.
+/// Lanes one attention launch takes at once (fn_lanes MAX); the table: [lane][4] cache addresses, [lane][2] pg ptrs, ints, row lanes, ptok.
 pub const attn_lanes: usize = 32;
 pub const lanes_ptrs: usize = (wt.layers_n / 4) * attn_lanes * 4 * 8;
-pub const lanes_bytes: usize = lanes_ptrs + (4 * attn_lanes + att_rows) * 4;
+pub const lanes_pg: usize = attn_lanes * 2 * 8;
+pub const lanes_ints_off: usize = lanes_ptrs + lanes_pg;
+pub const lanes_bytes: usize = lanes_ints_off + (4 * attn_lanes + att_rows + attn_lanes) * 4;
 /// Rows a pass holds at most unless asked for more.
 pub const default_chunk: usize = 3072;
 /// The most rows TF_FLASHNEXT_CHUNK may ask for (the largest measured pass; its scratch is about 13 GiB more).

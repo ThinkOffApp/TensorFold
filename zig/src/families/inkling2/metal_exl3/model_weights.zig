@@ -1,8 +1,11 @@
 //! Inkling 2 Mini Metal EXL3 checkpoint weight types, config admission and tensor loading.
 const std = @import("std");
+const mtl = @import("metal");
 const cfg = @import("../config.zig");
 const layer_plan = @import("../plan.zig");
 const ck = @import("../../../core/checkpoint_metal.zig");
+const exl3 = @import("../../../core/exl3_projection.zig");
+const exl3_env = @import("experts_exl3_env.zig");
 const core = @import("core");
 const fp8d = @import("../fp8_dense.zig");
 const nvfp4d = @import("../nvfp4_dense.zig");
@@ -62,13 +65,21 @@ pub const Weights = struct {
     embed_quant: ?EmbedQuant = null,
     unembed: Tensor,
     unembed_scale: ?Tensor = null,
+    unembed_exl3: ?exl3.Matrix = null,
     attn_scales: [24][6]?Tensor = @splat(@splat(null)),
+    attn_exl3: [24][6]?exl3.Matrix = @splat(@splat(null)),
+    owned_bufs: std.ArrayList(mtl.Buffer) = .empty,
     output_query: Tensor,
     cross_queries: Tensor,
     cross_kv_queries: Tensor,
     attn_queries: [23]Tensor,
     mlp_queries: [24]Tensor,
     layers: [24]LayerWeights,
+
+    pub fn deinit(w: *Weights, gpa: std.mem.Allocator) void {
+        for (w.owned_bufs.items) |b| b.deinit();
+        w.owned_bufs.deinit(gpa);
+    }
 };
 
 /// Scalar copies and residuals around dispatch stay on Metal; forward never reads tensors back to the host.
@@ -124,6 +135,55 @@ fn get(c: *const ck.Checkpoint, comptime fmt: []const u8, args: anytype, dtype: 
     return require(try c.get(name), dtype, dims);
 }
 
+fn f32ToBf16(x: f32) u16 {
+    const u: u32 = @bitCast(x);
+    if ((u & 0x7fffffff) > 0x7f800000) return @truncate((u >> 16) | 0x0040);
+    const lsb = (u >> 16) & 1;
+    return @truncate((u +% 0x7fff +% lsb) >> 16);
+}
+
+fn getBf16OrF16(gpa: std.mem.Allocator, device: mtl.Device, owned: *std.ArrayList(mtl.Buffer), c: *const ck.Checkpoint, comptime fmt: []const u8, args: anytype, dims: []const usize) !Tensor {
+    var buf: [256]u8 = undefined;
+    const name = try std.fmt.bufPrint(&buf, fmt, args);
+    const t = try c.get(name);
+    if (t.dtype == .bf16) return require(t, .bf16, dims);
+    try requireMeta(t.dtype, t.shape[0..t.rank], t.bytes, .f16, dims);
+    const n = t.bytes / 2;
+    const dst_buf = try device.buffer(n * 2, mtl.ResourceOptions.shared);
+    errdefer dst_buf.deinit();
+    const src = t.host(f16)[0..n];
+    const dst = dst_buf.slice(u16, n);
+    for (src, dst) |v, *o| o.* = f32ToBf16(@floatCast(v));
+    try owned.append(gpa, dst_buf);
+    var out = t;
+    out.dtype = .bf16;
+    out.buffer = dst_buf;
+    out.offset = 0;
+    out.bytes = n * 2;
+    return out;
+}
+
+fn getF32OrF16(gpa: std.mem.Allocator, device: mtl.Device, owned: *std.ArrayList(mtl.Buffer), c: *const ck.Checkpoint, comptime fmt: []const u8, args: anytype, dims: []const usize) !Tensor {
+    var buf: [256]u8 = undefined;
+    const name = try std.fmt.bufPrint(&buf, fmt, args);
+    const t = try c.get(name);
+    if (t.dtype == .f32) return require(t, .f32, dims);
+    try requireMeta(t.dtype, t.shape[0..t.rank], t.bytes, .f16, dims);
+    const n = t.bytes / 2;
+    const dst_buf = try device.buffer(n * 4, mtl.ResourceOptions.shared);
+    errdefer dst_buf.deinit();
+    const src = t.host(f16)[0..n];
+    const dst = dst_buf.slice(f32, n);
+    for (src, dst) |v, *o| o.* = @floatCast(v);
+    try owned.append(gpa, dst_buf);
+    var out = t;
+    out.dtype = .f32;
+    out.buffer = dst_buf;
+    out.offset = 0;
+    out.bytes = n * 4;
+    return out;
+}
+
 fn getFp8Scale(c: *const ck.Checkpoint, comptime fmt: []const u8, args: anytype, n: usize, k: usize) !Tensor {
     var buf: [256]u8 = undefined;
     const name = try std.fmt.bufPrint(&buf, fmt, args);
@@ -153,18 +213,27 @@ fn matrix(c: *const ck.Checkpoint, layer: u32, comptime suffix: []const u8, prec
     }
 }
 
-fn loadConv(c: *const ck.Checkpoint, layer: u32, comptime role: []const u8, global: bool) !Conv {
-    if (!global) return .{ .static = try get(c, "model.llm.layers.{d}.attn." ++ role ++ "_sconv.weight", .{layer}, .bf16, &.{ 1024, 1, 4 }) };
+fn loadConv(gpa: std.mem.Allocator, device: mtl.Device, owned: *std.ArrayList(mtl.Buffer), c: *const ck.Checkpoint, layer: u32, comptime role: []const u8, global: bool) !Conv {
+    if (!global) return .{ .static = try getBf16OrF16(gpa, device, owned, c, "model.llm.layers.{d}.attn." ++ role ++ "_sconv.weight", .{layer}, &.{ 1024, 1, 4 }) };
     return .{ .dynamic = .{
-        .static_w = try get(c, "model.llm.layers.{d}.attn." ++ role ++ "_sconv.static_w", .{layer}, .bf16, &.{ 4, 1024 }),
-        .projection = try get(c, "model.llm.layers.{d}.attn." ++ role ++ "_sconv.weight_proj", .{layer}, .bf16, &.{ 32, 2304 }),
+        .static_w = try getBf16OrF16(gpa, device, owned, c, "model.llm.layers.{d}.attn." ++ role ++ "_sconv.static_w", .{layer}, &.{ 4, 1024 }),
+        .projection = try getBf16OrF16(gpa, device, owned, c, "model.llm.layers.{d}.attn." ++ role ++ "_sconv.weight_proj", .{layer}, &.{ 32, 2304 }),
     } };
 }
 
-pub fn loadWeights(c: *const ck.Checkpoint, config: *const cfg.Config, wp: *const layer_plan.Plan, fmt: fp8d.TargetFormat) !Weights {
+pub fn loadWeights(gpa: std.mem.Allocator, device: mtl.Device, c: *const ck.Checkpoint, config: *const cfg.Config, wp: *const layer_plan.Plan, fmt: fp8d.TargetFormat) !Weights {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
     var w: Weights = undefined;
     w.embed_scale = null;
     w.embed_quant = null;
+    w.unembed_scale = null;
+    w.unembed_exl3 = null;
+    w.attn_scales = @splat(@splat(null));
+    w.attn_exl3 = @splat(@splat(null));
+    w.owned_bufs = .empty;
+    errdefer w.deinit(gpa);
     switch (fmt.embed_format) {
         .bf16 => w.embed = try get(c, "model.llm.embed.weight", .{}, .bf16, &.{ 201024, 2304 }),
         .fp8 => {
@@ -189,12 +258,28 @@ pub fn loadWeights(c: *const ck.Checkpoint, config: *const cfg.Config, wp: *cons
             w.embed = tr;
             w.embed_quant = .{ .kind = .exl3, .aux0 = svh, .aux1 = suh, .halves = meta.halves, .codebook = meta.codebook };
         },
+        .exl3_ring => {
+            const tr = try c.get("model.llm.embed.trellis");
+            const signs = try get(c, "model.llm.embed.signs", .{}, .f16, &.{ 9, 256 });
+            if (tr.dtype != .i16 or tr.rank != 2 or tr.shape[0] != 201024 or tr.shape[1] % 9 != 0) return error.UnexpectedInkling2Tensor;
+            const gwords = tr.shape[1] / 9;
+            if (gwords < 17 or (gwords - 1) % 16 != 0) return error.UnexpectedInkling2Tensor;
+            const k_bits: u32 = @intCast((gwords - 1) / 16);
+            w.embed = tr;
+            w.embed_quant = .{ .kind = .exl3_ring, .aux0 = signs, .aux1 = tr, .halves = k_bits, .codebook = 2 };
+        },
     }
     w.embed_norm = try get(c, "model.llm.embed_norm.weight", .{}, .bf16, &.{2304});
     w.norm = try get(c, "model.llm.norm.weight", .{}, .bf16, &.{2304});
-    w.unembed = try get(c, "model.llm.unembed.weight", .{}, if (fmt.fp8_unembed) .f8_e4m3 else .bf16, &.{ 201024, 2304 });
-    w.unembed_scale = if (fmt.fp8_unembed) try getFp8Scale(c, "model.llm.unembed.weight_scale_inv", .{}, 201024, 2304) else null;
-    w.attn_scales = @splat(@splat(null));
+    if (fmt.exl3_unembed) {
+        const tr = try c.get("model.llm.unembed.trellis");
+        const padded_vocab = tr.shape[1] * 16;
+        w.unembed_exl3 = try exl3_env.matrixByPrefix(c, a, "model.llm.unembed", 2304, padded_vocab);
+        w.unembed = tr;
+    } else {
+        w.unembed = try get(c, "model.llm.unembed.weight", .{}, if (fmt.fp8_unembed) .f8_e4m3 else .bf16, &.{ 201024, 2304 });
+        w.unembed_scale = if (fmt.fp8_unembed) try getFp8Scale(c, "model.llm.unembed.weight_scale_inv", .{}, 201024, 2304) else null;
+    }
     const attn_dtype: ck.DType = if (fmt.fp8_attn) .f8_e4m3 else .bf16;
     w.output_query = try get(c, "model.llm.attn_res.output_query", .{}, .f32, &.{2304});
     w.cross_queries = try get(c, "model.llm.middle_cycle_cross_pass_queries", .{}, .f32, &.{ 24, 2304 });
@@ -211,19 +296,28 @@ pub fn loadWeights(c: *const ck.Checkpoint, config: *const cfg.Config, wp: *cons
         const global = p.kind == .global;
         const q_width: usize = @as(usize, p.heads.q) * p.heads.dim;
         const local_norm = if (!global) try get(c, "model.llm.layers.{d}.attn_norm.weight", .{layer}, .bf16, &.{2304}) else undefined;
+        const attn_names = [_][]const u8{ "wq_du", "wk_dv", "wv_dv", "wr_du", "gate_attn", "wo_ud" };
+        const attn_kn = [_][2]usize{ .{ 2304, q_width }, .{ 2304, 1024 }, .{ 2304, 1024 }, .{ 2304, 384 }, .{ 2304, q_width }, .{ q_width, 2304 } };
+        if (fmt.exl3_attn) {
+            for (attn_names, attn_kn, 0..) |aname, kn, mi| {
+                var pbuf: [192]u8 = undefined;
+                const pref = try std.fmt.bufPrint(&pbuf, "model.llm.layers.{d}.attn.{s}", .{ layer, aname });
+                w.attn_exl3[i][mi] = try exl3_env.matrixByPrefix(c, a, pref, kn[0], kn[1]);
+            }
+        }
         l.attn = .{
-            .wq = try get(c, "model.llm.layers.{d}.attn.wq_du.weight", .{layer}, attn_dtype, &.{ q_width, 2304 }),
-            .wk = try get(c, "model.llm.layers.{d}.attn.wk_dv.weight", .{layer}, attn_dtype, &.{ 1024, 2304 }),
-            .wv = try get(c, "model.llm.layers.{d}.attn.wv_dv.weight", .{layer}, attn_dtype, &.{ 1024, 2304 }),
-            .wr = try get(c, "model.llm.layers.{d}.attn.wr_du.weight", .{layer}, attn_dtype, &.{ 384, 2304 }),
-            .wo = try get(c, "model.llm.layers.{d}.attn.wo_ud.weight", .{layer}, attn_dtype, &.{ 2304, q_width }),
-            .gate = try get(c, "model.llm.layers.{d}.attn.gate_attn.weight", .{layer}, attn_dtype, &.{ q_width, 2304 }),
-            .sink = try get(c, "model.llm.layers.{d}.attn.attn_sink_proj.weight", .{layer}, .bf16, &.{ 24, 2304 }),
-            .q_scale = try get(c, "model.llm.layers.{d}.attn.q_l2_clip.scale", .{layer}, .bf16, &.{ 24, 128 }),
-            .rel_scale = try get(c, "model.llm.layers.{d}.attn.rel_l2_clip.scale", .{layer}, .bf16, &.{ 24, 16 }),
-            .rel_projection = try get(c, "model.llm.layers.{d}.attn.rel_logits_proj.proj", .{layer}, .bf16, &.{ 16, p.extent }),
-            .k_conv = try loadConv(c, layer, "k", global),
-            .v_conv = try loadConv(c, layer, "v", global),
+            .wq = if (fmt.exl3_attn) w.embed else try get(c, "model.llm.layers.{d}.attn.wq_du.weight", .{layer}, attn_dtype, &.{ q_width, 2304 }),
+            .wk = if (fmt.exl3_attn) w.embed else try get(c, "model.llm.layers.{d}.attn.wk_dv.weight", .{layer}, attn_dtype, &.{ 1024, 2304 }),
+            .wv = if (fmt.exl3_attn) w.embed else try get(c, "model.llm.layers.{d}.attn.wv_dv.weight", .{layer}, attn_dtype, &.{ 1024, 2304 }),
+            .wr = if (fmt.exl3_attn) w.embed else try get(c, "model.llm.layers.{d}.attn.wr_du.weight", .{layer}, attn_dtype, &.{ 384, 2304 }),
+            .wo = if (fmt.exl3_attn) w.embed else try get(c, "model.llm.layers.{d}.attn.wo_ud.weight", .{layer}, attn_dtype, &.{ 2304, q_width }),
+            .gate = if (fmt.exl3_attn) w.embed else try get(c, "model.llm.layers.{d}.attn.gate_attn.weight", .{layer}, attn_dtype, &.{ q_width, 2304 }),
+            .sink = try getBf16OrF16(gpa, device, &w.owned_bufs, c, "model.llm.layers.{d}.attn.attn_sink_proj.weight", .{layer}, &.{ 24, 2304 }),
+            .q_scale = try getBf16OrF16(gpa, device, &w.owned_bufs, c, "model.llm.layers.{d}.attn.q_l2_clip.scale", .{layer}, &.{ 24, 128 }),
+            .rel_scale = try getBf16OrF16(gpa, device, &w.owned_bufs, c, "model.llm.layers.{d}.attn.rel_l2_clip.scale", .{layer}, &.{ 24, 16 }),
+            .rel_projection = try getBf16OrF16(gpa, device, &w.owned_bufs, c, "model.llm.layers.{d}.attn.rel_logits_proj.proj", .{layer}, &.{ 16, p.extent }),
+            .k_conv = try loadConv(gpa, device, &w.owned_bufs, c, layer, "k", global),
+            .v_conv = try loadConv(gpa, device, &w.owned_bufs, c, layer, "v", global),
             .q_norm = if (global) try get(c, "model.llm.layers.{d}.q_input_norm.weight", .{layer}, .bf16, &.{2304}) else local_norm,
             .k_norm = if (global) try get(c, "model.llm.layers.{d}.k_input_norm.weight", .{layer}, .bf16, &.{2304}) else local_norm,
             .v_norm = if (global) try get(c, "model.llm.layers.{d}.v_input_norm.weight", .{layer}, .bf16, &.{2304}) else local_norm,
@@ -234,20 +328,20 @@ pub fn loadWeights(c: *const ck.Checkpoint, config: *const cfg.Config, wp: *cons
                 w.attn_scales[i][mi] = try getFp8Scale(c, "model.llm.layers.{d}.attn.{s}.weight_scale_inv", .{ layer, aname }, d[0], d[1]);
             }
         }
-        l.attn_conv = try get(c, "model.llm.layers.{d}.attn_sconv.weight", .{layer}, .bf16, &.{ 2304, 1, 4 });
+        l.attn_conv = try getBf16OrF16(gpa, device, &w.owned_bufs, c, "model.llm.layers.{d}.attn_sconv.weight", .{layer}, &.{ 2304, 1, 4 });
         l.mlp_norm = try get(c, "model.llm.layers.{d}.mlp_norm.weight", .{layer}, .bf16, &.{2304});
-        l.mlp_conv = try get(c, "model.llm.layers.{d}.mlp_sconv.weight", .{layer}, .bf16, &.{ 2304, 1, 4 });
-        l.router_weight = try get(c, "model.llm.layers.{d}.mlp.gate.weight", .{layer}, .bf16, &.{ 128, 2304 });
-        l.router_bias = try get(c, "model.llm.layers.{d}.mlp.gate.bias", .{layer}, .f32, &.{128});
+        l.mlp_conv = try getBf16OrF16(gpa, device, &w.owned_bufs, c, "model.llm.layers.{d}.mlp_sconv.weight", .{layer}, &.{ 2304, 1, 4 });
+        l.router_weight = try getBf16OrF16(gpa, device, &w.owned_bufs, c, "model.llm.layers.{d}.mlp.gate.weight", .{layer}, &.{ 128, 2304 });
+        l.router_bias = try getF32OrF16(gpa, device, &w.owned_bufs, c, "model.llm.layers.{d}.mlp.gate.bias", .{layer}, &.{128});
         l.gu = try matrix(c, layer, "w13", p.precision, 2304, 2304);
         l.down = try matrix(c, layer, "w2", p.precision, 2304, 1152);
         l.controllers = null;
         if (config.text.loop) |lp| if (layer >= lp.core_start and layer < lp.core_end) {
             var controllers: [4]Controller = undefined;
             inline for (.{ "attn", "k", "v", "mlp" }, 0..) |role, j| controllers[j] = .{
-                .down = try get(c, "model.llm.layers.{d}.controllers." ++ role ++ ".down_weight", .{layer}, .bf16, &.{ 64, 4608 }),
-                .forget = try get(c, "model.llm.layers.{d}.controllers." ++ role ++ ".forget_weight", .{layer}, .bf16, &.{ 2304, 64 }),
-                .gain = try get(c, "model.llm.layers.{d}.controllers." ++ role ++ ".gain_weight", .{layer}, .bf16, &.{ 2304, 64 }),
+                .down = try getBf16OrF16(gpa, device, &w.owned_bufs, c, "model.llm.layers.{d}.controllers." ++ role ++ ".down_weight", .{layer}, &.{ 64, 4608 }),
+                .forget = try getBf16OrF16(gpa, device, &w.owned_bufs, c, "model.llm.layers.{d}.controllers." ++ role ++ ".forget_weight", .{layer}, &.{ 2304, 64 }),
+                .gain = try getBf16OrF16(gpa, device, &w.owned_bufs, c, "model.llm.layers.{d}.controllers." ++ role ++ ".gain_weight", .{layer}, &.{ 2304, 64 }),
             };
             l.controllers = controllers;
         };

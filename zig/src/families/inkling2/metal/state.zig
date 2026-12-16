@@ -116,6 +116,7 @@ pub const Cache = struct {
     rings: [visit_slots]u32,
     globals: [visit_slots]bool,
     capacity: usize,
+    taps_rows: usize = max_rows,
     len: usize = 0,
     pending: ?usize = null,
     pending_has_tree: bool = false,
@@ -126,7 +127,16 @@ pub const Cache = struct {
     follow: ?mtl.ResidencySet.Follow = null,
 
     pub fn init(device: mtl.Device, capacity: usize, schedule: *const plan.Plan) !Cache {
-        if (capacity == 0 or capacity > depth.max_context or schedule.n_visits != visit_slots) return error.Inkling2CacheShape;
+        return initWithOptions(device, capacity, schedule, max_rows, max_rows);
+    }
+
+    pub fn initWithTapsRows(device: mtl.Device, capacity: usize, schedule: *const plan.Plan, taps_rows: usize) !Cache {
+        return initWithOptions(device, capacity, schedule, taps_rows, max_rows);
+    }
+
+    pub fn initWithOptions(device: mtl.Device, capacity: usize, schedule: *const plan.Plan, taps_rows: usize, ring_rows: usize) !Cache {
+        if (capacity == 0 or capacity > depth.max_context or schedule.n_visits != visit_slots or taps_rows == 0 or taps_rows > max_rows or ring_rows == 0 or ring_rows > max_rows) return error.Inkling2CacheShape;
+        const s_ring: usize = ap.ringFor(1024, @intCast(ring_rows));
         var out: Cache = .{
             .kv = undefined,
             .conv = undefined,
@@ -138,11 +148,12 @@ pub const Cache = struct {
             .rings = undefined,
             .globals = undefined,
             .capacity = capacity,
+            .taps_rows = taps_rows,
         };
         var at: usize = 0;
         for (0..visit_slots) |slot| {
             const global = schedule.at(schedule.visit(@intCast(slot)).layer).kind == .global;
-            const ring_size = if (global) globalSlots(capacity) else sliding_ring;
+            const ring_size = if (global) globalSlots(capacity) else s_ring;
             out.globals[slot] = global;
             out.rings[slot] = @intCast(ring_size);
             out.key_at[slot] = at;
@@ -150,12 +161,14 @@ pub const Cache = struct {
             out.value_at[slot] = at;
             at += ring_size * kv_width * 2;
         }
-        std.debug.assert(at == kvBytes(capacity));
+        const row_bytes = kv_width * 2;
+        std.debug.assert(at == 40 * s_ring * 2 * row_bytes + 8 * globalSlots(capacity) * 2 * row_bytes);
         out.kv = try device.buffer(@max(at, 16), mtl.ResourceOptions.private);
         errdefer out.kv.deinit();
         out.conv = try device.buffer(conv_bytes, mtl.ResourceOptions.private);
         errdefer out.conv.deinit();
-        out.taps = try device.buffer(taps_bytes, mtl.ResourceOptions.private);
+        const alloc_taps_bytes = visit_slots * (3 + taps_rows) * conv_row_values * 2;
+        out.taps = try device.buffer(alloc_taps_bytes, mtl.ResourceOptions.private);
         errdefer out.taps.deinit();
         out.backup = try device.buffer(conv_bytes, mtl.ResourceOptions.private);
         errdefer out.backup.deinit();
@@ -208,7 +221,8 @@ pub const Cache = struct {
     }
 
     pub fn staged(c: *const Cache, slot: usize, state: usize, rows_before: usize) Ref {
-        return .{ .buf = c.taps, .off = convByteOffset(slot, state, rows_before, 3 + max_rows) };
+        std.debug.assert(rows_before <= c.taps_rows);
+        return .{ .buf = c.taps, .off = convByteOffset(slot, state, rows_before, 3 + c.taps_rows) };
     }
 
     pub fn attentionLayer(c: *const Cache, schedule: *const plan.Plan, slot: usize, rows: usize) ap.Layer {
@@ -267,7 +281,7 @@ pub const Cache = struct {
             e.copy(c.backup, 0, c.conv, 0, conv_bytes);
             for (0..visit_slots) |slot| for (0..conv_states) |state| {
                 const bytes = 3 * convWidth(state) * 2;
-                e.copy(c.taps, convByteOffset(slot, state, accepted, 3 + max_rows), c.conv, convByteOffset(slot, state, 0, 3), bytes);
+                e.copy(c.taps, convByteOffset(slot, state, accepted, 3 + c.taps_rows), c.conv, convByteOffset(slot, state, 0, 3), bytes);
             };
             e.end();
             cb.commit();
@@ -321,7 +335,7 @@ pub const Cache = struct {
                 @memcpy(kv_args.path[0..path.len], path);
                 tree.keepKv(ops, e, .{ .buf = c.kv }, kv_args);
             }
-            tree.keepConv(ops, e, .{ .buf = c.taps }, .{ .buf = c.conv }, .{ .src = convHistorySrc(path), .tap_rows = 3 + max_rows });
+            tree.keepConv(ops, e, .{ .buf = c.taps }, .{ .buf = c.conv }, .{ .src = convHistorySrc(path), .tap_rows = @intCast(3 + c.taps_rows) });
             e.end();
             cb.commit();
             cb.wait();
@@ -494,6 +508,10 @@ pub const Scratch = struct {
     }
 
     pub fn init(device: mtl.Device, rows: usize) !Scratch {
+        return initWithOptions(device, rows, false);
+    }
+
+    pub fn initWithOptions(device: mtl.Device, rows: usize, single_row_logits: bool) !Scratch {
         @setEvalBranchQuota(10_000);
         if (rows == 0 or rows > max_rows) return error.Inkling2ScratchRows;
         const ns = sizes(rows);
@@ -501,7 +519,8 @@ pub const Scratch = struct {
         var made: usize = 0;
         errdefer inline for (fields, 0..) |f, i| if (i < made) @field(s, f).deinit();
         inline for (fields, 0..) |f, i| {
-            @field(s, f) = try device.buffer(@max(ns[i], 16), mtl.ResourceOptions.shared);
+            const bytes = if (single_row_logits and std.mem.eql(u8, f, "logits_all")) vocabulary * 4 else ns[i];
+            @field(s, f) = try device.buffer(@max(bytes, 16), mtl.ResourceOptions.shared);
             made += 1;
         }
         s.taps = null;

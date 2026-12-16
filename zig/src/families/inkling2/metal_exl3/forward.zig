@@ -138,7 +138,8 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     if (layers.hasTree(segments)) layers.populateTreeSegs(s, segments);
     const stage_split = m.stage_ms and (rows <= 16 or m.stage_ms_prefill);
     const decode_cut = decodeCut(m.split_cb, rows, m.stage_ms);
-    const split_cuts = !stage_split and (usesCuts(rows) or (options.flight == null and decode_cut > 0));
+    const streaming_exl3 = m.exl3 != null and m.exl3.?.cache != null;
+    const split_cuts = !stage_split and !streaming_exl3 and (usesCuts(rows) or (options.flight == null and decode_cut > 0));
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
     const unretained_cb = m.decode_cb_batch and !stage_split and (options.flight == null or usesCuts(rows));
@@ -164,7 +165,7 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     defer for (parts[0..n_parts]) |part| part.release();
     errdefer {
         if (!cb_committed) if (st.e) |enc| enc.end();
-        if (cb_committed) cb.wait() else if (n_parts > 0) parts[n_parts - 1].wait();
+        if (cb_committed) st.cb.?.wait() else if (n_parts > 0) parts[n_parts - 1].wait();
     }
     if (need_deferred_commit) {
         for (segments) |seg| {
@@ -241,7 +242,20 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
         if (options.need_logits or options.all) {
             const logits = if (options.all) layers.at(s.logits_all, 0) else layers.at(segments[0].cache.logits, 0);
             const hidden_rows = layers.at(s.mlp_normed, final.logits_row * state.hidden * 2);
-            if (m.weights.unembed_scale) |sc| {
+            if (m.weights.unembed_exl3 != null) {
+                layers.logitsExl3(
+                    m,
+                    e,
+                    hidden_rows,
+                    logits,
+                    layers.at(s.argmax_vals, 0),
+                    layers.at(s.argmax_part_ids, 0),
+                    options.argmax_out orelse layers.at(s.argmax_ids, 0),
+                    @intCast(final.logits_rows),
+                    options.logits_mode != .argmax,
+                    options.logits_mode != .logits,
+                );
+            } else if (m.weights.unembed_scale) |sc| {
                 m.fp8.?.logits(
                     &m.glue,
                     e,
@@ -277,7 +291,7 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
             }
         }
     }
-    commitFullHistories(m, e, s, segments);
+    commitFullHistories(m, st.enc(), s, segments);
     st.e.?.end();
     st.cb.?.commit();
     cb_committed = true;
@@ -304,18 +318,18 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
         if (st.split) logStages(&st, rows, segments.len, visits.len);
         return;
     }
-    if (!st.split) cb.wait();
+    if (!st.split) st.cb.?.wait();
     if (st.split) logStages(&st, rows, segments.len, visits.len);
     for (parts[0..n_parts]) |part| if (part.failure()) |msg| {
         std.log.err("inkling2_loop forward: {s}", .{msg});
         return error.GpuFailed;
     };
-    if (cb.failure()) |msg| {
+    if (st.cb.?.failure()) |msg| {
         std.log.err("inkling2_loop forward: {s}", .{msg});
         return error.GpuFailed;
     }
     if (m.tail_hash and rows > state.window_rows) {
-        var gpu_ms: f64 = cb.gpuSeconds() * 1e3;
+        var gpu_ms: f64 = st.cb.?.gpuSeconds() * 1e3;
         for (parts[0..n_parts]) |part| gpu_ms += part.gpuSeconds() * 1e3;
         try tailHash(m, segments[0].cache, rows, gpu_ms);
     }

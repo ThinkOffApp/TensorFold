@@ -10,6 +10,8 @@ pub fn Session(comptime M: type) type {
         pool: ?M.objc.Pool = null,
         pending: std.ArrayList(M.CommandBuffer) = .empty,
         failed: bool = false,
+        /// GPU execution seconds of every retired command buffer (diagnostics).
+        gpu_seconds: f64 = 0,
         pub fn init(a: std.mem.Allocator, queue: M.Queue) Self {
             return .{ .a = a, .queue = queue };
         }
@@ -83,6 +85,7 @@ pub fn Session(comptime M: type) type {
                 const status = cb.status();
                 if (status != .completed and status != .@"error") break;
                 bad = bad or cb.failure() != null;
+                s.gpu_seconds += cb.gpuSeconds();
                 cb.release();
                 _ = s.pending.orderedRemove(0);
             }

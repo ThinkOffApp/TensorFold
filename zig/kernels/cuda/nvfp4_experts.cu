@@ -60,10 +60,10 @@ struct Ring {
 #pragma unroll
     for (int m = 0; m < M; ++m) {
       if constexpr (sizeof(Word) == 16)
-        st.w[m] = tf_common::ld_nc(b + m * BLOCK4 + lane);
+        st.w[m] = tf_common::ld_nc_w(b + m * BLOCK4 + lane);
       else
-        st.w[m] = tf_common::ld_nc2(reinterpret_cast<const uint2*>(b + m * BLOCK4 + lane) + jh);
-      st.s[m] = tf_common::ld_nc(b + m * BLOCK4 + 32 + t);
+        st.w[m] = tf_common::ld_nc2_w(reinterpret_cast<const uint2*>(b + m * BLOCK4 + lane) + jh);
+      st.s[m] = tf_common::ld_nc_w(b + m * BLOCK4 + 32 + t);
     }
     const uint2 zero = make_uint2(0u, 0u);
     const int k0 = g * 32 + 4 * t;
@@ -113,10 +113,10 @@ struct Ring {
 #pragma unroll
     for (int m = 0; m < M; ++m) {
       if constexpr (sizeof(Word) == 16)
-        tf_common::cp16(&w[wi][d][m][lane], b + m * BLOCK4 + lane);
+        tf_common::cp16_w(&w[wi][d][m][lane], b + m * BLOCK4 + lane);
       else
-        tf_common::cp8(&w[wi][d][m][lane], reinterpret_cast<const uint2*>(b + m * BLOCK4 + lane) + jh);
-      if (lane < 4) tf_common::cp16(&s[wi][d][m][lane], b + m * BLOCK4 + 32 + lane);
+        tf_common::cp8_w(&w[wi][d][m][lane], reinterpret_cast<const uint2*>(b + m * BLOCK4 + lane) + jh);
+      if (lane < 4) tf_common::cp16_w(&s[wi][d][m][lane], b + m * BLOCK4 + 32 + lane);
     }
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
@@ -394,7 +394,7 @@ __device__ __forceinline__ void prompt_tiles(const __nv_bfloat16* __restrict__ X
     uint4* ws = xs + P::XU;
     for (int q = tid; q < cbs * P::SG * P::WB; q += P::THREADS) {
       const int j = q / (P::SG * P::WB), o = q - j * P::SG * P::WB;
-      if (o < ng * P::WB) cp16(ws + q, wsrc + ((size_t)j * KG + g0) * P::WB + o);
+      if (o < ng * P::WB) tf_common::cp16_w(ws + q, wsrc + ((size_t)j * KG + g0) * P::WB + o);
     }
   };
   constexpr int TA = NT > 0 ? NT : 1;  // array extent

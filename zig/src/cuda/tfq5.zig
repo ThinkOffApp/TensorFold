@@ -147,6 +147,8 @@ pub const Kernels = struct {
     prefill_f16_mixed: Function,
     prefill_fp8_mixed: Function,
     moe_gu: Function,
+    moe_gu_split: Function,
+    moe_gu_activate: Function,
     moe_down: Function,
     moe_own_picks: Function,
     xrot: ?DeviceBuffer = null,
@@ -155,6 +157,7 @@ pub const Kernels = struct {
     partials_floats: usize = 0,
     moe_act: ?DeviceBuffer = null,
     moe_act_floats: usize = 0,
+    moe_gu_parts: ?DeviceBuffer = null,
 
     pub fn load(d: *const Driver) !Kernels {
         if (!kernels.available) return error.BuiltWithoutKernels;
@@ -180,6 +183,8 @@ pub const Kernels = struct {
             .prefill_f16_mixed = try mod.function("tf_tfq5_prefill_f16_mixed"),
             .prefill_fp8_mixed = try mod.function("tf_tfq5_prefill_fp8_mixed"),
             .moe_gu = try mod.function("tf_tfq5_moe_gu_swiglu"),
+            .moe_gu_split = try mod.function("tf_tfq5_moe_gu_split"),
+            .moe_gu_activate = try mod.function("tf_tfq5_moe_gu_activate"),
             .moe_down = try mod.function("tf_tfq5_moe_down"),
             .moe_own_picks = try mod.function("tf_tfq5_moe_own_picks"),
         };
@@ -203,6 +208,13 @@ pub const Kernels = struct {
     pub fn reserveMoe(k: *Kernels, max_act_floats: usize) !void {
         if (max_act_floats > k.moe_act_floats) {
             const buf = try DeviceBuffer.alloc(k.d, try std.math.mul(usize, max_act_floats, 4));
+            errdefer {
+                var tmp = buf;
+                tmp.free();
+            }
+            const gu = try DeviceBuffer.alloc(k.d, try std.math.mul(usize, max_act_floats, 8));
+            if (k.moe_gu_parts) |*old| old.free();
+            k.moe_gu_parts = gu;
             if (k.moe_act) |*old| old.free();
             k.moe_act = buf;
             k.moe_act_floats = max_act_floats;
@@ -213,6 +225,7 @@ pub const Kernels = struct {
         if (k.xrot) |*b| b.free();
         if (k.partials) |*b| b.free();
         if (k.moe_act) |*b| b.free();
+        if (k.moe_gu_parts) |*b| b.free();
         k.mod.unload();
         k.* = undefined;
     }

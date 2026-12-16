@@ -64,9 +64,20 @@ pub fn Kernels(comptime metal: type) type {
             k.* = undefined;
         }
         pub fn encode(k: *const Self, session: anytype, rows: usize, v: [11]View, tail_stride: usize) !void {
-            return k.testEncode(session, rows, v, tail_stride, 0);
+            return k.encodeInner(session, rows, v, tail_stride, 0, false);
+        }
+        pub fn encodeLastOnly(k: *const Self, session: anytype, rows: usize, v: [11]View, tail_stride: usize, last_only: bool) !void {
+            const use_last = last_only and rows > 1 and blk: {
+                const raw = std.c.getenv("TF_QWEN4_PLE_LAST_ONLY");
+                break :blk if (raw) |ptr| !std.mem.eql(u8, std.mem.span(ptr), "0") else true;
+            };
+            if (tail_stride == 0 and rows > 1 and !use_last) return error.Qwen4PleLeanRows;
+            return k.encodeInner(session, rows, v, tail_stride, 0, use_last);
         }
         pub fn testEncode(k: *const Self, session: anytype, rows: usize, v: [11]View, tail_stride: usize, repeat: u32) !void {
+            return k.encodeInner(session, rows, v, tail_stride, repeat, false);
+        }
+        fn encodeInner(k: *const Self, session: anytype, rows: usize, v: [11]View, tail_stride: usize, repeat: u32, last_only: bool) !void {
             const c = k.c;
             const wide = c.wide();
             if (rows == 0 or rows > 128 or rows * wide > std.math.maxInt(i32) or tail_stride % 16 != 0) return error.Qwen4PleGeometry;
@@ -106,7 +117,12 @@ pub fn Kernels(comptime metal: type) type {
             for (bind, 0..) |view, i| e.setBuffer(view.buffer, view.offset, i);
             e.dispatchThreads(metal.Size.of(wide, rows, 1), metal.Size.of(256, 1, 1));
             e.barrier();
-            for (0..rows) |r| try session.copy(v[10].buffer, v[10].offset + r * tail_stride, v[7].buffer, v[7].offset + (r + 1) * wide * 2, tail);
+            if (last_only) {
+                const r = rows - 1;
+                try session.copy(v[10].buffer, v[10].offset + r * tail_stride, v[7].buffer, v[7].offset + (r + 1) * wide * 2, tail);
+            } else {
+                for (0..rows) |r| try session.copy(v[10].buffer, v[10].offset + r * tail_stride, v[7].buffer, v[7].offset + (r + 1) * wide * 2, tail);
+            }
         }
     };
 }

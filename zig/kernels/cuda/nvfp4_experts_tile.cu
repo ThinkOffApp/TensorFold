@@ -91,8 +91,8 @@ __device__ __forceinline__ void qchunk(char* smem, const __nv_bfloat16* __restri
       char* dst = base + XBYTES + wp * WSLAB;
 #pragma unroll
       for (int m = 0; m < M; ++m) {
-        cp16(dst + (m * BLOCK4 + lane) * 16, src + m * BLOCK4 + lane);
-        if (lane < 4) cp16(dst + (m * BLOCK4 + 32 + lane) * 16, src + m * BLOCK4 + 32 + lane);
+        tf_common::cp16_w(dst + (m * BLOCK4 + lane) * 16, src + m * BLOCK4 + lane);
+        if (lane < 4) tf_common::cp16_w(dst + (m * BLOCK4 + 32 + lane) * 16, src + m * BLOCK4 + 32 + lane);
       }
     }
   };

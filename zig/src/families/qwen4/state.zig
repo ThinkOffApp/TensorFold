@@ -15,6 +15,8 @@ pub fn State(comptime B: type) type {
         tokens: []u32,
         window: usize,
         bytes: usize,
+        /// Three frames only: rows are written collapsed into frame 2 (last row only), see admission.Options.lean.
+        lean: bool = false,
         pos: usize = 0,
         base_pos: usize = 0,
         rows: usize = 0,
@@ -23,12 +25,15 @@ pub fn State(comptime B: type) type {
         recorded: [cfg.max_layers]bool = @splat(false),
         /// Allocation alone queues no writes; reset initializes the frame after ownership has transferred.
         pub fn open(a: std.mem.Allocator, backend: *B, c: *const cfg.Config, capacity: usize, window: usize, budget: u64) !Self {
+            return openWith(a, backend, c, capacity, window, budget, false);
+        }
+        pub fn openWith(a: std.mem.Allocator, backend: *B, c: *const cfg.Config, capacity: usize, window: usize, budget: u64, lean: bool) !Self {
             const layout = try layout_.Layout.of(c, capacity);
-            const n = try layout.deviceBytes(window);
+            const n = try layout.deviceBytes(if (lean) 1 else window);
             if (try B.allocationBytes(n) > budget) return error.Qwen4StateBudget;
             const tokens = try a.alloc(u32, capacity);
             errdefer a.free(tokens);
-            return .{ .a = a, .backend = backend, .c = c, .layout = layout, .buffer = try backend.allocate(n), .tokens = tokens, .window = window, .bytes = n };
+            return .{ .a = a, .backend = backend, .c = c, .layout = layout, .buffer = try backend.allocate(n), .tokens = tokens, .window = window, .bytes = n, .lean = lean };
         }
         pub fn close(s: *Self) !void {
             try s.backend.drain();
@@ -60,7 +65,7 @@ pub fn State(comptime B: type) type {
             return s.tokens[0..s.pos];
         }
         fn frame(s: *const Self, slot: usize, range: layout_.Range) !View {
-            if (slot > s.window + 1 or range.offset > s.layout.state_bytes or range.bytes > s.layout.state_bytes - range.offset) return error.Qwen4StateRange;
+            if (slot > (if (s.lean) 2 else s.window + 1) or range.offset > s.layout.state_bytes or range.bytes > s.layout.state_bytes - range.offset) return error.Qwen4StateRange;
             return .{ .buffer = s.buffer, .offset = s.layout.kv_bytes + slot * s.layout.state_bytes + range.offset, .len = range.bytes };
         }
         pub fn current(s: *const Self, range: layout_.Range) !View {
@@ -71,10 +76,13 @@ pub fn State(comptime B: type) type {
         }
         pub fn row(s: *const Self, index: usize, range: layout_.Range) !View {
             if ((s.phase != .working and s.phase != .verified) or index >= s.rows) return error.Qwen4StateRow;
+            if (s.lean) return if (index + 1 == s.rows) s.frame(2, range) else error.Qwen4StateLeanRow;
             return s.frame(index + 2, range);
         }
         /// One layer's outputs occupy the same range in each complete kept frame, separated by the frame stride.
         pub fn rowSpan(s: *const Self, range: layout_.Range) !View {
+            // Lean: the one kept frame; its writers collapse every row onto it and must write only the last.
+            if (s.lean) return s.row(s.rows - 1, range);
             var out = try s.row(0, range);
             out.len = try std.math.add(usize, try std.math.mul(usize, s.rows - 1, s.layout.state_bytes), range.bytes);
             if (out.offset > s.bytes or out.len > s.bytes - out.offset) return error.Qwen4StateRange;
@@ -120,7 +128,8 @@ pub fn State(comptime B: type) type {
         /// The shared lane verifier passes a prefix count; no discarded row's recurrent state is replayed or reused.
         pub fn keep(s: *Self, count: usize) !void {
             if (s.phase != .verified or count > s.rows) return error.Qwen4StatePhase;
-            const source = if (count == 0) @as(usize, 1) else count + 1;
+            if (s.lean and count != 0 and count != s.rows) return error.Qwen4StateLeanRow;
+            const source = if (count == 0) @as(usize, 1) else if (s.lean) @as(usize, 2) else count + 1;
             s.poison();
             try s.backend.copy(s.buffer, s.layout.kv_bytes, s.buffer, s.layout.kv_bytes + source * s.layout.state_bytes, s.layout.state_bytes);
             s.pos = s.base_pos + count;

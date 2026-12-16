@@ -26,11 +26,12 @@ pub const Gdn = struct {
         text = try once(mem, text, "const device bfloat* DT [[buffer(5)]]", "const device float* DT [[buffer(5)]]");
         text = try once(mem, text, "const device bfloat* NW [[buffer(6)]]", "const device float* NW [[buffer(6)]]");
         text = try once(mem, text, "bfloat(y * fsig(z))", if (sigmoid) "bfloat(y * fsig(z))" else "bfloat(y * fsilu(z))");
-        text = try once(mem, text, "const bfloat act = bfloat(bsilu(conv));", "const bfloat act = bfloat(bsilu(CONV_ROUND ? float(bfloat(conv)) : conv));");
+        text = try once(mem, text, "const bfloat act = bfloat(bsilu(conv));", "const bfloat act = bfloat(bsilu((CONV_ROUND & 1u) ? float(bfloat(conv)) : conv));");
         text = try once(mem, text, "device float* SO [[buffer(11)]], constant uint& H0 [[buffer(12)]],", "device float* SO [[buffer(11)]], constant uint& H0 [[buffer(12)]], constant ulong& STATE_STRIDE [[buffer(14)]], constant uint& NORM_ROUND [[buffer(15)]], constant uint& CONV_ROUND [[buffer(16)]],");
         text = try once(mem, text, "const float y = float(bfloat(float(NW[d]) * float(bfloat(float(ys[r][d]) * red[r]))));", "const float weighted = float(NW[d]) * float(bfloat(float(ys[r][d]) * red[r]));\n    const float y = NORM_ROUND ? float(bfloat(weighted)) : weighted;");
-        text = try once(mem, text, "CSO[(r * (TAPS - 1) + q) * C + c]", "CSO[size_t(r) * (STATE_STRIDE ? STATE_STRIDE / 2 : (TAPS - 1) * C) + q * C + c]");
-        text = try once(mem, text, "SO4[((size_t(r) * NV + hv) * DV + sg * RPS + j) * DK / 4 + lane]", "SO4[size_t(r) * (STATE_STRIDE ? STATE_STRIDE / 16 : NV * DV * DK / 4) + ((size_t(hv) * DV + sg * RPS + j) * DK / 4 + lane)]");
+        text = try once(mem, text, "if (j < 2 * DK ? writes_qk : true)", "if ((!(CONV_ROUND & 2u) || r == R - 1) && (j < 2 * DK ? writes_qk : true))");
+        text = try once(mem, text, "CSO[(r * (TAPS - 1) + q) * C + c]", "CSO[size_t((CONV_ROUND & 4u) ? 0 : r) * (STATE_STRIDE ? STATE_STRIDE / 2 : (TAPS - 1) * C) + q * C + c]");
+        text = try once(mem, text, "for (int j = 0; j < RPS; j++) SO4[((size_t(r) * NV + hv) * DV + sg * RPS + j) * DK / 4 + lane]", "if (!(CONV_ROUND & 2u) || r == R - 1) for (int j = 0; j < RPS; j++) SO4[size_t((CONV_ROUND & 4u) ? 0 : r) * (STATE_STRIDE ? STATE_STRIDE / 16 : NV * DV * DK / 4) + ((size_t(hv) * DV + sg * RPS + j) * DK / 4 + lane)]");
         return std.mem.concat(a, u8, &.{ "#include <metal_stdlib>\nusing namespace metal;\n#define FZ_GDN_REPLAY 0\n#define FZ_GDN_TREE 0\n", math, "\n", text });
     }
     /// Native state and norm arithmetic retain 128-wide heads; head counts are runtime geometry.
@@ -38,7 +39,7 @@ pub const Gdn = struct {
         var arena: std.heap.ArenaAllocator = .init(a);
         defer arena.deinit();
         const mem = arena.allocator();
-        var text = try once(mem, source, "constexpr int NK = 16, NV = 48, DK = 128, DV = 128, TAPS = 4;", "constexpr int DK = 128, DV = 128, TAPS = 4;");
+        var text = try once(mem, source, "constexpr int NK = 16, NV = 32, DK = 128, DV = 128, TAPS = 4;", "constexpr int DK = 128, DV = 128, TAPS = 4;");
         text = try once(mem, text, "flashnext_gdn_chain(", "qwen4_gdn_chain(");
         text = try once(mem, text, "using tf_common::sigmoidf_;", "static __device__ __forceinline__ float sigmoidf_(float x) { const float e = expf(-fabsf(x)); return (x < 0 ? e : 1.0f) / (1.0f + e); }\nstatic __device__ __forceinline__ float siluf_(float x) { const float e = expf(-fabsf(x)); return (x < 0 ? x * e : x) / (1.0f + e); }");
         text = try once(mem, text, "const __nv_bfloat16* __restrict__ cw,", "const void* __restrict__ cw,");

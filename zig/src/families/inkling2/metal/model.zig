@@ -14,6 +14,8 @@ const dense_file = @import("dense.zig");
 const tree = @import("tree.zig");
 const sample_file = @import("sample.zig");
 const ink2_tfq3 = @import("tfq3.zig");
+const expert_cache_file = @import("expert_cache.zig");
+const resident_q8_file = @import("resident_q8.zig");
 const tfq5_metal = @import("../../../core/tfq5_metal.zig");
 const tfq5_store = @import("../../../core/tfq5_metal_store.zig");
 const sys = @import("sys");
@@ -121,19 +123,19 @@ fn get(c: *const ck.Checkpoint, comptime fmt: []const u8, args: anytype, dtype: 
     return require(try c.get(name), dtype, dims);
 }
 
-fn matrix(c: *const ck.Checkpoint, layer: u32, comptime suffix: []const u8, precision: layer_plan.Precision, rows: usize, k: usize) !ExpertMatrix {
+fn matrix(c: *const ck.Checkpoint, layer: u32, comptime suffix: []const u8, precision: layer_plan.Precision, rows: usize, k: usize, cached: bool) !ExpertMatrix {
     const base = "model.llm.layers.{d}.mlp.experts." ++ suffix;
     const e = 128;
     switch (precision) {
         .nvfp4 => return .{
-            .weight = try get(c, base ++ "_weight", .{layer}, .u8, &.{ e, rows, k / 2 }),
-            .scale = try get(c, base ++ "_weight_scale", .{layer}, .f8_e4m3, &.{ e, rows, k / 16 }),
+            .weight = if (cached) undefined else try get(c, base ++ "_weight", .{layer}, .u8, &.{ e, rows, k / 2 }),
+            .scale = if (cached) undefined else try get(c, base ++ "_weight_scale", .{layer}, .f8_e4m3, &.{ e, rows, k / 16 }),
             .amax = try get(c, base ++ "_weight_amax", .{layer}, .f32, &.{e}),
             .denominator = try get(c, base ++ "_weight_outer_scale_denominator", .{layer}, .f32, &.{1}),
         },
         .mxfp8 => return .{
-            .weight = try get(c, base ++ "_weight", .{layer}, .f8_e4m3, &.{ e, rows, k }),
-            .scale = try get(c, base ++ "_weight_scale", .{layer}, .u8, &.{ e, rows, k / 32 }),
+            .weight = if (cached) undefined else try get(c, base ++ "_weight", .{layer}, .f8_e4m3, &.{ e, rows, k }),
+            .scale = if (cached) undefined else try get(c, base ++ "_weight_scale", .{layer}, .u8, &.{ e, rows, k / 32 }),
         },
         .exl3, .tfq3, .tfq5 => return error.UnsupportedInkling2ExpertFormat,
     }
@@ -147,15 +149,23 @@ fn loadConv(c: *const ck.Checkpoint, layer: u32, comptime role: []const u8, glob
     } };
 }
 
-fn loadWeights(m: *Model, io: std.Io, dir: []const u8) !Weights {
+fn deferQ8Only(name: []const u8, _: usize) bool {
+    return resident_q8_file.isQ8Matrix(name);
+}
+
+fn deferCacheAndQ8(name: []const u8, rank: usize) bool {
+    return expert_cache_file.deferForCache(name, rank) or resident_q8_file.isQ8Matrix(name);
+}
+
+fn loadWeights(m: *Model, io: std.Io, dir: []const u8, cached: bool, q8: bool) !Weights {
     const c = &m.checkpoint;
     const config = &m.config;
     const wp = &m.weight_plan;
     var w: Weights = undefined;
-    w.embed = try get(c, "model.llm.embed.weight", .{}, .bf16, &.{ 201024, 2304 });
+    w.embed = if (cached) undefined else try get(c, "model.llm.embed.weight", .{}, .bf16, &.{ 201024, 2304 });
     w.embed_norm = try get(c, "model.llm.embed_norm.weight", .{}, .bf16, &.{2304});
     w.norm = try get(c, "model.llm.norm.weight", .{}, .bf16, &.{2304});
-    w.unembed = try get(c, "model.llm.unembed.weight", .{}, .bf16, &.{ 201024, 2304 });
+    w.unembed = if (q8) undefined else try get(c, "model.llm.unembed.weight", .{}, .bf16, &.{ 201024, 2304 });
     w.output_query = try get(c, "model.llm.attn_res.output_query", .{}, .f32, &.{2304});
     w.cross_queries = try get(c, "model.llm.middle_cycle_cross_pass_queries", .{}, .f32, &.{ 24, 2304 });
     w.cross_kv_queries = try get(c, "model.llm.middle_cycle_cross_pass_kv_queries", .{}, .f32, &.{ 24, 2304 });
@@ -172,12 +182,12 @@ fn loadWeights(m: *Model, io: std.Io, dir: []const u8) !Weights {
         const q_width: usize = @as(usize, p.heads.q) * p.heads.dim;
         const local_norm = if (!global) try get(c, "model.llm.layers.{d}.attn_norm.weight", .{layer}, .bf16, &.{2304}) else undefined;
         l.attn = .{
-            .wq = try get(c, "model.llm.layers.{d}.attn.wq_du.weight", .{layer}, .bf16, &.{ q_width, 2304 }),
-            .wk = try get(c, "model.llm.layers.{d}.attn.wk_dv.weight", .{layer}, .bf16, &.{ 1024, 2304 }),
-            .wv = try get(c, "model.llm.layers.{d}.attn.wv_dv.weight", .{layer}, .bf16, &.{ 1024, 2304 }),
+            .wq = if (q8) undefined else try get(c, "model.llm.layers.{d}.attn.wq_du.weight", .{layer}, .bf16, &.{ q_width, 2304 }),
+            .wk = if (q8) undefined else try get(c, "model.llm.layers.{d}.attn.wk_dv.weight", .{layer}, .bf16, &.{ 1024, 2304 }),
+            .wv = if (q8) undefined else try get(c, "model.llm.layers.{d}.attn.wv_dv.weight", .{layer}, .bf16, &.{ 1024, 2304 }),
             .wr = try get(c, "model.llm.layers.{d}.attn.wr_du.weight", .{layer}, .bf16, &.{ 384, 2304 }),
-            .wo = try get(c, "model.llm.layers.{d}.attn.wo_ud.weight", .{layer}, .bf16, &.{ 2304, q_width }),
-            .gate = try get(c, "model.llm.layers.{d}.attn.gate_attn.weight", .{layer}, .bf16, &.{ q_width, 2304 }),
+            .wo = if (q8) undefined else try get(c, "model.llm.layers.{d}.attn.wo_ud.weight", .{layer}, .bf16, &.{ 2304, q_width }),
+            .gate = if (q8) undefined else try get(c, "model.llm.layers.{d}.attn.gate_attn.weight", .{layer}, .bf16, &.{ q_width, 2304 }),
             .sink = try get(c, "model.llm.layers.{d}.attn.attn_sink_proj.weight", .{layer}, .bf16, &.{ 24, 2304 }),
             .q_scale = try get(c, "model.llm.layers.{d}.attn.q_l2_clip.scale", .{layer}, .bf16, &.{ 24, 128 }),
             .rel_scale = try get(c, "model.llm.layers.{d}.attn.rel_l2_clip.scale", .{layer}, .bf16, &.{ 24, 16 }),
@@ -227,8 +237,8 @@ fn loadWeights(m: *Model, io: std.Io, dir: []const u8) !Weights {
                 m.tfq4_tables,
             );
         } else {
-            l.gu = try matrix(c, layer, "w13", p.precision, 2304, 2304);
-            l.down = try matrix(c, layer, "w2", p.precision, 2304, 1152);
+            l.gu = try matrix(c, layer, "w13", p.precision, 2304, 2304, cached);
+            l.down = try matrix(c, layer, "w2", p.precision, 2304, 1152, cached);
             l.tfq3 = null;
             l.tfq5 = null;
         }
@@ -279,10 +289,14 @@ pub const Model = struct {
     tfq5_layers: std.ArrayList(tfq5_store.OwnedMoeLayer) = .empty,
     tfq5_pipes: ?tfq5_metal.MoePipelines = null,
     tfq5_bytes: usize = 0,
+    expert_cache: ?*expert_cache_file.ExpertCache = null,
+    resident_q8: ?resident_q8_file.Store = null,
 
     pub fn residentBytes(m: *const Model) usize {
         const xrot: usize = if (m.tfq3_pipes != null) ink2_tfq3.xrot_bytes else 0;
-        return m.checkpoint.residentBytes() + m.tfq3_bytes + m.tfq5_bytes + xrot;
+        const ec: usize = if (m.expert_cache) |c| c.residentBytes() else 0;
+        const q8: usize = if (m.resident_q8) |s| s.bytes else 0;
+        return m.checkpoint.residentBytes() + m.tfq3_bytes + m.tfq5_bytes + xrot + ec + q8;
     }
 
     pub fn dispatchTfq5Moe(m: *const Model, e: mtl.ComputeEncoder, l: tfq5_metal.MoeLayer, x_buf: mtl.Buffer, picks_buf: mtl.Buffer, gu_buf: mtl.Buffer, down_buf: mtl.Buffer, rows: usize) !void {
@@ -324,7 +338,11 @@ pub const Model = struct {
         m.tfq5_layers = .empty;
         m.tfq5_pipes = null;
         m.tfq5_bytes = 0;
+        m.expert_cache = null;
+        m.resident_q8 = null;
         errdefer {
+            if (m.resident_q8) |*s| s.deinit();
+            if (m.expert_cache) |ec| ec.deinit();
             for (m.tfq5_layers.items) |*l| l.deinit();
             m.tfq5_layers.deinit(m.gpa);
             if (m.tfq5_tables) |*t| t.deinit();
@@ -356,7 +374,27 @@ pub const Model = struct {
         }
         m.weight_plan = try layer_plan.build(&m.config.text, &precisions);
         if (m.weight_plan.n_visits != 48) return error.UnsupportedInkling2Loop;
-        for (files) |path| try m.checkpoint.addFileSelected(m.device, path, "", "model.llm.");
+        const cache_budget: ?u64 = if (!has_tfq3 and !has_tfq5) try expert_cache_file.budgetFromEnv() else null;
+        const use_cache = cache_budget != null;
+        const use_q8 = !has_tfq3 and !has_tfq5 and resident_q8_file.enabledFromEnv();
+        for (files) |path| {
+            if (use_cache and use_q8) {
+                try m.checkpoint.addFileSplit(m.device, path, "", "model.llm.", deferCacheAndQ8);
+            } else if (use_cache) {
+                try m.checkpoint.addFileSplit(m.device, path, "", "model.llm.", expert_cache_file.deferForCache);
+            } else if (use_q8) {
+                try m.checkpoint.addFileSplit(m.device, path, "", "model.llm.", deferQ8Only);
+            } else {
+                try m.checkpoint.addFileSelected(m.device, path, "", "model.llm.");
+            }
+        }
+        if (use_q8) {
+            m.resident_q8 = try resident_q8_file.Store.load(gpa, m.device, &m.checkpoint);
+            if (!use_cache) m.checkpoint.closeFiles();
+        }
+        if (cache_budget) |budget| {
+            m.expert_cache = try expert_cache_file.ExpertCache.init(gpa, m.device, &m.checkpoint, budget);
+        }
         if (has_tfq5) {
             const t5 = try tfq5_store.loadTables(gpa, io, m.device, dir);
             m.tfq5_tables = t5;
@@ -368,7 +406,7 @@ pub const Model = struct {
             }
             m.tfq4_tables = try ink2_tfq3.loadTables4Optional(gpa, m.device, &m.tfq3_bufs, &m.tfq3_maps, &m.tfq3_bytes, dir);
         }
-        m.weights = try loadWeights(m, io, dir);
+        m.weights = try loadWeights(m, io, dir, use_cache, use_q8);
         try initPipelines(m);
         return m;
     }
@@ -450,6 +488,8 @@ pub const Model = struct {
         m.experts.deinit();
         m.glue.deinit();
         m.attention.deinit();
+        if (m.resident_q8) |*s| s.deinit();
+        if (m.expert_cache) |ec| ec.deinit();
         m.checkpoint.deinit();
         for (m.tfq5_layers.items) |*l| l.deinit();
         m.tfq5_layers.deinit(m.gpa);

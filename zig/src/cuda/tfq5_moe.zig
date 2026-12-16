@@ -306,6 +306,7 @@ pub fn launchMoe(
         return error.InvalidTfq5Geometry;
     }
     const act = k.moe_act orelse return error.Tfq5ScratchNotReserved;
+    const gu_parts = k.moe_gu_parts orelse return error.Tfq5ScratchNotReserved;
     const per_row_floats = try std.math.mul(usize, top_k, l.inter);
     const cap_rows = k.moe_act_floats / per_row_floats;
     if (cap_rows == 0) return error.Tfq5ScratchNotReserved;
@@ -330,7 +331,7 @@ pub fn launchMoe(
             a.add(l.lut_fp16);
             a.add(x_off);
             a.add(p_off);
-            a.add(act.ptr);
+            a.add(gu_parts.ptr);
             a.add(l.dims);
             a.add(l.inter);
             a.add(l.experts);
@@ -341,7 +342,22 @@ pub fn launchMoe(
             a.add(param0);
             a.add(param1);
             a.add(flags);
-            try launch_.launch(k.moe_gu, .{ .grid = .{ .x = l.inter >> 7, .y = slots }, .block = .{ .x = 256 } }, stream, &a);
+            try launch_.launch(k.moe_gu_split, .{ .grid = .{ .x = l.inter >> 7, .y = slots, .z = 2 }, .block = .{ .x = 256 } }, stream, &a);
+            const count = @as(usize, slots) * l.inter;
+            var activate: launch_.Args = .{};
+            activate.add(gu_parts.ptr);
+            activate.add(act.ptr);
+            activate.add(@as(u64, @intCast(count)));
+            activate.add(@backingInt(mode));
+            activate.add(param0);
+            activate.add(param1);
+            activate.add(flags);
+            activate.add(p_off);
+            activate.add(top_k);
+            activate.add(pick_stride);
+            activate.add(l.inter);
+            activate.add(l.experts);
+            try launch_.launch(k.moe_gu_activate, .{ .grid = .{ .x = @intCast((count + 255) / 256) }, .block = .{ .x = 256 } }, stream, &activate);
         }
         {
             var a: launch_.Args = .{};

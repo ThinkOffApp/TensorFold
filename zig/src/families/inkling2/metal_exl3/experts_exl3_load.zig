@@ -70,41 +70,101 @@ pub fn loadWith(gpa: std.mem.Allocator, d: mtl.Device, cp: *const ck.Checkpoint,
     const want_hoist = options.rot_hoist orelse prof.exl3_rot_hoist;
     const want_rot_row = options.rot_row orelse prof.exl3_rot_row;
     var hoisted_layers: usize = 0;
-    for (0..t.layers) |i| {
-        var shared: [2]?View = .{ null, null };
-        var shared_ok = want_hoist;
-        var shared_signs = false;
-        for (proj_names, 0..) |pname, p| {
-            const k: usize = if (p == 2) t.expert_inter else t.hidden;
-            const n: usize = if (p == 2) t.hidden else t.expert_inter;
-            for (0..t.experts) |e| {
-                const m = try matrix(cp, a, i, e, pname, k, n);
-                if (p < 2 and shared_ok) {
-                    const signs = m.suh_format == .packed_signs;
-                    const bytes = k * 2 / (if (signs) @as(usize, 16) else 1);
-                    if (shared[p]) |first| {
-                        if (signs != shared_signs or !sameBytes(first, m.suh, bytes)) shared_ok = false;
-                    } else if (p == 1 and signs != shared_signs) {
-                        shared_ok = false;
-                    } else {
-                        shared[p] = m.suh;
-                        shared_signs = signs;
+    var cache: ?*base.cache_mod.Cache = null;
+    errdefer if (cache) |c_ptr| c_ptr.deinit();
+    if (options.cache_budget) |budget| {
+        const locs = try gpa.alloc(base.cache_mod.ExpertLoc, t.layers * t.experts);
+        var locs_owned = true;
+        errdefer if (locs_owned) gpa.free(locs);
+        for (0..t.layers) |i| {
+            var shared: [2]?View = .{ null, null };
+            var shared_ok = want_hoist;
+            var shared_signs = false;
+            for (proj_names, 0..) |pname, p| {
+                const k: usize = if (p == 2) t.expert_inter else t.hidden;
+                const n: usize = if (p == 2) t.hidden else t.expert_inter;
+                for (0..t.experts) |e| {
+                    const dd = try env_mod.deferredMatrixDesc(cp, a, i, e, pname, k, n);
+                    const key = i * t.experts + e;
+                    locs[key].fd[p] = dd.fd;
+                    locs[key].off[p] = dd.off;
+                    locs[key].bytes[p] = dd.bytes;
+                    if (p < 2 and shared_ok) {
+                        const signs = dd.suh_signs;
+                        const bytes = k * 2 / (if (signs) @as(usize, 16) else 1);
+                        if (shared[p]) |first| {
+                            if (signs != shared_signs or !sameBytes(first, dd.suh, bytes)) shared_ok = false;
+                        } else if (p == 1 and signs != shared_signs) {
+                            shared_ok = false;
+                        } else {
+                            shared[p] = dd.suh;
+                            shared_signs = signs;
+                        }
                     }
+                    table[written] = dd.desc;
+                    const halves: u8 = @intCast(table[written].halves);
+                    if (e == 0) formats[i * 3 + p] = halves else if (formats[i * 3 + p] != halves) {
+                        formats[i * 3 + p] = 0;
+                    }
+                    written += 1;
+                    try collect(&bufs, dd.suh.buffer, gpa);
+                    try collect(&bufs, dd.svh.buffer, gpa);
+                    if (dd.bias) |b| try collect(&bufs, b.buffer, gpa);
                 }
-                table[written] = try exl3.descriptor(m);
-                const halves: u8 = @intCast(table[written].halves);
-                if (e == 0) formats[i * 3 + p] = halves else if (formats[i * 3 + p] != halves) {
-                    formats[i * 3 + p] = 0;
-                }
-                written += 1;
-                try collect(&bufs, m.trellis.buffer, gpa);
-                try collect(&bufs, m.suh.buffer, gpa);
-                try collect(&bufs, m.svh.buffer, gpa);
-                if (m.bias) |b| try collect(&bufs, b.buffer, gpa);
             }
+            hoist[i] = if (shared_ok and shared[0] != null and shared[1] != null) .{ .gate = shared[0].?, .up = shared[1].?, .signs = shared_signs } else null;
+            if (hoist[i] != null) hoisted_layers += 1;
         }
-        hoist[i] = if (shared_ok and shared[0] != null and shared[1] != null) .{ .gate = shared[0].?, .up = shared[1].?, .signs = shared_signs } else null;
-        if (hoist[i] != null) hoisted_layers += 1;
+        var max_slot_bytes: usize = 0;
+        for (locs) |*loc| {
+            var cur: usize = 0;
+            for (0..3) |p| {
+                cur = std.mem.alignForward(usize, cur, 64);
+                loc.proj_off[p] = @intCast(cur);
+                cur += loc.bytes[p];
+            }
+            max_slot_bytes = @max(max_slot_bytes, cur);
+        }
+        cache = try base.cache_mod.Cache.init(gpa, d, cp, t.layers, t.experts, locs, max_slot_bytes, budget);
+        locs_owned = false;
+        for (cache.?.slabs) |sb| try collect(&bufs, sb, gpa);
+    } else {
+        for (0..t.layers) |i| {
+            var shared: [2]?View = .{ null, null };
+            var shared_ok = want_hoist;
+            var shared_signs = false;
+            for (proj_names, 0..) |pname, p| {
+                const k: usize = if (p == 2) t.expert_inter else t.hidden;
+                const n: usize = if (p == 2) t.hidden else t.expert_inter;
+                for (0..t.experts) |e| {
+                    const m = try matrix(cp, a, i, e, pname, k, n);
+                    if (p < 2 and shared_ok) {
+                        const signs = m.suh_format == .packed_signs;
+                        const bytes = k * 2 / (if (signs) @as(usize, 16) else 1);
+                        if (shared[p]) |first| {
+                            if (signs != shared_signs or !sameBytes(first, m.suh, bytes)) shared_ok = false;
+                        } else if (p == 1 and signs != shared_signs) {
+                            shared_ok = false;
+                        } else {
+                            shared[p] = m.suh;
+                            shared_signs = signs;
+                        }
+                    }
+                    table[written] = try exl3.descriptor(m);
+                    const halves: u8 = @intCast(table[written].halves);
+                    if (e == 0) formats[i * 3 + p] = halves else if (formats[i * 3 + p] != halves) {
+                        formats[i * 3 + p] = 0;
+                    }
+                    written += 1;
+                    try collect(&bufs, m.trellis.buffer, gpa);
+                    try collect(&bufs, m.suh.buffer, gpa);
+                    try collect(&bufs, m.svh.buffer, gpa);
+                    if (m.bias) |b| try collect(&bufs, b.buffer, gpa);
+                }
+            }
+            hoist[i] = if (shared_ok and shared[0] != null and shared[1] != null) .{ .gate = shared[0].?, .up = shared[1].?, .signs = shared_signs } else null;
+            if (hoist[i] != null) hoisted_layers += 1;
+        }
     }
     std.debug.assert(written == count);
     if (want_hoist) std.log.info("exl3 rotate hoist: {d} of {d} layers share their gate and up input scales", .{ hoisted_layers, t.layers });
@@ -288,6 +348,7 @@ pub fn loadWith(gpa: std.mem.Allocator, d: mtl.Device, cp: *const ck.Checkpoint,
         .scratch = scratch,
         .planes = .{ gate_y, up_y, act, down_y, exl3_off },
         .weight_bufs = weight_bufs,
+        .cache = cache,
         .units = units,
         .fused_epi = fused_epi,
         .hoist = hoist,

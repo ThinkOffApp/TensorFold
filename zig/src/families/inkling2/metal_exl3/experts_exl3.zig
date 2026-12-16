@@ -12,6 +12,7 @@ pub const load_sort_mod = @import("experts_exl3_load_sort.zig");
 pub const cb_w7_mod = @import("experts_exl3_cb_w7.zig");
 pub const small_m_mod = @import("experts_exl3_small_m.zig");
 pub const prefill_2d_mod = @import("experts_exl3_prefill_2d.zig");
+pub const cache_mod = @import("experts_exl3_cache.zig");
 pub const Profile = @import("profile.zig").Profile;
 pub const CombineOverride = struct { pipeline: mtl.Pipeline, threads: usize };
 pub const View = exl3.View;
@@ -72,6 +73,8 @@ pub const LoadOptions = struct {
     decode_cb_batch: ?bool = null,
     /// Compact-TG single-band V3 EXL3 kernels at rows <= 8; null takes profile.exl3_decode_small_m.
     small_m: ?bool = null,
+    /// Optional byte cap for bounded-RAM routed EXL3 trellis streaming (null = full resident).
+    cache_budget: ?u64 = null,
 };
 
 const env_mod = @import("experts_exl3_env.zig");
@@ -100,6 +103,8 @@ pub const Store = struct {
     planes: [5]usize,
     /// Every shard buffer the descriptors can name; encode marks them for indirect access.
     weight_bufs: []mtl.Buffer,
+    /// Optional bounded-RAM expert trellis streamer (non-null when TF_INK_EXL3_CACHE_MB is set).
+    cache: ?*cache_mod.Cache = null,
     /// Tensor-unit pipelines and grouping buffers; present exactly when the device has tensor units.
     units: ?Units = null,
     /// Fused epilogue launches (TF_EXL3_EPI=0 keeps the unfused rotate_out + swiglu/combine chain).
@@ -275,6 +280,7 @@ pub const Store = struct {
     /// Total device bytes owned by the EXL3 expert store (scratch, descriptors, unit metadata, and SLC buffers).
     pub fn ownedBytes(s: *const Store) u64 {
         var total: u64 = s.scratch.length() + s.descriptors.length();
+        if (s.cache) |c| total += c.ownedBytes();
         if (s.units) |u| {
             total += u.groups.length() + u.meta.length();
             if (u.meta_w3) |b| total += b.length();
@@ -286,6 +292,7 @@ pub const Store = struct {
     }
 
     pub fn deinit(s: *Store) void {
+        if (s.cache) |c| c.deinit();
         if (s.units) |*u| u.deinit();
         s.scratch.deinit();
         s.descriptors.deinit();
@@ -295,6 +302,20 @@ pub const Store = struct {
         s.allocator.free(s.hoist);
         s.allocator.free(s.formats);
         s.allocator.free(s.weight_bufs);
+    }
+
+    /// Direct-dispatched 128-thread M=1 3-bit mul1 pipeline when this layer is eligible (skips group_compact_w7).
+    pub fn directM1Pipeline(s: *const Store, layer: usize) ?mtl.Pipeline {
+        if (layer >= s.layers or s.up_x == 0 or !s.fused_epi or !s.fuse_swiglu_rot) return null;
+        if (s.formats[layer * 3 + 0] != 6 or s.formats[layer * 3 + 1] != 6 or s.formats[layer * 3 + 2] != 6) return null;
+        const u = s.units orelse return null;
+        if (u.swiglu_rot_epi == null or u.combine_epi == null) return null;
+        const fmt = u.per_halves[6] orelse return null;
+        const p = fmt.small_m.m1_direct orelse return null;
+        if (!exl3.descriptorsAligned4(s.expertsAt(layer, 0)) or
+            !exl3.descriptorsAligned4(s.expertsAt(layer, 1)) or
+            !exl3.descriptorsAligned4(s.expertsAt(layer, 2))) return null;
+        return p;
     }
 
     /// Whether this layer's gate and up rotate-ins are hoisted at this row count.

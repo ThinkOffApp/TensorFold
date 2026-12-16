@@ -91,7 +91,7 @@ pub fn readout(tri: anytype, k: *const Kernels, stream: cuda.Stream, s: *Scratch
 }
 
 /// Rows of a prompt pass from which the BF16 read-out takes the fused tiles (TF_FLASHNEXT_READOUT_FUSED=1).
-pub const fused_rows: usize = 768;
+pub const fused_rows: usize = 256;
 
 /// Whether readoutFused takes these weights: the BF16 read-out at the shapes flashnext_hcn.cu's tiles are built for.
 pub fn nativeFused(hc_w: HcW) bool {
@@ -99,7 +99,7 @@ pub fn nativeFused(hc_w: HcW) bool {
     const up = hc_w.up.native orelse return false;
     return down.mode == .bf16 and up.mode == .bf16 and down.scale == 1.0 and up.scale == 1.0 and streams == 4 and
         dims % 64 == 0 and down.k == wide and down.n == hc_w.n_down and down.n <= 336 and down.n % 2 == 0 and
-        up.k == low and low == 320 and up.n == wide;
+        up.k == low and low == 256 and up.n == wide;
 }
 
 /// The down tile (16 * mt rows a CTA, two CTAs a row tile) whose CTAs take the fewest waves over `sms` times mt.

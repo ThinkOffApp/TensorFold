@@ -17,6 +17,10 @@ pub const Scales = enum { f16, words };
 pub fn matrix(cp: *const ck.Checkpoint, a: std.mem.Allocator, layer: usize, expert: usize, proj: []const u8, k: usize, n: usize) !exl3.Matrix {
     var buf: [192]u8 = undefined;
     const prefix = try std.fmt.bufPrint(&buf, "model.llm.layers.{d}.mlp.experts.{d}.{s}", .{ layer, expert, proj });
+    return matrixByPrefix(cp, a, prefix, k, n);
+}
+
+pub fn matrixByPrefix(cp: *const ck.Checkpoint, a: std.mem.Allocator, prefix: []const u8, k: usize, n: usize) !exl3.Matrix {
     var tb: [208]u8 = undefined;
     const trellis = try cp.get(try std.fmt.bufPrint(&tb, "{s}.trellis", .{prefix}));
     if (trellis.dtype != .i16 or trellis.rank != 3 or trellis.shape[0] * 16 != k or
@@ -45,6 +49,72 @@ pub fn matrix(cp: *const ck.Checkpoint, a: std.mem.Allocator, layer: usize, expe
         .codebook = try codebook(cp, a, prefix),
         .suh_format = if (su.?.kind == .f16) .f16 else .packed_signs,
         .svh_format = if (sv.?.kind == .f16) .f16 else .packed_signs,
+    };
+}
+
+pub const DeferredDesc = struct {
+    desc: exl3.ExpertDescriptor,
+    fd: std.c.fd_t,
+    off: u64,
+    bytes: u32,
+    suh: View,
+    svh: View,
+    bias: ?View,
+    suh_signs: bool,
+};
+
+/// Builds an ExpertDescriptor (with trellis=0) and file location for a deferred `.trellis` expert tensor.
+pub fn deferredMatrixDesc(cp: *const ck.Checkpoint, a: std.mem.Allocator, layer: usize, expert: usize, proj: []const u8, k: usize, n: usize) !DeferredDesc {
+    var buf: [192]u8 = undefined;
+    const prefix = try std.fmt.bufPrint(&buf, "model.llm.layers.{d}.mlp.experts.{d}.{s}", .{ layer, expert, proj });
+    var tb: [208]u8 = undefined;
+    const tname = try std.fmt.bufPrint(&tb, "{s}.trellis", .{prefix});
+    const def = cp.deferred.get(tname) orelse return error.MissingTensor;
+    if (def.dtype != .i16 or def.rank != 3 or def.shape[0] * 16 != k or
+        def.shape[1] * 16 != n or def.shape[2] % 8 != 0) return error.ExpertFormat;
+    const halves = def.shape[2] / 8;
+    if (halves < 2 or halves > 16) return error.ExpertFormat;
+    const width = exl3.format.Width{ .halves = @intCast(halves) };
+    const tile_bytes = width.tileWords() * 2;
+    const tile_k_stride = try std.math.mul(usize, n / 16, tile_bytes);
+    const expect_bytes = try std.math.mul(usize, k / 16, tile_k_stride);
+    if (def.bytes != expect_bytes) return error.ExpertFormat;
+    const su = try scale(cp, prefix, "suh", "su", k);
+    const sv = try scale(cp, prefix, "svh", "sv", n);
+    if (su == null or sv == null or su.?.kind != sv.?.kind) return error.ExpertFormat;
+    var bias: ?View = null;
+    var bb: [208]u8 = undefined;
+    const bias_name = try std.fmt.bufPrint(&bb, "{s}.bias", .{prefix});
+    if (cp.has(bias_name)) {
+        const t = try cp.get(bias_name);
+        if (t.dtype != .f16 or t.rank != 1 or t.shape[0] != n or t.bytes != n * 2) return error.ExpertFormat;
+        bias = .{ .buffer = t.buffer, .offset = t.offset };
+    }
+    const cb = try codebook(cp, a, prefix);
+    const su_addr = try std.math.add(u64, su.?.tensor.buffer.gpuAddress(), su.?.tensor.offset);
+    const sv_addr = try std.math.add(u64, sv.?.tensor.buffer.gpuAddress(), sv.?.tensor.offset);
+    const b_addr: u64 = if (bias) |v| try std.math.add(u64, v.buffer.gpuAddress(), v.offset) else 0;
+    return .{
+        .desc = .{
+            .trellis = 0,
+            .suh = su_addr,
+            .svh = sv_addr,
+            .bias = b_addr,
+            .tile_k_stride = tile_k_stride,
+            .tile_n_stride = tile_bytes,
+            .halves = width.halves,
+            .codebook = @intCast(@backingInt(cb)),
+            .suh_signs = @intFromBool(su.?.kind == .words),
+            .svh_signs = @intFromBool(sv.?.kind == .words),
+            .has_bias = @intFromBool(bias != null),
+        },
+        .fd = cp.files.items[def.file].fd,
+        .off = @intCast(def.at),
+        .bytes = @intCast(def.bytes),
+        .suh = su.?.tensor,
+        .svh = sv.?.tensor,
+        .bias = bias,
+        .suh_signs = su.?.kind == .words,
     };
 }
 

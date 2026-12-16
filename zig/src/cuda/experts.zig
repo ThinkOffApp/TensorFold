@@ -260,6 +260,12 @@ pub const Fp8Experts = struct {
     mod: Module,
     fns: [2][3]Function, // decode, prompt; by Epi
     resident: [2][3]usize, // blocks the grid may hold: per SM times SMs
+    p_down_w: Function,
+    p_down_w_res: usize,
+    down_w: Function,
+    down_w_res: usize,
+    shared_w_init: Function,
+    shared_w_add_slot: Function,
 
     pub const cols = 32; // output columns a warp
     pub const block = 128; // the checkpoint's scale block, both ways
@@ -277,12 +283,18 @@ pub const Fp8Experts = struct {
         if (!kernels.available) return error.BuiltWithoutKernels;
         var mod = try Module.load(d, kernels.fp8_experts);
         errdefer mod.unload();
-        var e: Fp8Experts = .{ .mod = mod, .fns = undefined, .resident = undefined };
+        var e: Fp8Experts = .{ .mod = mod, .fns = undefined, .resident = undefined, .p_down_w = undefined, .p_down_w_res = 0, .down_w = undefined, .down_w_res = 0, .shared_w_init = undefined, .shared_w_add_slot = undefined };
         const names = [2][3][:0]const u8{ .{ symbols.gate_up, symbols.down_f32, symbols.down_bf16 }, .{ symbols.p_gate_up, symbols.p_down_f32, symbols.p_down_bf16 } };
         for (names, 0..) |set, i| for (set, 0..) |name, j| {
             e.fns[i][j] = try mod.function(name);
             e.resident[i][j] = @max(1, try e.fns[i][j].occupancy(128, 0)) * sms;
         };
+        e.p_down_w = try mod.function("fn_fp8_prompt_down_w");
+        e.p_down_w_res = @max(1, try e.p_down_w.occupancy(128, 0)) * sms;
+        e.down_w = try mod.function("fn_fp8_down_w");
+        e.down_w_res = @max(1, try e.down_w.occupancy(128, 0)) * sms;
+        e.shared_w_init = try mod.function("fn_shared_weighted_init");
+        e.shared_w_add_slot = try mod.function("fn_shared_weighted_add_slot");
         return e;
     }
 
@@ -313,6 +325,62 @@ pub const Fp8Experts = struct {
         a.add(if (gate) l.limit else @as(f32, 0.0));
         a.add(skip);
         try launch_.launch(e.fns[pi][ei], .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
+    }
+
+    pub fn sharedWeightedInit(e: *const Fp8Experts, s: Stream, shared_out: u64, wts: u64, moe_f32: u64, n: usize, dims: usize, slots: usize) !void {
+        var a: launch_.Args = .{};
+        for ([_]u64{ shared_out, wts, moe_f32 }) |v| a.add(v);
+        a.add(@as(i32, @intCast(n)));
+        a.add(@as(i32, @intCast(dims)));
+        a.add(@as(i32, @intCast(slots)));
+        try launch_.launch(e.shared_w_init, .{ .grid = .{ .x = @intCast(n), .y = @intCast((dims + 255) / 256), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+    }
+
+    pub fn sharedWeightedAddSlot(e: *const Fp8Experts, s: Stream, y: u64, wts: u64, moe_f32: u64, n: usize, dims: usize, slots: usize) !void {
+        var a: launch_.Args = .{};
+        for ([_]u64{ y, wts, moe_f32 }) |v| a.add(v);
+        a.add(@as(i32, @intCast(n)));
+        a.add(@as(i32, @intCast(dims)));
+        a.add(@as(i32, @intCast(slots)));
+        try launch_.launch(e.shared_w_add_slot, .{ .grid = .{ .x = @intCast(n), .y = @intCast((dims + 255) / 256), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+    }
+
+    pub fn runDownWeighted(e: *const Fp8Experts, s: Stream, x: u64, x_stride: usize, slots: usize, l: Layer, p: Plan, wts: u64, out: u64, items: usize, skip: i32) !void {
+        const kg = l.width / 32;
+        const nb = l.dims / cols;
+        const grid: usize = @min((items * nb + 3) / 4, e.down_w_res);
+        if (grid < 1) return;
+        var a: launch_.Args = .{};
+        a.add(x);
+        a.add(@as(i32, @intCast(x_stride)));
+        a.add(@as(i32, @intCast(slots)));
+        a.add(l.down);
+        a.add(l.down_scale);
+        a.add(@as(i32, @intCast(kg)));
+        a.add(@as(i32, @intCast(nb)));
+        for ([_]u64{ p.items, p.counts, p.members, wts, out }) |v| a.add(v);
+        a.add(@as(i32, @intCast(l.dims)));
+        a.add(skip);
+        try launch_.launch(e.down_w, .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
+    }
+
+    pub fn runPromptDownWeighted(e: *const Fp8Experts, s: Stream, x: u64, x_stride: usize, slots: usize, l: Layer, p: Plan, wts: u64, out: u64, items: usize, skip: i32) !void {
+        const kg = l.width / 32;
+        const nb = l.dims / cols;
+        const grid: usize = @min(items * (nb / 4), e.p_down_w_res);
+        if (grid < 1) return;
+        var a: launch_.Args = .{};
+        a.add(x);
+        a.add(@as(i32, @intCast(x_stride)));
+        a.add(@as(i32, @intCast(slots)));
+        a.add(l.down);
+        a.add(l.down_scale);
+        a.add(@as(i32, @intCast(kg)));
+        a.add(@as(i32, @intCast(nb)));
+        for ([_]u64{ p.items, p.counts, p.members, wts, out }) |v| a.add(v);
+        a.add(@as(i32, @intCast(l.dims)));
+        a.add(skip);
+        try launch_.launch(e.p_down_w, .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
     }
 
     /// e4m3 [n, k] of one expert as int32 [n/32][k/32][32][2][4]: lane (gq, t)'s half h, tile j (fp8/experts.py pack).

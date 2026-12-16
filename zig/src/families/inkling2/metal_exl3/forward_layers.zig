@@ -7,6 +7,7 @@ const forward_attend = @import("forward_attend.zig");
 const glue = @import("glue.zig");
 const experts = @import("experts.zig");
 const exl3x = @import("experts_exl3.zig");
+const exl3_proj = @import("../../../core/exl3_projection.zig");
 const loop = @import("loop.zig");
 const dense_fuse = @import("dense_fuse.zig");
 const dense_units = @import("dense_units.zig");
@@ -308,8 +309,163 @@ pub fn embedNorm(m: *const Model, e: mtl.ComputeEncoder, ids: Ref, out: Ref, row
     glue.embedNormMaybeFp8(&m.glue, e, ids, r(m.weights.embed), m.embedScale(), r(m.weights.embed_norm), out, rows);
 }
 
-/// Logits and argmax over `rows` normed hidden rows: native Block-FP8 or BF16 unembed.
+fn exl3DenseRowArgs(mat: exl3_proj.Matrix) glue.Exl3DenseRowArgs {
+    return .{
+        .k = @intCast(mat.k),
+        .n = @intCast(mat.n),
+        .halves = mat.width.halves,
+        .codebook = @intCast(@backingInt(mat.codebook)),
+        .tile_k_stride = mat.kStride() catch unreachable,
+        .tile_n_stride = mat.nStride(),
+    };
+}
+
+fn exl3DenseStageRotateIn(m: *const Model, e: mtl.ComputeEncoder, mat: exl3_proj.Matrix, input: Ref, scratch_off: usize) exl3_proj.Args {
+    const scratch = exl3_proj.View{ .buffer = m.exl3_dense_scratch.?, .offset = scratch_off };
+    const a = exl3_proj.matrixArgs(mat, xv(input), scratch, scratch, .{
+        .count = 1,
+        .x_stride = mat.k,
+        .y_stride = mat.n,
+        .output = .bf16,
+    }) catch unreachable;
+    const p = &m.exl3.?.proj;
+    e.setPipeline(p.rotate_in);
+    exl3_proj.bind(e, xv(input), 0);
+    exl3_proj.bind(e, mat.suh, 1);
+    exl3_proj.bind(e, scratch, 2);
+    e.setValue(a, 3);
+    exl3_proj.bind(e, scratch, 4);
+    exl3_proj.bind(e, scratch, 5);
+    e.dispatchGroups(.{ .width = mat.k / 128, .height = 1 }, .{ .width = 32 });
+    return a;
+}
+
+fn exl3DenseStageRotateOut(m: *const Model, e: mtl.ComputeEncoder, mat: exl3_proj.Matrix, a: exl3_proj.Args, out: Ref, scratch_off: usize) void {
+    const scratch = exl3_proj.View{ .buffer = m.exl3_dense_scratch.?, .offset = scratch_off };
+    const sums = exl3_proj.sumsView(scratch, a);
+    const p = &m.exl3.?.proj;
+    e.setPipeline(p.rotate_out);
+    exl3_proj.bind(e, sums, 0);
+    exl3_proj.bind(e, mat.svh, 1);
+    exl3_proj.bind(e, mat.bias orelse mat.svh, 2);
+    exl3_proj.bind(e, xv(out), 3);
+    e.setValue(a, 4);
+    exl3_proj.bind(e, scratch, 5);
+    exl3_proj.bind(e, scratch, 6);
+    e.dispatchGroups(.{ .width = mat.n / 128, .height = 1 }, .{ .width = 32 });
+}
+
+/// Encodes a single dense EXL3 matrix projection using the model's shared EXL3 pipelines and dense scratch.
+pub fn encodeExl3Dense(m: *const Model, e: mtl.ComputeEncoder, mat: exl3_proj.Matrix, input: Ref, out: Ref, scratch_off: usize, rows: usize) void {
+    if (rows == 1 and (mat.trellis.offset & 3) == 0) {
+        const scratch = exl3_proj.View{ .buffer = m.exl3_dense_scratch.?, .offset = scratch_off };
+        const a = exl3_proj.matrixArgs(mat, xv(input), xv(out), scratch, .{
+            .count = 1,
+            .x_stride = mat.k,
+            .y_stride = mat.n,
+            .output = .bf16,
+        }) catch unreachable;
+        const p = &m.exl3.?.proj;
+        e.setPipeline(p.rotate_in);
+        exl3_proj.bind(e, xv(input), 0);
+        exl3_proj.bind(e, mat.suh, 1);
+        exl3_proj.bind(e, scratch, 2);
+        e.setValue(a, 3);
+        exl3_proj.bind(e, scratch, 4);
+        exl3_proj.bind(e, scratch, 5);
+        e.dispatchGroups(.{ .width = mat.k / 128, .height = 1 }, .{ .width = 32 });
+        e.barrier();
+        const sums = exl3_proj.sumsView(scratch, a);
+        glue.exl3DenseRow(&m.glue, e, at(scratch.buffer, scratch.offset), at(mat.trellis.buffer, mat.trellis.offset), at(sums.buffer, sums.offset), exl3DenseRowArgs(mat));
+        e.barrier();
+        exl3DenseStageRotateOut(m, e, mat, a, out, scratch_off);
+        return;
+    }
+    const ref_prefill = if (std.c.getenv("TF_INK_DENSE_PREFILL_REF")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    if (!ref_prefill and rows > 1 and mat.codebook == .mul1 and (mat.width.halves == 14 or mat.width.halves == 10) and (mat.trellis.offset & 3) == 0 and (mat.n % 32) == 0) {
+        const scratch = exl3_proj.View{ .buffer = m.exl3_dense_scratch.?, .offset = scratch_off };
+        const a = exl3_proj.matrixArgs(mat, xv(input), xv(out), scratch, .{
+            .count = rows,
+            .x_stride = mat.k,
+            .y_stride = mat.n,
+            .output = .bf16,
+        }) catch unreachable;
+        const p = &m.exl3.?.proj;
+        e.setPipeline(p.rotate_in);
+        exl3_proj.bind(e, xv(input), 0);
+        exl3_proj.bind(e, mat.suh, 1);
+        exl3_proj.bind(e, scratch, 2);
+        e.setValue(a, 3);
+        exl3_proj.bind(e, scratch, 4);
+        exl3_proj.bind(e, scratch, 5);
+        e.dispatchGroups(.{ .width = mat.k / 128, .height = rows }, .{ .width = 32 });
+        e.barrier();
+        const sums = exl3_proj.sumsView(scratch, a);
+        const ks = if (mat.tile_k_stride == 0) (mat.n / 16) * mat.tileBytes() else mat.tile_k_stride;
+        const ns = if (mat.tile_n_stride == 0) mat.tileBytes() else mat.tile_n_stride;
+        glue.exl3DensePrefill(&m.glue, e, at(scratch.buffer, scratch.offset), at(mat.trellis.buffer, mat.trellis.offset), at(sums.buffer, sums.offset), .{
+            .k = @intCast(mat.k),
+            .n = @intCast(mat.n),
+            .rows = @intCast(rows),
+            .halves = mat.width.halves,
+            .codebook = @intFromEnum(mat.codebook),
+            .tile_k_stride = @intCast(ks),
+            .tile_n_stride = @intCast(ns),
+        });
+        e.barrier();
+        e.setPipeline(p.rotate_out);
+        exl3_proj.bind(e, sums, 0);
+        exl3_proj.bind(e, mat.svh, 1);
+        exl3_proj.bind(e, mat.bias orelse mat.svh, 2);
+        exl3_proj.bind(e, xv(out), 3);
+        e.setValue(a, 4);
+        exl3_proj.bind(e, scratch, 5);
+        exl3_proj.bind(e, scratch, 6);
+        e.dispatchGroups(.{ .width = mat.n / 128, .height = rows }, .{ .width = 32 });
+        return;
+    }
+    exl3_proj.encode(&m.exl3.?.proj, e, mat, xv(input), xv(out), .{ .buffer = m.exl3_dense_scratch.?, .offset = scratch_off }, .{
+        .count = rows,
+        .x_stride = mat.k,
+        .y_stride = mat.n,
+        .output = .bf16,
+    }) catch unreachable;
+}
+
+/// Native EXL3 unembed followed by softcap30 + optional argmax, one row at a time to keep scratch compact.
+pub fn logitsExl3(
+    m: *const Model,
+    e: mtl.ComputeEncoder,
+    hidden_rows: Ref,
+    logits: Ref,
+    argmax_vals: Ref,
+    argmax_part_ids: Ref,
+    argmax_out: Ref,
+    rows: u32,
+    write_logits: bool,
+    do_argmax: bool,
+) void {
+    const mat = m.weights.unembed_exl3.?;
+    const raw_buf = m.exl3_unembed_raw.?;
+    const vocab = m.config.text.unpadded_vocab;
+    var row_i: u32 = 0;
+    while (row_i < rows) : (row_i += 1) {
+        if (row_i > 0) e.barrier();
+        const x_row = at(hidden_rows.buf, hidden_rows.off + @as(usize, row_i) * state.hidden * 2);
+        const y_row = at(logits.buf, logits.off + @as(usize, row_i) * @as(usize, vocab) * 4);
+        const id_row = at(argmax_out.buf, argmax_out.off + @as(usize, row_i) * 4);
+        encodeExl3Dense(m, e, mat, x_row, at(raw_buf, 0), 0, 1);
+        e.barrier();
+        glue.logitsFinish(&m.glue, e, at(raw_buf, 0), y_row, argmax_vals, argmax_part_ids, id_row, 1, vocab, @intCast(mat.n), write_logits, do_argmax);
+    }
+}
+
+/// Logits and argmax over `rows` normed hidden rows: native EXL3, Block-FP8, or BF16 unembed.
 pub fn logitsArgmax(m: *const Model, e: mtl.ComputeEncoder, hidden_rows: Ref, logits: Ref, argmax_vals: Ref, argmax_part_ids: Ref, argmax_out: Ref, rows: u32, keep_logits: bool) void {
+    if (m.weights.unembed_exl3 != null) {
+        logitsExl3(m, e, hidden_rows, logits, argmax_vals, argmax_part_ids, argmax_out, rows, keep_logits, true);
+        return;
+    }
     if (m.weights.unembed_scale) |sc| {
         m.fp8.?.logits(&m.glue, e, hidden_rows, m.weights.unembed, sc, logits, argmax_vals, argmax_part_ids, argmax_out, rows, m.config.text.unpadded_vocab, keep_logits, true);
         return;
@@ -317,13 +473,17 @@ pub fn logitsArgmax(m: *const Model, e: mtl.ComputeEncoder, hidden_rows: Ref, lo
     glue.logitsArgmax(&m.glue, e, hidden_rows, r(m.weights.unembed), logits, argmax_vals, argmax_part_ids, argmax_out, rows, m.config.text.unpadded_vocab, keep_logits);
 }
 
-/// The attention output projection: native Block-FP8 when stored as F8_E4M3, else BF16.
+/// The attention output projection: native EXL3, Block-FP8, or BF16.
 pub fn outProj(m: *const Model, e: mtl.ComputeEncoder, layer: usize, input: Ref, out: Ref, rows: usize) void {
     outProjWithDeq(m, e, layer, input, out, rows, false);
 }
 
 /// Attention output projection skipping wo FP8 dequant when `deq_done` already populated `w_bf16` before a barrier.
 pub fn outProjWithDeq(m: *const Model, e: mtl.ComputeEncoder, layer: usize, input: Ref, out: Ref, rows: usize, deq_done: bool) void {
+    if (m.weights.attn_exl3[layer][5]) |mat| {
+        encodeExl3Dense(m, e, mat, input, out, 0, rows);
+        return;
+    }
     if (m.weights.attn_scales[layer][5]) |sc| {
         const fp = &m.fp8.?;
         if (deq_done) {
@@ -392,6 +552,75 @@ pub fn projections(m: *const Model, e: mtl.ComputeEncoder, s: *state.Scratch, w:
 /// Six attention projections skipping FP8 proj5 dequant when `deq_done` already populated `w_bf16` before a barrier.
 pub fn projectionsWithDeq(m: *const Model, e: mtl.ComputeEncoder, s: *state.Scratch, w: *const model_file.LayerWeights, knorm: Ref, vnorm: Ref, rows: usize, deq_done: bool) !void {
     const layer = (@intFromPtr(w) - @intFromPtr(&m.weights.layers[0])) / @sizeOf(model_file.LayerWeights);
+    if (m.weights.attn_exl3[layer][0] != null) {
+        const ae = m.weights.attn_exl3[layer];
+        if (rows == 1) {
+            // Batch all 5 EXL3 attention projections by stage (2 barriers total instead of 10) using split-K decode kernel.
+            const mats = [5]exl3_proj.Matrix{ ae[0].?, ae[1].?, ae[2].?, ae[3].?, ae[4].? };
+            const ins = [5]Ref{ at(s.q_norm, 0), knorm, vnorm, at(s.q_norm, 0), at(s.q_norm, 0) };
+            const outs = [5]Ref{ at(s.q_raw, 0), at(s.k_raw, 0), at(s.v_raw, 0), at(s.rel_raw, 0), at(s.gate, 0) };
+            var offs: [5]usize = undefined;
+            var args: [5]exl3_proj.Args = undefined;
+            var cur: usize = 0;
+            const p = &m.exl3.?.proj;
+            for (0..5) |i| {
+                offs[i] = cur;
+                const sc = exl3_proj.View{ .buffer = m.exl3_dense_scratch.?, .offset = cur };
+                args[i] = exl3_proj.matrixArgs(mats[i], xv(ins[i]), xv(outs[i]), sc, .{
+                    .count = 1,
+                    .x_stride = mats[i].k,
+                    .y_stride = mats[i].n,
+                    .output = .bf16,
+                }) catch unreachable;
+                e.setPipeline(p.rotate_in);
+                exl3_proj.bind(e, xv(ins[i]), 0);
+                exl3_proj.bind(e, mats[i].suh, 1);
+                exl3_proj.bind(e, sc, 2);
+                e.setValue(args[i], 3);
+                exl3_proj.bind(e, sc, 4);
+                exl3_proj.bind(e, sc, 5);
+                e.dispatchGroups(.{ .width = mats[i].k / 128, .height = 1 }, .{ .width = 32 });
+                cur += exl3_proj.scratchBytes(mats[i].k, mats[i].n, 1) catch unreachable;
+            }
+            e.barrier();
+            for (0..5) |i| {
+                const sc = exl3_proj.View{ .buffer = m.exl3_dense_scratch.?, .offset = offs[i] };
+                const sums = exl3_proj.sumsView(sc, args[i]);
+                glue.exl3DenseRow(&m.glue, e, at(sc.buffer, sc.offset), at(mats[i].trellis.buffer, mats[i].trellis.offset), at(sums.buffer, sums.offset), exl3DenseRowArgs(mats[i]));
+            }
+            dense(m, e, w.attn.sink, at(s.q_norm, 0), at(s.sink, 0), 1);
+            e.barrier();
+            for (0..5) |i| {
+                exl3DenseStageRotateOut(m, e, mats[i], args[i], outs[i], offs[i]);
+            }
+            return;
+        }
+        if (rows <= 32) {
+            const s0: usize = 0;
+            const s1 = s0 + (exl3_proj.scratchBytes(state.hidden, state.query_width, rows) catch unreachable);
+            const s2 = s1 + (exl3_proj.scratchBytes(state.hidden, state.kv_width, rows) catch unreachable);
+            const s3 = s2 + (exl3_proj.scratchBytes(state.hidden, state.kv_width, rows) catch unreachable);
+            const s4 = s3 + (exl3_proj.scratchBytes(state.hidden, state.rel_width, rows) catch unreachable);
+            encodeExl3Dense(m, e, ae[0].?, at(s.q_norm, 0), at(s.q_raw, 0), s0, rows);
+            encodeExl3Dense(m, e, ae[1].?, knorm, at(s.k_raw, 0), s1, rows);
+            encodeExl3Dense(m, e, ae[2].?, vnorm, at(s.v_raw, 0), s2, rows);
+            encodeExl3Dense(m, e, ae[3].?, at(s.q_norm, 0), at(s.rel_raw, 0), s3, rows);
+            encodeExl3Dense(m, e, ae[4].?, at(s.q_norm, 0), at(s.gate, 0), s4, rows);
+            dense(m, e, w.attn.sink, at(s.q_norm, 0), at(s.sink, 0), rows);
+        } else {
+            encodeExl3Dense(m, e, ae[0].?, at(s.q_norm, 0), at(s.q_raw, 0), 0, rows);
+            e.barrier();
+            encodeExl3Dense(m, e, ae[1].?, knorm, at(s.k_raw, 0), 0, rows);
+            e.barrier();
+            encodeExl3Dense(m, e, ae[2].?, vnorm, at(s.v_raw, 0), 0, rows);
+            e.barrier();
+            encodeExl3Dense(m, e, ae[3].?, at(s.q_norm, 0), at(s.rel_raw, 0), 0, rows);
+            e.barrier();
+            encodeExl3Dense(m, e, ae[4].?, at(s.q_norm, 0), at(s.gate, 0), 0, rows);
+            dense(m, e, w.attn.sink, at(s.q_norm, 0), at(s.sink, 0), rows);
+        }
+        return;
+    }
     if (m.weights.attn_scales[layer][0] != null) {
         const fp = &m.fp8.?;
         const sc = m.weights.attn_scales[layer];

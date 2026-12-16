@@ -32,6 +32,7 @@ const prepareAttentionInputs = f.prepareAttentionInputs;
 const postConv = f.postConv;
 const convInputsForAttention = f.convInputsForAttention;
 const routedExperts = f.routedExperts;
+const routedExpertsCached = f.routedExpertsCached;
 const fusedConv = f.fusedConv;
 const canPreFuse = f.canPreFuse;
 const canPreFuseNorm = f.canPreFuseNorm;
@@ -128,7 +129,7 @@ fn attendSegments(m: *const Model, e: *mtl.ComputeEncoder, s: *state.Scratch, v:
         base += rows;
     }
 }
-pub fn visit(m: *const Model, e: *mtl.ComputeEncoder, s: *state.Scratch, v: *const layer_plan.Visit, prev_fused: bool, prev_fused_norm: bool, next_v: ?*const layer_plan.Visit, final_rows: usize, segments: []const Segment, seg_meta: []const SegMeta, rows: usize, taps: ?state.Ref, meta_override: ?attention.RowMeta, decode: bool, trace: ?*prof.Profiler, scope: *prof.Profiler.Scope, visit_index: usize) !void {
+pub fn visit(m: *const Model, cb: *mtl.CommandBuffer, e: *mtl.ComputeEncoder, s: *state.Scratch, v: *const layer_plan.Visit, prev_fused: bool, prev_fused_norm: bool, next_v: ?*const layer_plan.Visit, next2_v: ?*const layer_plan.Visit, final_rows: usize, segments: []const Segment, seg_meta: []const SegMeta, rows: usize, taps: ?state.Ref, meta_override: ?attention.RowMeta, decode: bool, trace: ?*prof.Profiler, scope: *prof.Profiler.Scope, visit_index: usize) !void {
     const lp = m.weight_plan.at(v.layer);
     const fused = fusedConv(segments, seg_meta);
     const gated = v.hasMessages();
@@ -147,9 +148,23 @@ pub fn visit(m: *const Model, e: *mtl.ComputeEncoder, s: *state.Scratch, v: *con
     try prepareAttentionInputs(m, e.*, s, v, rows, prev_fused, prev_fused_norm);
     const knorm = if (gated or lp.kind == .global) at(s.k_norm, 0) else at(s.q_norm, 0);
     const vnorm = if (gated or lp.kind == .global) at(s.v_norm, 0) else at(s.q_norm, 0);
-    attention_dense.project(m, e.*, w, s, knorm, vnorm, rows, project);
+    if (m.resident_q8) |*q8| {
+        const lq = q8.layers[v.layer];
+        q8.encodeMatmul(e.*, lq.wq, at(s.q_norm, 0), at(s.q_raw, 0), rows);
+        q8.encodeMatmul(e.*, lq.wk, knorm, at(s.k_raw, 0), rows);
+        q8.encodeMatmul(e.*, lq.wv, vnorm, at(s.v_raw, 0), rows);
+        project(m, e.*, w.attn.wr, at(s.q_norm, 0), at(s.rel_raw, 0), rows);
+        project(m, e.*, w.attn.sink, at(s.q_norm, 0), at(s.sink, 0), rows);
+        q8.encodeMatmul(e.*, lq.gate, at(s.q_norm, 0), at(s.gate, 0), rows);
+    } else {
+        attention_dense.project(m, e.*, w, s, knorm, vnorm, rows, project);
+    }
     try attendSegments(m, e, s, v, segments, seg_meta, meta_override, decode, trace, scope, visit_index);
-    project(m, e.*, w.attn.wo, at(s.att, 0), at(s.attn_dense, 0), rows);
+    if (m.resident_q8) |*q8| {
+        q8.encodeMatmul(e.*, q8.layers[v.layer].wo, at(s.att, 0), at(s.attn_dense, 0), rows);
+    } else {
+        project(m, e.*, w.attn.wo, at(s.att, 0), at(s.attn_dense, 0), rows);
+    }
     try transition(m, s, segments, fused, trace, scope, e, .conv, visit_index);
     postConv(m, e.*, s, segments, seg_meta, v.cache_slot, 2, at(s.attn_dense, 0), w.attn_conv, at(s.attn_conv, 0));
     try transition(m, s, segments, fused, trace, scope, e, .mlp, visit_index);
@@ -167,7 +182,26 @@ pub fn visit(m: *const Model, e: *mtl.ComputeEncoder, s: *state.Scratch, v: *con
     else
         glue.router(&m.glue, e.*, at(s.mlp_normed, 0), r(w.router_weight), r(w.router_bias), at(s.route_ids, 0), at(s.route_weights, 0), @intCast(rows));
     try transition(m, s, segments, fused, trace, scope, e, .mlp, visit_index);
-    try routedExperts(m, e.*, s, v.layer, rows);
+    if (m.expert_cache) |ec| {
+        if (trace != null) return error.Inkling2CachedProfileUnsupported;
+        const next_layer: ?usize = if (next_v) |nv| nv.layer else null;
+        const next2_layer: ?usize = if (next2_v) |nv2| nv2.layer else null;
+        if (rows == 1 and ec.pipe != null and ec.readahead_enabled) {
+            if (next_layer) |nl| {
+                const nw = &m.weights.layers[nl];
+                glue.router(&m.glue, e.*, at(s.mlp_normed, 0), r(nw.router_weight), r(nw.router_bias), at(ec.pred_ids, 0), at(ec.pred_weights, 0), 1);
+            }
+            if (ec.ra_lookahead >= 2) {
+                if (next2_layer) |nl2| {
+                    const nw2 = &m.weights.layers[nl2];
+                    glue.router(&m.glue, e.*, at(s.mlp_normed, 0), r(nw2.router_weight), r(nw2.router_bias), at(ec.pred2_ids, 0), at(ec.pred2_weights, 0), 1);
+                }
+            }
+        }
+        try routedExpertsCached(m, cb, e, s, segments, fused, v.layer, visit_index, next_layer, next2_layer, rows);
+    } else {
+        try routedExperts(m, e.*, s, v.layer, rows);
+    }
     try transition(m, s, segments, fused, trace, scope, e, .conv, visit_index);
     postConv(m, e.*, s, segments, seg_meta, v.cache_slot, 3, at(s.mlp_out, 0), w.mlp_conv, at(s.mlp_conv, 0));
     if (next_v) |nv| {

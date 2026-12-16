@@ -64,7 +64,26 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
             try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
             try nvfp4_tile.run(self.k, pt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
         },
-        .fp8g => try fp8(self.k, self.stream, s.picks, s.mixed, owned.view(), plan, pairs, n, s.y, s.moe_act, s.slots),
+        .fp8g => {
+            const prompt = nvfp4_tile.size(self.k, n) != 16;
+            if (prompt and native.world == 1 and side == null) {
+                const glue = self.tri.own orelse return error.NativeGlueRequired;
+                try self.k.nativeMatmul(self.stream, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part, .bf16);
+                try self.k.nativeMatmul(self.stream, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
+                try glue.sharedSwiGLU(self.stream, s.shared_gate, s.shared_up, s.shared_act, n, native.shared_width);
+                try self.k.nativeMatmul(self.stream, s.shared_act, native.shared_width, n, native.shared[2].native.?, s.shared_out, s.native_part, .f32);
+                try self.k.fp8.sharedWeightedInit(self.stream, s.shared_out, s.wts, s.moe_f32, n, dims, s.slots);
+                const layer = owned.view();
+                const tile: usize = cuda.experts.promptTile(.fp8g);
+                try self.k.router.route(self.stream, s.picks, pairs, experts_n + 1, tile, plan);
+                const items = cuda.grouped.maxItems(pairs, experts_n + 1, tile);
+                try self.k.fp8.run(self.stream, .up, .{ .x = s.mixed, .stride = layer.dims, .slots = s.slots }, layer, plan, true, s.moe_act, items, experts_n);
+                try self.k.fp8.runPromptDownWeighted(self.stream, s.moe_act, layer.width, s.slots, layer, plan, s.wts, s.moe_f32, items, experts_n);
+                self.pending_f32 = true;
+                return;
+            }
+            try fp8(self.k, self.stream, s.picks, s.mixed, owned.view(), plan, pairs, n, s.y, s.moe_act, s.slots);
+        },
         else => return error.UnsupportedQuantization,
     }
     if (side != null) try shared.join(self, side, native, n) else try @import("cuda_shared_split.zig").run(self, native, n);

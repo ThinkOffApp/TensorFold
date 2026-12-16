@@ -12,9 +12,19 @@ pub const Reader = struct {
     header: st.Header,
     namespace: weights.Namespace,
     stats: weights.Stats,
+    /// The checkpoint maps tensors one at a time on first use (`lazyMaps`), never a whole file.
+    lazy: bool = false,
+
+    /// TF_QWEN4_LAZY_MAPS=1/0 forces it; by default only on iOS, whose apps (without the extended virtual
+    /// addressing entitlement) have far less address space than the 44 GB of shards the whole-file maps take.
+    pub fn lazyMaps() bool {
+        if (std.c.getenv("TF_QWEN4_LAZY_MAPS")) |v| return !std.mem.eql(u8, std.mem.span(v), "0");
+        return @import("builtin").os.tag == .ios;
+    }
 
     pub fn open(a: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const cfg.Config, p: *cfg.Problem) !Reader {
-        var ck = try checkpoint.Checkpoint.openModel(a, io, dir);
+        const lazy = lazyMaps();
+        var ck = try if (lazy) checkpoint.Checkpoint.openModelLazy(a, io, dir) else checkpoint.Checkpoint.openModel(a, io, dir);
         var transferred = false;
         errdefer if (!transferred) ck.close();
         var header: st.Header = .empty;
@@ -29,7 +39,7 @@ pub const Reader = struct {
         const ns = try namespace(header, p);
         try normPolicy(ns, c, p);
         const stats = try weights.admit(a, c, ns, header, p);
-        var out: Reader = .{ .a = a, .checkpoint = ck, .header = header, .namespace = ns, .stats = stats };
+        var out: Reader = .{ .a = a, .checkpoint = ck, .header = header, .namespace = ns, .stats = stats, .lazy = lazy };
         transferred = true;
         errdefer out.close();
         try out.constants(c, p);
@@ -42,6 +52,17 @@ pub const Reader = struct {
     }
     pub fn get(r: *Reader, name: []const u8) !st.Tensor {
         return r.checkpoint.get(name);
+    }
+    /// Bytes [from, from + len) of tensor `name`: a slice of its mapping, or (lazy) read into `buf` (len <= buf.len),
+    /// so a lookup row never maps its whole table.
+    pub fn slice(r: *Reader, name: []const u8, from: usize, len: usize, buf: []u8) ![]const u8 {
+        if (!r.lazy) {
+            const t = try r.get(name);
+            if (from > t.bytes.len or len > t.bytes.len - from) return error.ShortRead;
+            return t.bytes[from..][0..len];
+        }
+        try r.checkpoint.readAt(name, from, buf[0..len]);
+        return buf[0..len];
     }
     fn constants(r: *Reader, c: *const cfg.Config, p: *cfg.Problem) !void {
         for (r.header.keys()) |name| {

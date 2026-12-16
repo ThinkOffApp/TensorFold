@@ -78,7 +78,7 @@ pub fn packExpert(a: std.mem.Allocator, store: anytype, prefix: []const u8, i: u
 /// One projection's E4M3 weight [n, k]; its BF16 weight_scale_inv [n/128, k/128] widened (exactly) into `scale`.
 fn part(store: anytype, prefix: []const u8, i: usize, name: []const u8, n: usize, k: usize, scale: []f32) ![]const u8 {
     var buf: [512]u8 = undefined;
-    const h = try core.quant.fp8.read(store, try std.fmt.bufPrint(&buf, "{s}.experts.{d}.{s}", .{ prefix, i, name }), n, k, .bf16, null);
+    const h = try core.quant.fp8.read(store, try std.fmt.bufPrint(&buf, "{s}.experts.{d}.{s}", .{ prefix, i, name }), n, k, .f32, null);
     try core.quant.fp8.widen(h.scale_inv, scale, true);
     return h.weight.bytes;
 }

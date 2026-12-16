@@ -392,7 +392,7 @@ fn isHostScratchField(comptime name: []const u8) bool {
         std.mem.eql(u8, name, "seg_of") or std.mem.eql(u8, name, "segs") or
         std.mem.eql(u8, name, "conv_segs") or std.mem.eql(u8, name, "conv_dyn_segs") or
         std.mem.eql(u8, name, "tree_segs") or std.mem.eql(u8, name, "logits_all") or
-        std.mem.eql(u8, name, "argmax_ids");
+        std.mem.eql(u8, name, "argmax_ids") or std.mem.eql(u8, name, "route_ids");
 }
 
 pub const fields = [_][]const u8{

@@ -3,9 +3,11 @@
 // glue.py and attention.py's arithmetic and bf16 rounding points; the attention dots on mma tiles, K ascending.
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <math.h>
 #include <stdint.h>
 
+#include "common/fp_pairs.cuh"
 #include "common/glue_math.cuh"
 #include "common/qmm_frag.cuh"
 
@@ -16,6 +18,32 @@ namespace fn_attn {
 constexpr int TK = 32;   // keys an attention tile holds
 constexpr int HD = 256;  // head width the attention tiles are built for
 constexpr int QR = 16;   // query heads a KV head's tile holds (G <= 16, the rest zero)
+constexpr int HD_FP8_BYTES = HD + 16;  // 256 E4M3 codes + 4B fp32 scale + 12B pad (16B aligned)
+constexpr int HD_FP8_BF16 = HD_FP8_BYTES / 2;  // 136 bf16-sized units
+
+__device__ __forceinline__ float block_max_abs(float v, float* scratch) {
+    float x = fabsf(v);
+    for (int off = 16; off > 0; off >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, off));
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (lane == 0) scratch[warp] = x;
+    __syncthreads();
+    if (warp == 0) {
+        float m = lane < static_cast<int>(blockDim.x >> 5) ? scratch[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+        if (lane == 0) scratch[0] = m;
+    }
+    __syncthreads();
+    return scratch[0];
+}
+
+__device__ __forceinline__ uint2 fp8x4_to_bf16x4(uint32_t w, float sc) {
+    const __nv_fp8x2_storage_t* p = reinterpret_cast<const __nv_fp8x2_storage_t*>(&w);
+    const float2 a = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(p[0], __NV_E4M3)));
+    const float2 b = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(p[1], __NV_E4M3)));
+    const __nv_bfloat162 r0 = __floats2bfloat162_rn(__fmul_rn(a.x, sc), __fmul_rn(a.y, sc));
+    const __nv_bfloat162 r1 = __floats2bfloat162_rn(__fmul_rn(b.x, sc), __fmul_rn(b.y, sc));
+    return make_uint2(*reinterpret_cast<const uint32_t*>(&r0), *reinterpret_cast<const uint32_t*>(&r1));
+}
 
 // A block's fixed-order sum: each warp's butterfly, then the warps' sums in warp order.
 using tf_common::block_sum_serial;
@@ -49,8 +77,8 @@ __device__ __forceinline__ int media_pos(int pos, int d, int half, const int* ro
     return pos < n ? rope3[axis * n + pos] : pos + delta;
 }
 
-// glue._attn_prep (text positions, bf16 cache), program (row, head): heads normed, rounded, roped, rounded, stored.
-template <bool PAGED>
+// glue._attn_prep (text positions, bf16 or fp8 cache), program (row, head): heads normed, rounded, roped, rounded, stored.
+template <bool PAGED, bool KV8 = false>
 __device__ __forceinline__ void fn_attn_prep_body(const __nv_bfloat16* __restrict__ P, const int* __restrict__ POS0,
                                                                const float* __restrict__ QW, const float* __restrict__ KW,
                                                                const float* __restrict__ IW, const float* __restrict__ INV,
@@ -79,14 +107,36 @@ __device__ __forceinline__ void fn_attn_prep_body(const __nv_bfloat16* __restric
     const int p = partner(d, HALF);
     const float xn = rbf(__fmul_rn(__fmul_rn(x, rinv), w[d]));
     const float xpn = rbf(__fmul_rn(__fmul_rn(bf(P[src + p]), rinv), w[p]));
-    const __nv_bfloat16 out = __float2bfloat16_rn(rope(xn, xpn, d, HALF, media_pos(pos, d, HALF, rope3, n, delta), INV));
+    const float roped = rope(xn, xpn, d, HALF, media_pos(pos, d, HALF, rope3, n, delta), INV);
+    const __nv_bfloat16 out = __float2bfloat16_rn(roped);
     if (head < NQ) {
         Q[(static_cast<long long>(r) * NQ + head) * HD + d] = out;
     } else if (!index) {
-        const long long slot = static_cast<long long>(pos) * NKV + head - NQ;
-        const long long at = PAGED ? page_row(pg, pos, pg.ptok, NKV * HD) + (head - NQ) * HD : slot * HD;
-        KC[at + d] = out;
-        VC[at + d] = P[row + NQ * 2 * HD + NKV * HD + (head - NQ) * HD + d];
+        if constexpr (KV8) {
+            const float kv = __bfloat162float(out);
+            const float vv = bf(P[row + NQ * 2 * HD + NKV * HD + (head - NQ) * HD + d]);
+            const float kmax = block_max_abs(kv, scratch);
+            const float kscale = kmax > 0.0f ? (kmax / 448.0f) : 1.0f;
+            const float kinv = 1.0f / kscale;
+            const float vmax = block_max_abs(vv, scratch);
+            const float vscale = vmax > 0.0f ? (vmax / 448.0f) : 1.0f;
+            const float vinv = 1.0f / vscale;
+            const long long slot = static_cast<long long>(pos) * NKV + head - NQ;
+            const long long at = PAGED ? page_row(pg, pos, pg.ptok, NKV * HD_FP8_BF16) + (head - NQ) * HD_FP8_BF16 : slot * HD_FP8_BF16;
+            uint8_t* kc_u8 = reinterpret_cast<uint8_t*>(KC + at);
+            uint8_t* vc_u8 = reinterpret_cast<uint8_t*>(VC + at);
+            kc_u8[d] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(kv * kinv, __NV_SATFINITE, __NV_E4M3));
+            vc_u8[d] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(vv * vinv, __NV_SATFINITE, __NV_E4M3));
+            if (d == 0) {
+                *reinterpret_cast<float*>(kc_u8 + HD) = kscale;
+                *reinterpret_cast<float*>(vc_u8 + HD) = vscale;
+            }
+        } else {
+            const long long slot = static_cast<long long>(pos) * NKV + head - NQ;
+            const long long at = PAGED ? page_row(pg, pos, pg.ptok, NKV * HD) + (head - NQ) * HD : slot * HD;
+            KC[at + d] = out;
+            VC[at + d] = P[row + NQ * 2 * HD + NKV * HD + (head - NQ) * HD + d];
+        }
     } else {
         IQ[(static_cast<long long>(r) * NI + head - NQ - NKV) * IHD + d] = out;
     }
@@ -134,6 +184,49 @@ extern "C" __global__ void __launch_bounds__(256)
                              int NKV, int NI, int IHD, int HALF, const int* rope3, int n, int delta, Pg pg) {
     fn_attn_prep_body<true>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, rope3, n,
                             delta, pg);
+}
+
+extern "C" __global__ void __launch_bounds__(256) fn_attn_prep_fp8(const __nv_bfloat16* __restrict__ P, const int* __restrict__ POS0,
+                                                                   const float* __restrict__ QW, const float* __restrict__ KW,
+                                                                   const float* __restrict__ IW, const float* __restrict__ INV,
+                                                                   __nv_bfloat16* __restrict__ Q, __nv_bfloat16* __restrict__ KC,
+                                                                   __nv_bfloat16* __restrict__ VC, __nv_bfloat16* __restrict__ IQ,
+                                                                   __nv_bfloat16* __restrict__ IKC, float eps, int PW, int NQ, int NKV,
+                                                                   int NI, int IHD, int HALF) {
+    fn_attn_prep_body<false, true>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, nullptr, 0,
+                                   0, Pg{});
+}
+
+extern "C" __global__ void __launch_bounds__(256) fn_attn_prep_media_fp8(const __nv_bfloat16* __restrict__ P, const int* __restrict__ POS0,
+                                                                         const float* __restrict__ QW, const float* __restrict__ KW,
+                                                                         const float* __restrict__ IW, const float* __restrict__ INV,
+                                                                         __nv_bfloat16* __restrict__ Q, __nv_bfloat16* __restrict__ KC,
+                                                                         __nv_bfloat16* __restrict__ VC, __nv_bfloat16* __restrict__ IQ,
+                                                                         __nv_bfloat16* __restrict__ IKC, float eps, int PW, int NQ, int NKV,
+                                                                         int NI, int IHD, int HALF, const int* rope3, int n, int delta) {
+    fn_attn_prep_body<false, true>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, rope3, n,
+                                   delta, Pg{});
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+    fn_attn_prep_paged_fp8(const __nv_bfloat16* __restrict__ P, const int* __restrict__ POS0, const float* __restrict__ QW,
+                           const float* __restrict__ KW, const float* __restrict__ IW, const float* __restrict__ INV,
+                           __nv_bfloat16* __restrict__ Q, __nv_bfloat16* __restrict__ KC, __nv_bfloat16* __restrict__ VC,
+                           __nv_bfloat16* __restrict__ IQ, __nv_bfloat16* __restrict__ IKC, float eps, int PW, int NQ,
+                           int NKV, int NI, int IHD, int HALF, Pg pg) {
+    fn_attn_prep_body<true, true>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, nullptr, 0,
+                                  0, pg);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+    fn_attn_prep_media_paged_fp8(const __nv_bfloat16* __restrict__ P, const int* __restrict__ POS0,
+                                 const float* __restrict__ QW, const float* __restrict__ KW, const float* __restrict__ IW,
+                                 const float* __restrict__ INV, __nv_bfloat16* __restrict__ Q,
+                                 __nv_bfloat16* __restrict__ KC, __nv_bfloat16* __restrict__ VC,
+                                 __nv_bfloat16* __restrict__ IQ, __nv_bfloat16* __restrict__ IKC, float eps, int PW, int NQ,
+                                 int NKV, int NI, int IHD, int HALF, const int* rope3, int n, int delta, Pg pg) {
+    fn_attn_prep_body<true, true>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, rope3, n,
+                                  delta, pg);
 }
 
 // glue._attn_gate, program (row, head) of HD threads: bf16(o / (1 + e^-gate)) and its 32-group sums.
@@ -241,7 +334,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores(const __nv_bfloa
 }
 
 // A row, KV head and chunk: stage its key addresses once a tile, then retain the online softmax and partials.
-template <int NB, bool ONE = false, bool FUSE = false, bool PAGED = false>
+template <int NB, bool ONE = false, bool FUSE = false, bool PAGED = false, bool KV8 = false>
 __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ KC,
                                             const __nv_bfloat16* __restrict__ VC, const int* __restrict__ POS0,
                                             float* __restrict__ PO, float* __restrict__ PM, float* __restrict__ PL,
@@ -273,33 +366,73 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
         const int i = e / (HD / 8), v = e % (HD / 8);
         qmm_frag::cp16z(&qs[i][8 * v], Q + (static_cast<long long>(r) * H + hk * G + min(i, G - 1)) * HD + 8 * v, i < G);
     }
-    // a tile's key ids, then its keys and values staged as two cp.async groups
+    if constexpr (KV8) {
+        qmm_frag::commit();
+        qmm_frag::wait<0>();
+    }
+    constexpr int KV_STEP = KV8 ? HD_FP8_BF16 : HD;
+    auto load_fp8_pass = [&](Row* dst, const __nv_bfloat16* src, int buf) {
+        for (int e = threadIdx.x; e < TK * (HD / 16); e += blockDim.x) {
+            const int k = e / (HD / 16), w = e % (HD / 16), key = key_ids[buf][k];
+            uint4 o0 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 o1 = make_uint4(0u, 0u, 0u, 0u);
+            if (key >= 0) {
+                const long long row_bf16 = PAGED ? key_at[buf][k] : (static_cast<long long>(key) * HK + hk) * HD_FP8_BF16;
+                const uint8_t* base = reinterpret_cast<const uint8_t*>(src + row_bf16);
+                const uint4 packed = __ldg(reinterpret_cast<const uint4*>(base + 16 * w));
+                const float sc = __ldg(reinterpret_cast<const float*>(base + HD));
+                const __nv_bfloat162 sc2 = __float2bfloat162_rn(sc);
+                const uint32_t scu = *reinterpret_cast<const uint32_t*>(&sc2);
+                o0 = make_uint4(
+                    tf_common::mul2(tf_common::fp8pair(packed.x), scu),
+                    tf_common::mul2(tf_common::fp8pair(packed.x >> 16), scu),
+                    tf_common::mul2(tf_common::fp8pair(packed.y), scu),
+                    tf_common::mul2(tf_common::fp8pair(packed.y >> 16), scu));
+                o1 = make_uint4(
+                    tf_common::mul2(tf_common::fp8pair(packed.z), scu),
+                    tf_common::mul2(tf_common::fp8pair(packed.z >> 16), scu),
+                    tf_common::mul2(tf_common::fp8pair(packed.w), scu),
+                    tf_common::mul2(tf_common::fp8pair(packed.w >> 16), scu));
+            }
+            *reinterpret_cast<uint4*>(&dst[k][16 * w]) = o0;
+            *reinterpret_cast<uint4*>(&dst[k][16 * w + 8]) = o1;
+        }
+    };
+    // a tile's key ids, then its keys and values staged as two cp.async groups (or widened directly for KV8)
     auto load = [&](int t0, int buf) {
         if (threadIdx.x < TK) {
             const int ki = start + t0 + threadIdx.x;
             const int key = ki < n ? (sparse ? IDS[static_cast<long long>(r) * IDW + ki] : ki) : -1;
             key_ids[buf][threadIdx.x] = key;
-            if constexpr (PAGED) key_at[buf][threadIdx.x] = page_row(pg, max(key, 0), pg.ptok, static_cast<long long>(HK) * HD) + hk * HD;
+            if constexpr (PAGED) key_at[buf][threadIdx.x] = page_row(pg, max(key, 0), pg.ptok, static_cast<long long>(HK) * KV_STEP) + hk * KV_STEP;
         }
         __syncthreads();
         for (int pass = 0; pass < 2; ++pass) {
             const __nv_bfloat16* src = pass == 0 ? KC : VC;
             Row* dst = tiles_kv + (buf * 2 + pass) * TK;
-            for (int e = threadIdx.x; e < TK * HD / 8; e += blockDim.x) {
-                const int k = e / (HD / 8), v = e % (HD / 8), key = key_ids[buf][k];
-                qmm_frag::cp16z(&dst[k][8 * v], src + (PAGED ? key_at[buf][k] : (static_cast<long long>(max(key, 0)) * HK + hk) * HD) + 8 * v, key >= 0);
+            if constexpr (KV8) {
+                load_fp8_pass(dst, src, buf);
+            } else {
+                for (int e = threadIdx.x; e < TK * HD / 8; e += blockDim.x) {
+                    const int k = e / (HD / 8), v = e % (HD / 8), key = key_ids[buf][k];
+                    qmm_frag::cp16z(&dst[k][8 * v], src + (PAGED ? key_at[buf][k] : (static_cast<long long>(max(key, 0)) * HK + hk) * HD) + 8 * v, key >= 0);
+                }
+                qmm_frag::commit();
             }
-            qmm_frag::commit();
         }
     };
     // ONE: the keys (pass 0) or the values (pass 1) of the tile whose ids are in key_ids[0], into the one buffer
     auto load_one = [&](int pass) {
         const __nv_bfloat16* src = pass == 0 ? KC : VC;
-        for (int e = threadIdx.x; e < TK * HD / 8; e += blockDim.x) {
-            const int k = e / (HD / 8), v = e % (HD / 8), key = key_ids[0][k];
-            qmm_frag::cp16z(&tiles_kv[k][8 * v], src + (PAGED ? key_at[0][k] : (static_cast<long long>(max(key, 0)) * HK + hk) * HD) + 8 * v, key >= 0);
+        if constexpr (KV8) {
+            load_fp8_pass(tiles_kv, src, 0);
+        } else {
+            for (int e = threadIdx.x; e < TK * HD / 8; e += blockDim.x) {
+                const int k = e / (HD / 8), v = e % (HD / 8), key = key_ids[0][k];
+                qmm_frag::cp16z(&tiles_kv[k][8 * v], src + (PAGED ? key_at[0][k] : (static_cast<long long>(max(key, 0)) * HK + hk) * HD) + 8 * v, key >= 0);
+            }
+            qmm_frag::commit();
         }
-        qmm_frag::commit();
     };
     float mm[2] = {-INFINITY, -INFINITY}, ll[2] = {0.0f, 0.0f}, oo[FUSE ? 8 : 1][4] = {};
     for (int cc = c; cc < c_end; ++cc) {
@@ -316,7 +449,7 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
                 const int ki = start + t0 + threadIdx.x;
                 const int key = ki < n ? (sparse ? IDS[static_cast<long long>(r) * IDW + ki] : ki) : -1;
                 key_ids[0][threadIdx.x] = key;
-                if constexpr (PAGED) key_at[0][threadIdx.x] = page_row(pg, max(key, 0), pg.ptok, static_cast<long long>(HK) * HD) + hk * HD;
+                if constexpr (PAGED) key_at[0][threadIdx.x] = page_row(pg, max(key, 0), pg.ptok, static_cast<long long>(HK) * KV_STEP) + hk * KV_STEP;
             }
             __syncthreads();
             load_one(0);
@@ -327,8 +460,10 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
         Row* kt = tiles_kv + (ONE ? 0 : buf * 2 * TK);
         Row* vt = ONE ? kt : kt + TK;
         const int* keys = key_ids[buf];
-        if constexpr (ONE) qmm_frag::wait<0>();
-        else if (ahead) qmm_frag::wait<3>(); else qmm_frag::wait<1>();
+        if constexpr (!KV8) {
+            if constexpr (ONE) qmm_frag::wait<0>();
+            else if (ahead) qmm_frag::wait<3>(); else qmm_frag::wait<1>();
+        }
         __syncthreads();
         constexpr int JT = TK / 32;  // a warp's 8-key tiles
         float s[JT][4] = {};
@@ -390,7 +525,9 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
             rows[h] = __fadd_rn(rows[h], __shfl_xor_sync(0xffffffffu, rows[h], 2));
             if (t == 0) red_l[warp][g + 8 * h] = rows[h];
         }
-        if (ONE) qmm_frag::wait<0>(); else if (ahead) qmm_frag::wait<2>(); else qmm_frag::wait<0>();
+        if constexpr (!KV8) {
+            if (ONE) qmm_frag::wait<0>(); else if (ahead) qmm_frag::wait<2>(); else qmm_frag::wait<0>();
+        }
         __syncthreads();
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
@@ -531,6 +668,70 @@ extern "C" __global__ void __launch_bounds__(128)
                                int H, int HK, int G, int CH, int NCH, float SCALE, int IDW, int QSA, Pg pg) {
     attn_chunks<2, false, false, true>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA,
                                        pg);
+}
+
+extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks_fp8(const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ KC,
+                                                                     const __nv_bfloat16* __restrict__ VC, const int* __restrict__ POS0,
+                                                                     float* __restrict__ PO, float* __restrict__ PM, float* __restrict__ PL,
+                                                                     const int* __restrict__ IDS, const int* __restrict__ NKR,
+                                                                     const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH,
+                                                                     float SCALE, int IDW, int QSA) {
+    attn_chunks<1, false, false, false, true>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA);
+}
+
+extern "C" __global__ void __launch_bounds__(128) fn_attn_fused_fp8(const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ KC,
+                                                                    const __nv_bfloat16* __restrict__ VC, const int* __restrict__ POS0,
+                                                                    float* __restrict__ OUT, const int* __restrict__ IDS, const int* __restrict__ NKR,
+                                                                    const int* __restrict__ SPR, int H, int HK, int G, int CH,
+                                                                    float SCALE, int IDW, int QSA) {
+    attn_chunks<1, true, true, false, true>(Q, KC, VC, POS0, OUT, nullptr, nullptr, IDS, NKR, SPR, H, HK, G, CH, 1, SCALE, IDW, QSA);
+}
+
+extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks_one_fp8(const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ KC,
+                                                                         const __nv_bfloat16* __restrict__ VC, const int* __restrict__ POS0,
+                                                                         float* __restrict__ PO, float* __restrict__ PM, float* __restrict__ PL,
+                                                                         const int* __restrict__ IDS, const int* __restrict__ NKR,
+                                                                         const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH,
+                                                                         float SCALE, int IDW, int QSA) {
+    attn_chunks<1, true, false, false, true>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA);
+}
+
+extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks_ahead_fp8(const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ KC,
+                                                                           const __nv_bfloat16* __restrict__ VC, const int* __restrict__ POS0,
+                                                                           float* __restrict__ PO, float* __restrict__ PM, float* __restrict__ PL,
+                                                                           const int* __restrict__ IDS, const int* __restrict__ NKR,
+                                                                           const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH,
+                                                                           float SCALE, int IDW, int QSA) {
+    attn_chunks<1, false, false, false, true>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+    fn_attn_fused_paged_fp8(const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ KC,
+                            const __nv_bfloat16* __restrict__ VC, const int* __restrict__ POS0, float* __restrict__ OUT,
+                            const int* __restrict__ IDS, const int* __restrict__ NKR, const int* __restrict__ SPR, int H,
+                            int HK, int G, int CH, float SCALE, int IDW, int QSA, Pg pg) {
+    attn_chunks<1, true, true, true, true>(Q, KC, VC, POS0, OUT, nullptr, nullptr, IDS, NKR, SPR, H, HK, G, CH, 1, SCALE, IDW,
+                                           QSA, pg);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+    fn_attn_chunks_one_paged_fp8(const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ KC,
+                                 const __nv_bfloat16* __restrict__ VC, const int* __restrict__ POS0, float* __restrict__ PO,
+                                 float* __restrict__ PM, float* __restrict__ PL, const int* __restrict__ IDS,
+                                 const int* __restrict__ NKR, const int* __restrict__ SPR, int H, int HK, int G, int CH,
+                                 int NCH, float SCALE, int IDW, int QSA, Pg pg) {
+    attn_chunks<1, true, false, true, true>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA,
+                                            pg);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+    fn_attn_chunks_ahead_paged_fp8(const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ KC,
+                                   const __nv_bfloat16* __restrict__ VC, const int* __restrict__ POS0,
+                                   float* __restrict__ PO, float* __restrict__ PM, float* __restrict__ PL,
+                                   const int* __restrict__ IDS, const int* __restrict__ NKR, const int* __restrict__ SPR,
+                                   int H, int HK, int G, int CH, int NCH, float SCALE, int IDW, int QSA, Pg pg) {
+    attn_chunks<1, false, false, true, true>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA,
+                                             pg);
 }
 
 // attention._merge, program (row, head) of HD threads: the head's chunk partials merged in chunk order, o / l.

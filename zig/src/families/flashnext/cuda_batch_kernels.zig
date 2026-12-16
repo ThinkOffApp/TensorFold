@@ -132,8 +132,10 @@ pub const Kernels = struct {
         errdefer k.tiles.unload();
         k.router = try cuda.grouped.Router.resolve(k.experts);
         k.moe = try cuda.experts.RowsExperts.resolve(k.rows);
-        k.native_lane = try cuda.qmmf.Lane.load(d, (try d.currentCapability()) / 10); // the current device: its tiles
+        const cap_major = (try d.currentCapability()) / 10;
+        k.native_lane = try cuda.qmmf.Lane.load(d, cap_major); // the current device: its tiles
         errdefer k.native_lane.unload();
+        if (cap_major >= 12) k.native_lane.pdl = true;
         const bf16 = try @import("sys").environment.read(bool, "TF_FLASHNEXT_PROMPT_BF16", true);
         if (bf16) try k.native_lane.loadPrompt(d); // the shapes qmmf-prompt-bench times
         const sms = try currentSmCount(d);

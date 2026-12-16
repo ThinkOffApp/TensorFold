@@ -27,7 +27,8 @@ fn body(at: u32, head: bool, out: *std.ArrayList(rows.image.Part), a: Allocator)
 
 /// As cuda_snap.zig's move lays them: every layer's keys, then values, indexer keys, and pooled rows of `ratio`.
 fn attention(at: u32, layers: usize, out: *std.ArrayList(rows.image.Part), a: Allocator) !void {
-    for (0..2 * layers) |_| try out.append(a, .{ .bytes = @as(u64, at) * sh.kv_row, .row = sh.kv_row });
+    const kv_row = snap.kvRow();
+    for (0..2 * layers) |_| try out.append(a, .{ .bytes = @as(u64, at) * kv_row, .row = @intCast(kv_row) });
     for (0..layers) |_| try out.append(a, .{ .bytes = @as(u64, at) * sh.index_row, .row = sh.index_row });
     for (0..layers) |_| try out.append(a, .{ .bytes = @as(u64, at / sh.ratio) * sh.index_row, .row = sh.index_row, .per = sh.ratio });
 }

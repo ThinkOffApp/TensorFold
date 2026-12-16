@@ -35,6 +35,8 @@ pub const Pipelines = struct {
     argmax: mtl.Pipeline,
     expert_pick: mtl.Pipeline,
     expert_combine: mtl.Pipeline,
+    exl3_dense_row: mtl.Pipeline,
+    exl3_dense_prefill: mtl.Pipeline,
     norm_bf16: ?mtl.Pipeline = null,
     ar_norm_reg: ?mtl.Pipeline = null,
     ar_bf16_norm_reg: ?mtl.Pipeline = null,
@@ -56,7 +58,7 @@ pub const Pipelines = struct {
     pub fn loadSourceWith(device: mtl.Device, text: []const u8, opts: LoadOpts) !Pipelines {
         const lib = try mtl.Library.fromSource(device, text, mtl.CompileOptions.mlx());
         defer lib.deinit();
-        var pipes: [17]mtl.Pipeline = undefined;
+        var pipes: [19]mtl.Pipeline = undefined;
         var made: usize = 0;
         errdefer for (pipes[0..made]) |pipe| pipe.deinit();
         for ([_][]const u8{
@@ -77,6 +79,8 @@ pub const Pipelines = struct {
             "tf_inkling2_reduce_argmax",
             "tf_inkling2_expert_pick",
             "tf_inkling2_expert_combine",
+            "tf_inkling2_exl3_dense_row",
+            "tf_inkling2_exl3_dense_prefill",
         }, &pipes) |name, *pipe| {
             pipe.* = try mtl.Pipeline.init(device, lib, name, false);
             made += 1;
@@ -99,6 +103,8 @@ pub const Pipelines = struct {
             .argmax = pipes[14],
             .expert_pick = pipes[15],
             .expert_combine = pipes[16],
+            .exl3_dense_row = pipes[17],
+            .exl3_dense_prefill = pipes[18],
         };
         errdefer out.deinitOptionals();
         if (opts.fuse_ungated_norm) {
@@ -135,7 +141,7 @@ pub const Pipelines = struct {
     }
     pub fn deinit(p: *Pipelines) void {
         p.deinitOptionals();
-        inline for (.{ "embed_norm", "embed_norm_fp8", "embed_norm_quant", "ar", "ar_bf16", "conv_static", "conv_dynamic", "conv_dynamic_segs", "router", "router_scores", "router_pick", "swiglu", "logits", "logits_finish", "argmax", "expert_pick", "expert_combine" }) |name| {
+        inline for (.{ "embed_norm", "embed_norm_fp8", "embed_norm_quant", "ar", "ar_bf16", "conv_static", "conv_dynamic", "conv_dynamic_segs", "router", "router_scores", "router_pick", "swiglu", "logits", "logits_finish", "argmax", "expert_pick", "expert_combine", "exl3_dense_row", "exl3_dense_prefill" }) |name| {
             @field(p, name).deinit();
         }
     }
@@ -165,9 +171,9 @@ pub fn embedNormFp8(p: *const Pipelines, e: mtl.ComputeEncoder, ids: Ref, table:
 pub const EmbedQuant = struct { aux0: Ref, aux1: Ref, mode: u32, halves: u32, codebook: u32, global: f32 };
 const EmbedQuantArgs = extern struct { rows: u32, mode: u32, halves: u32, codebook: u32, global: f32, pad0: u32 = 0, pad1: u32 = 0, pad2: u32 = 0 };
 
-/// ModelOpt NVFP4 (mode=0) or row-local EXL3 (mode=1) embedding lookup and RMSNorm on the fly.
+/// ModelOpt NVFP4 (mode=0), row-local EXL3 (mode=1), or ExLlamaV3 ring-trellis (mode=2) embedding lookup and RMSNorm on the fly.
 pub fn embedNormQuant(p: *const Pipelines, e: mtl.ComputeEncoder, ids: Ref, table: Ref, q: EmbedQuant, weight: Ref, out: Ref, rows: u32) void {
-    std.debug.assert(rows > 0 and q.mode <= 1);
+    std.debug.assert(rows > 0 and q.mode <= 2);
     e.setPipeline(p.embed_norm_quant);
     inline for (.{ ids, table, q.aux0, q.aux1, weight, out }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
     e.setValue(EmbedQuantArgs{ .rows = rows, .mode = q.mode, .halves = q.halves, .codebook = q.codebook, .global = q.global }, 6);
@@ -430,6 +436,42 @@ pub fn expertPick(p: *const Pipelines, e: mtl.ComputeEncoder, all: Ref, ids: Ref
     inline for (.{ all, ids, out }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
     e.setValue(ExpertArgs{ .rows = rows, .channels = channels }, 3);
     e.dispatchThreads(mtl.Size.of(8, channels, rows), unit);
+}
+
+pub const Exl3DenseRowArgs = extern struct {
+    k: u32,
+    n: u32,
+    halves: u32,
+    codebook: u32,
+    tile_k_stride: u64,
+    tile_n_stride: u64,
+};
+
+pub fn exl3DenseRow(p: *const Pipelines, e: mtl.ComputeEncoder, x_rot: Ref, trellis: Ref, sums: Ref, args: Exl3DenseRowArgs) void {
+    std.debug.assert(args.n % 16 == 0 and args.k % 16 == 0);
+    e.setPipeline(p.exl3_dense_row);
+    inline for (.{ x_rot, trellis, sums }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+    e.setValue(args, 3);
+    e.dispatchGroups(mtl.Size.of(args.n / 16, 1, 1), mtl.Size.of(128, 1, 1));
+}
+
+pub const Exl3DensePrefillArgs = extern struct {
+    k: u32,
+    n: u32,
+    rows: u32,
+    halves: u32,
+    codebook: u32,
+    _pad: u32 = 0,
+    tile_k_stride: u64,
+    tile_n_stride: u64,
+};
+
+pub fn exl3DensePrefill(p: *const Pipelines, e: mtl.ComputeEncoder, x_rot: Ref, trellis: Ref, sums: Ref, args: Exl3DensePrefillArgs) void {
+    std.debug.assert(args.n % 32 == 0 and args.k % 16 == 0 and args.rows > 0);
+    e.setPipeline(p.exl3_dense_prefill);
+    inline for (.{ x_rot, trellis, sums }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+    e.setValue(args, 3);
+    e.dispatchGroups(mtl.Size.of(args.n / 32, (args.rows + 31) / 32, 1), mtl.Size.of(128, 1, 1));
 }
 
 pub fn expertCombine(p: *const Pipelines, e: mtl.ComputeEncoder, picked: Ref, weights: Ref, out: Ref, rows: u32, channels: u32) void {

@@ -1,4 +1,4 @@
-//! Phase-one Metal cold storage: no mapped payload and mandatory macOS cache-bypass setup.
+//! Phase-one Metal cold storage: no mapped payload and mandatory Darwin (macOS, iOS) cache-bypass setup.
 const std = @import("std");
 const builtin = @import("builtin");
 const platform = @import("sys");
@@ -7,7 +7,7 @@ pub const File = struct {
     size: u64,
 
     pub fn open(path: [:0]const u8) !File {
-        if (builtin.os.tag != .macos) return error.FsrNeedsMacOS;
+        if (comptime !builtin.os.tag.isDarwin()) return error.FsrNeedsMacOS;
         const fd = platform.c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
         if (fd < 0) return error.OpenFailed;
         errdefer _ = platform.c.close(fd);
@@ -16,7 +16,7 @@ pub const File = struct {
 
     /// The checkpoint owner closes borrowed descriptors only after every arena reader has joined.
     pub fn borrow(fd: platform.c.fd_t) !File {
-        if (builtin.os.tag != .macos) return error.FsrNeedsMacOS;
+        if (comptime !builtin.os.tag.isDarwin()) return error.FsrNeedsMacOS;
         try bypass(platform.c, fd);
         return .{ .fd = fd, .size = try sizeOf(fd) };
     }
@@ -51,7 +51,7 @@ pub const File = struct {
 
 /// Refuse if the kernel cannot enable bypass. Readahead hints are not a cache-bypass substitute.
 pub fn bypass(comptime C: type, fd: C.fd_t) !void {
-    if (comptime builtin.os.tag != .macos) return error.FsrNeedsMacOS;
+    if (comptime !builtin.os.tag.isDarwin()) return error.FsrNeedsMacOS;
     return requireCacheBypass(C, fd);
 }
 

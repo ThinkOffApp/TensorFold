@@ -17,7 +17,7 @@ pub const Config = struct {
         } else c.block;
         for (block.keys()) |name| {
             if (c.mode == .mlx and isMetadata(name)) continue;
-            if (!hasCanonical(projections, name)) return p.reject(name);
+            if (!hasCanonical(projections, name, c.mode == .modelopt)) return p.reject(name);
         }
     }
 
@@ -31,7 +31,7 @@ pub const Config = struct {
         var it = block.iterator();
         var found: ?Recipe = null;
         while (it.next()) |e| {
-            if (!std.mem.eql(u8, keys.canonical(e.key_ptr.*), wanted)) continue;
+            if (!covers(keys.canonical(e.key_ptr.*), wanted, c.mode == .modelopt)) continue;
             const recipe = if (c.mode == .mlx) blk: {
                 const v = e.value_ptr.*;
                 if (v == .bool) break :blk if (v.bool) c.default else Recipe{};
@@ -100,7 +100,7 @@ pub fn parse(root: f.Object, text: f.Object, p: *f.Problem) !Config {
         return .{ .block = o, .mode = .mlx, .default = default };
     }
     if (!f.word(method.?, "modelopt")) return p.reject("quantization_config.quant_method");
-    try f.known(o, &.{ "quant_method", "quant_algo", "quantized_layers", "group_size", "weight_scale_encoding", "kv_cache_quant_algo", "activation_quantization", "activation_quant_algo", "ignore", "exclude_modules" }, p);
+    try f.known(o, &.{ "quant_method", "quant_algo", "quantized_layers", "group_size", "weight_scale_encoding", "kv_cache_quant_algo", "activation_quantization", "activation_quant_algo", "ignore", "exclude_modules", "config_groups", "producer" }, p);
 
     const algo = o.get("quant_algo") orelse return p.reject("quantization_config.quant_algo");
     if (f.word(algo, "MIXED_PRECISION")) {
@@ -122,8 +122,14 @@ fn isMetadata(name: []const u8) bool {
         if (std.mem.eql(u8, name, metadata)) return true;
     return false;
 }
-fn hasCanonical(projections: std.StringHashMapUnmanaged(void), name: []const u8) bool {
+fn hasCanonical(projections: std.StringHashMapUnmanaged(void), name: []const u8, prefix: bool) bool {
     var it = projections.keyIterator();
-    while (it.next()) |known| if (std.mem.eql(u8, keys.canonical(name), keys.canonical(known.*))) return true;
+    while (it.next()) |known| if (covers(keys.canonical(name), keys.canonical(known.*), prefix)) return true;
     return false;
+}
+/// ModelOpt names a module once for everything under it (`layers.3.mlp.experts` covers `layers.3.mlp.experts.7.up_proj`);
+/// a match stops only at a dot, so `layers.1` never covers `layers.10`. MLX keys name exact modules.
+fn covers(key: []const u8, wanted: []const u8, prefix: bool) bool {
+    if (std.mem.eql(u8, key, wanted)) return true;
+    return prefix and key.len > 0 and wanted.len > key.len and std.mem.startsWith(u8, wanted, key) and wanted[key.len] == '.';
 }

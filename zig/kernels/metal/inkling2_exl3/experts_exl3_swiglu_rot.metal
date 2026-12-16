@@ -26,6 +26,7 @@ inline void exl3_epi_rotate_in(const threadgroup ushort* act_bf, const device us
     uint t [[thread_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
   const uint pair = tg.y, base = tg.x * 128u;
   const uint expert = ids[pair];
+  if (expert == 0xffffffffu) return;
   const device TfExl3Expert* d = (sg == 0u ? desc_g : desc_u) + expert;
   const device float* sums = sg == 0u ? sums_g : sums_u;
   threadgroup float rot[2][128];

@@ -3,6 +3,13 @@ pub const safetensors = @import("src/core/safetensors.zig");
 pub const checkpoint = @import("src/core/checkpoint.zig");
 pub const Checkpoint = checkpoint.Checkpoint;
 pub const quant = @import("src/core/quant/quant.zig");
+pub const fsr = struct {
+    pub const file = @import("src/core/fsr/file.zig");
+    pub const reader = @import("src/core/fsr/reader.zig");
+    pub const arena = @import("src/core/fsr/arena.zig");
+    pub const plan = @import("src/core/fsr/plan.zig");
+    pub const io_macos = @import("src/core/fsr/io_macos.zig");
+};
 pub const replay_glue = @import("src/families/flashnext/replay_glue_source.zig").text;
 pub const api = @import("engine_api");
 pub const lanes = @import("lanes");

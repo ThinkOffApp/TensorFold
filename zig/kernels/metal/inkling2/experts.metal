@@ -207,6 +207,7 @@ inline bfloat ink2_act(float gate_dot, float up_dot) {
   const uint n = tg.x * 32u + lane, group = tg.y;
   if (n >= a.n) return;
   const uint token = group / a.topk, expert = uint(ids[group]);
+  if (expert == 0xffffffffu) return;
   const ulong expert_w = ulong(expert) * 2u * a.n * (a.k / 2u);
   const ulong expert_s = ulong(expert) * 2u * a.n * (a.k / 16u);
   const float phi = ink2_phi(amax, denominator, expert);
@@ -227,6 +228,7 @@ inline bfloat ink2_act(float gate_dot, float up_dot) {
   const uint n = tg.x * 32u + lane, group = tg.y;
   if (n >= a.n) return;
   const uint token = group / a.topk, expert = uint(ids[group]);
+  if (expert == 0xffffffffu) return;
   const ulong expert_w = ulong(expert) * 2u * a.n * a.k;
   const ulong expert_s = ulong(expert) * 2u * a.n * (a.k / 32u);
   const uint gr = 2u * n, ur = gr + 1u;
@@ -247,6 +249,7 @@ inline bfloat ink2_act(float gate_dot, float up_dot) {
   const uint n = tg.x * 32u + lane, group = tg.y;
   if (n >= a.n) return;
   const uint expert = uint(ids[group]);
+  if (expert == 0xffffffffu) return;
   const ulong expert_w = ulong(expert) * a.n * (a.k / 2u);
   const ulong expert_s = ulong(expert) * a.n * (a.k / 16u);
   const float phi = ink2_phi(amax, denominator, expert);
@@ -263,6 +266,7 @@ inline bfloat ink2_act(float gate_dot, float up_dot) {
   const uint n = tg.x * 32u + lane, group = tg.y;
   if (n >= a.n) return;
   const uint expert = uint(ids[group]);
+  if (expert == 0xffffffffu) return;
   const ulong expert_w = ulong(expert) * a.n * a.k;
   const ulong expert_s = ulong(expert) * a.n * (a.k / 32u);
   Y[group * a.n + n] = bfloat(ink2_dot_mx(W + expert_w + ulong(n) * a.k,

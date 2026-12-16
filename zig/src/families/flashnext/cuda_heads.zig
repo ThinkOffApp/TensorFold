@@ -4,6 +4,12 @@ const std = @import("std");
 const gdn = @import("cuda_gdn.zig");
 const wt = @import("cuda_prompt_wt.zig");
 
+pub var kv8: bool = false;
+
+pub fn kvHeadBytes() usize {
+    return if (kv8) 272 else wt.head_dim * 2;
+}
+
 pub const Heads = struct {
     nk: u32,
     nv: u32,
@@ -11,9 +17,9 @@ pub const Heads = struct {
     kv: u32,
 
     /// The checkpoint's whole layer: what one rank holds today, and the MTP head always.
-    pub const full: Heads = .{ .nk = 16, .nv = 48, .q = 24, .kv = 2 };
-    /// One rank's half under the head split: key and value heads halved (1:3 kept), one KV head and its 12 queries.
-    pub const half: Heads = .{ .nk = 8, .nv = 24, .q = 12, .kv = 1 };
+    pub const full: Heads = .{ .nk = 16, .nv = 32, .q = 16, .kv = 2 };
+    /// One rank's half under the head split: key and value heads halved (1:2 kept), one KV head and its 8 queries.
+    pub const half: Heads = .{ .nk = 8, .nv = 16, .q = 8, .kv = 1 };
 
     pub fn eql(a: Heads, b: Heads) bool {
         return a.nk == b.nk and a.nv == b.nv and a.q == b.q and a.kv == b.kv;
@@ -39,9 +45,9 @@ pub const Heads = struct {
         return (2 * h.q + 2 * h.kv) * wt.head_dim + wt.index_heads * wt.index_dim + wt.index_dim;
     }
 
-    /// Bytes of one position's keys (or values) in the bf16 attention cache.
+    /// Bytes of one position's keys (or values) in the attention cache (bf16 or inline fp8).
     pub fn kvRow(h: Heads) usize {
-        return h.kv * wt.head_dim * 2;
+        return h.kv * kvHeadBytes();
     }
 
     /// What each of `world` ranks computes of a layer the head split cuts: the whole layer at one rank, half at two.
@@ -58,8 +64,8 @@ comptime {
     const f = Heads.full;
     std.debug.assert(f.nk == gdn.nk and f.nv == gdn.nv and f.q == wt.q_heads and f.kv == wt.kv_heads);
     std.debug.assert(f.convDim() == gdn.conv_dim and f.projWidth() == gdn.proj_width and f.valueDim() == gdn.value_dim);
-    std.debug.assert(f.projN() == wt.proj_n and f.kvRow() == wt.kv_heads * wt.head_dim * 2);
-    for ([_]Heads{ f, Heads.half }) |h| std.debug.assert(h.q * wt.head_dim == h.valueDim() and h.nv == 3 * h.nk);
+    std.debug.assert(f.projN() == wt.proj_n and f.kv * wt.head_dim * 2 == wt.kv_heads * wt.head_dim * 2);
+    for ([_]Heads{ f, Heads.half }) |h| std.debug.assert(h.q * wt.head_dim == h.valueDim() and h.nv == 2 * h.nk);
 }
 
 test "the full heads' widths are the checkpoint constants they replace" {

@@ -39,8 +39,11 @@ fn tensorBytes(name: []const u8, e: Entry, world: usize, rank: usize, split: boo
     if (rank != 0 and std.mem.indexOf(u8, name, ".mlp.shared_expert.") != null) return 0;
     if (std.mem.indexOf(u8, name, ".mlp.experts.") != null) {
         if (std.mem.endsWith(u8, name, ".weight_scale_2")) return bytes;
+        if (std.mem.endsWith(u8, name, ".weight_scale_inv")) return bytes / world;
         if (!std.mem.endsWith(u8, name, ".weight")) return 0;
-        if (e.dtype != .u8 or e.rank != 2 or bytes % (8 * world) != 0) return error.UnexpectedTensor;
+        if (e.rank != 2) return error.UnexpectedTensor;
+        if (e.dtype == .f8_e4m3 or e.dtype == .bf16) return bytes / world;
+        if (e.dtype != .u8 or bytes % (8 * world) != 0) return error.UnexpectedTensor;
         // NVFP4 device blocks hold 128 code words and 16 scale words; a rank's whole experts average bytes / world.
         return try std.math.mul(u64, bytes / (8 * world), 9);
     }

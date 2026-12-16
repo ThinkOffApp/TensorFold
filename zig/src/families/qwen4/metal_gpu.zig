@@ -14,6 +14,8 @@ pub fn Gpu(comptime M: type) type {
     const Gdn = @import("metal_gdn.zig").Kernels(M);
     const Attention = @import("metal_attention.zig").Kernels(M);
     const Ple = @import("metal_ple.zig").Kernels(M);
+    const Moe = @import("metal_glue.zig").Kernels(M);
+    const Experts = @import("metal_moe.zig").Kernels(M);
     return struct {
         const Self = @This();
         pub const Storage = B;
@@ -28,8 +30,15 @@ pub fn Gpu(comptime M: type) type {
         gdn: ?Gdn = null,
         attention: ?Attention = null,
         lexical: ?Ple = null,
+        moe: ?Moe = null,
+        experts: ?Experts = null,
         rope: ?M.Buffer = null,
         trace: ?@import("node_trace.zig").Sink(B) = null,
+        gdn_last_only: bool = false,
+        ple_last_only: bool = false,
+        /// The expert cache's host gate (pipelined demand): the GPU signals it after a route and waits on it before
+        /// the experts read their slots.
+        gate: ?M.SharedEvent = null,
         pub fn load(a: std.mem.Allocator, b: *B, c: *const cfg.Config, p: *cfg.Problem, rounding: core.hc_pointwise.Rounding) !Self {
             _ = b.commands orelse return error.Qwen4CommandSessionMissing;
             const g = try @import("native_admission.zig").check(c, .metal, p);
@@ -66,11 +75,16 @@ pub fn Gpu(comptime M: type) type {
                 out.rope = try b.upload(std.mem.sliceAsBytes(table));
             }
             if (c.ple_count > 0) out.lexical = try Ple.load(a, b.device, c);
+            if (c.routed()) {
+                out.moe = try Moe.load(b.device);
+                out.experts = try Experts.load(a, b.device);
+            }
             return out;
         }
         fn drop(g: *Self) void {
-            inline for (.{ "lexical", "attention", "gdn", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.deinit();
+            inline for (.{ "experts", "moe", "lexical", "attention", "gdn", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.deinit();
             if (g.rope) |b| g.backend.release(b);
+            if (g.gate) |e| e.deinit();
             g.* = undefined;
         }
         pub fn close(g: *Self) !void {
@@ -120,6 +134,72 @@ pub fn Gpu(comptime M: type) type {
             const p: core.hc_pointwise.Params = .{ .rows = @intCast(x.rows), .hidden = @intCast(g.c.hidden), .streams = @intCast(g.c.streams), .op = .branch, .round_mid = g.rounding };
             try g.pointwise.?.encode(try g.encoder(), p, .{ try view(Pointwise.View, x), try view(Pointwise.View, branch), try view(Pointwise.View, injection), try view(Pointwise.View, y) });
         }
+        /// The host's copy of a tensor: submits and drains the queued work, then opens a new command buffer.
+        pub fn read(g: *Self, t: Tensor, out: []u8) !void {
+            const n = try t.bytes();
+            if (out.len != n) return error.Qwen4ReadShape;
+            try g.submit();
+            try g.backend.drain();
+            @memcpy(out, t.buffer.contents()[t.offset..][0..n]);
+            try g.begin();
+        }
+        /// The work so far ends by setting the gate to `reached` and is submitted; a new command buffer opens.
+        /// Returns the gate for the host side.
+        pub fn gateSignal(g: *Self, reached: u64) !M.SharedEvent {
+            const s = g.backend.commands orelse return error.Qwen4CommandSessionMissing;
+            if (g.gate == null) g.gate = try g.backend.device.sharedEvent();
+            const ev = g.gate.?;
+            if (s.encoding) |e| {
+                e.end();
+                s.encoding = null;
+            }
+            (s.active orelse return error.MetalCommandMissing).signal(ev, reached);
+            try s.submit();
+            try s.begin();
+            return ev;
+        }
+        /// The work encoded after this waits until the host sets the gate to `resume_at`.
+        pub fn gateWait(g: *Self, resume_at: u64) !void {
+            const s = g.backend.commands orelse return error.Qwen4CommandSessionMissing;
+            if (s.encoding) |e| {
+                e.end();
+                s.encoding = null;
+            }
+            (s.active orelse return error.MetalCommandMissing).waitFor(g.gate orelse return error.Qwen4GateMissing, resume_at);
+        }
+        /// Submits and drains the queued work, then opens a new command buffer.
+        pub fn sync(g: *Self) !void {
+            try g.submit();
+            try g.backend.drain();
+            try g.begin();
+        }
+        pub fn moeCombine(g: *Self, ys: Tensor, weights: Tensor, out: Tensor, slots: usize) !void {
+            try g.moe.?.encode(try g.encoder(), out.rows, out.width, slots, try view(Moe.View, ys), try view(Moe.View, weights), try view(Moe.View, out));
+        }
+        /// fp32 router logits [rows, experts + 1], the shared gate's logit last (bf16 router and gate rows).
+        pub fn routerLogits(g: *Self, router: Model.Matrix, gate: Model.Matrix, x: Tensor, logits: Tensor) !void {
+            if (router.params.format != .bf16 or gate.params.format != .bf16 or gate.params.n != 1) return error.Qwen4RouterFormat;
+            const experts: usize = @intCast(router.params.n);
+            if (x.kind != .bf16 or x.width != router.params.k or logits.kind != .f32 or logits.rows != x.rows or logits.width != experts + 1) return error.Qwen4RoutedShape;
+            try g.moe.?.encodeRouter(try g.encoder(), x.rows, x.width, experts, try view(Moe.View, x), raw(Moe.View, router.weight), raw(Moe.View, gate.weight), try view(Moe.View, logits));
+        }
+        /// Picks [rows, topk + 1] (slot topk holds the sentinel id `experts`) and their weights, CUDA route semantics.
+        pub fn moeRoute(g: *Self, logits: Tensor, pick: Tensor, weight: Tensor, experts: usize, topk: usize) !void {
+            if (logits.width != experts + 1 or pick.rows != logits.rows or pick.width != topk + 1 or weight.rows != logits.rows or weight.width != topk + 1) return error.Qwen4RoutedShape;
+            try g.experts.?.encodeRoute(try g.encoder(), .{ .buffer = logits.buffer, .offset = logits.offset }, .{ .buffer = pick.buffer, .offset = pick.offset }, .{ .buffer = weight.buffer, .offset = weight.offset }, logits.rows, .{ .experts = @intCast(experts), .topk = @intCast(topk), .ld = @intCast(experts + 1), .has_shared_gate = 1 });
+        }
+        /// out[slot] = pool[ids[slot]] . x[slot / repeat]; an unmapped id writes zeros. The map starts at `map_offset`.
+        pub fn moeExperts(g: *Self, pool: Model.Pool, slot_map: M.Buffer, map_offset: usize, x: Tensor, ids: Tensor, out: Tensor, repeat: usize) !void {
+            const slots = out.rows;
+            if (x.kind != .bf16 or out.kind != .bf16 or x.width != pool.k or out.width != pool.n or repeat == 0 or x.rows * repeat < slots or try ids.bytes() < slots * 4) return error.Qwen4RoutedShape;
+            const args: @import("metal_moe.zig").ExpertsArgs = .{ .slots = @intCast(slots), .n = @intCast(pool.n), .k = @intCast(pool.k), .group = 64, .repeat = @intCast(repeat), .use_map = 1, .use_gs_buf = 1, .w_stride_bytes = pool.w_stride, .s_stride_bytes = pool.s_stride };
+            try g.experts.?.encodeExperts(try g.encoder(), .{ .buffer = x.buffer, .offset = x.offset }, .{ .buffer = pool.weight, .offset = pool.w_offset }, .{ .buffer = pool.scales, .offset = pool.s_offset }, .{ .buffer = pool.globals }, .{ .buffer = ids.buffer, .offset = ids.offset }, .{ .buffer = slot_map, .offset = map_offset }, .{ .buffer = out.buffer, .offset = out.offset }, args);
+        }
+        /// out = bf16(fma chain over the topk expert slots, then the shared expert already in `out`).
+        pub fn moeCombineShared(g: *Self, ys: Tensor, weight: Tensor, out: Tensor, topk: usize) !void {
+            if (ys.rows != out.rows * (topk + 1) or ys.width != out.width or weight.rows != out.rows or weight.width != topk + 1) return error.Qwen4RoutedShape;
+            try g.experts.?.encodeCombine(try g.encoder(), .{ .buffer = ys.buffer, .offset = ys.offset }, .{ .buffer = weight.buffer, .offset = weight.offset }, .{ .buffer = out.buffer, .offset = out.offset }, out.rows, .{ .hidden = @intCast(out.width), .topk = @intCast(topk), .shared_in_out = 1 });
+        }
         pub fn swiglu(g: *Self, gate: Tensor, up: Tensor, y: Tensor) !void {
             try g.hc.?.encode(try g.encoder(), .act, .{ .rows = gate.rows, .width = gate.width }, &.{ try view(Hc.View, gate), try view(Hc.View, up), try view(Hc.View, y) });
         }
@@ -133,7 +213,7 @@ pub fn Gpu(comptime M: type) type {
         }
         pub fn delta(g: *Self, w: Model.Linear, state: anytype, layer: usize, x: Tensor, y: Tensor, _: Tensor) !void {
             const l = state.layout.layers[layer];
-            const p: @import("cuda_gdn.zig").Params = .{ .rows = x.rows, .keys = g.c.key_heads, .values = g.c.value_heads, .eps = g.c.eps, .gate = if (g.c.gate == .silu) .silu else .sigmoid, .row_stride = state.layout.state_bytes, .weight_flags = @import("cuda_gdn.zig").weightFlags(w.conv_bf16, w.norm.mid_bf16) };
+            const p: @import("cuda_gdn.zig").Params = .{ .rows = x.rows, .keys = g.c.key_heads, .values = g.c.value_heads, .eps = g.c.eps, .gate = if (g.c.gate == .silu) .silu else .sigmoid, .row_stride = state.layout.state_bytes, .weight_flags = @import("cuda_gdn.zig").weightFlags(w.conv_bf16, w.norm.mid_bf16), .last_only = g.gdn_last_only and g.trace == null and x.rows > 1, .collapse = state.lean };
             try g.gdn.?.encode(try g.encoder(), p, .{
                 try view(Gdn.View, x),                               stateView(Gdn.View, try state.current(l.conv)), stateView(Gdn.View, try state.current(l.recurrent)),
                 raw(Gdn.View, w.conv),                               raw(Gdn.View, w.alog),                          raw(Gdn.View, w.dt),
@@ -198,11 +278,11 @@ pub fn Gpu(comptime M: type) type {
         }
         pub fn ple(g: *Self, _: *Scratch, w: Model.Ple, state: anytype, layer: usize, projections: Tensor, h: Tensor, gated: Tensor, normed: Tensor, cin: Tensor) !void {
             const l = state.layout.layers[layer];
-            try g.lexical.?.encode(g.backend.commands.?, h.rows, .{
+            try g.lexical.?.encodeLastOnly(g.backend.commands.?, h.rows, .{
                 try view(Ple.View, projections),               try view(Ple.View, h),      raw(Ple.View, w.key_norm.buffer), raw(Ple.View, w.query_norm.buffer), raw(Ple.View, w.conv_norm.buffer),
                 try view(Ple.View, gated),                     try view(Ple.View, normed), try view(Ple.View, cin),          raw(Ple.View, w.conv),              stateView(Ple.View, try state.current(l.ple)),
                 stateView(Ple.View, try state.rowSpan(l.ple)),
-            }, state.layout.state_bytes);
+            }, if (state.lean) 0 else state.layout.state_bytes, g.ple_last_only and g.trace == null and h.rows > 1);
         }
     };
 }

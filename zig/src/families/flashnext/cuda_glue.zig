@@ -107,6 +107,7 @@ fn mixedFromEnv() u32 {
 pub const Glue = struct {
     /// Entries ours run even with a captured set loaded (TF_FLASHNEXT_OWNED, read once at load).
     mixed: u32 = 0,
+    kv8: bool = false,
     hc: cuda.Module,
     attn: cuda.Module,
     emb: cuda.embed_rows.EmbedRows,
@@ -115,9 +116,14 @@ pub const Glue = struct {
     f: Fns,
 
     pub fn load(d: *const cuda.Driver) !Glue {
+        return loadWith(d, false);
+    }
+
+    pub fn loadWith(d: *const cuda.Driver, kv8: bool) !Glue {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
         var g: Glue = undefined;
         g.mixed = mixedFromEnv();
+        g.kv8 = kv8;
         g.hc = try cuda.Module.load(d, cuda.kernels.flashnext_hc);
         errdefer g.hc.unload();
         g.attn = try cuda.Module.load(d, cuda.kernels.flashnext_attn);
@@ -150,38 +156,38 @@ pub const Glue = struct {
             .ple_gate = try g.hc.function("fn_ple_gate"),
             .ple_conv = try g.hc.function("fn_ple_conv"),
             .add_streams = try g.hc.function("fn_add_streams"),
-            .prep = try g.attn.function("fn_attn_prep"),
-            .prep_media = try g.attn.function("fn_attn_prep_media"),
+            .prep = try g.attn.function(if (kv8) "fn_attn_prep_fp8" else "fn_attn_prep"),
+            .prep_media = try g.attn.function(if (kv8) "fn_attn_prep_media_fp8" else "fn_attn_prep_media"),
             .pool_media = try g.attn.function("fn_qsa_pool_media"),
             .gate = try g.attn.function("fn_attn_gate"),
             .pool = try g.attn.function("fn_qsa_pool"),
             .scores = try g.attn.function("fn_qsa_scores"),
             .scores_tile = try g.attn.function("_ZN8qsa_tile6scoresILi8ELi4EEEvPK13__nv_bfloat16S3_PKiPfiiii"),
-            .chunks = try g.attn.function("fn_attn_chunks"),
-            .chunks_ahead = try g.attn.function("fn_attn_chunks_ahead"),
-            .chunks_one = try g.attn.function("fn_attn_chunks_one"),
-            .fused = try g.attn.function("fn_attn_fused"),
+            .chunks = try g.attn.function(if (kv8) "fn_attn_chunks_fp8" else "fn_attn_chunks"),
+            .chunks_ahead = try g.attn.function(if (kv8) "fn_attn_chunks_ahead_fp8" else "fn_attn_chunks_ahead"),
+            .chunks_one = try g.attn.function(if (kv8) "fn_attn_chunks_one_fp8" else "fn_attn_chunks_one"),
+            .fused = try g.attn.function(if (kv8) "fn_attn_fused_fp8" else "fn_attn_fused"),
             .merge = try g.attn.function("fn_attn_merge"),
-            .prep_paged = try g.attn.function("fn_attn_prep_paged"),
-            .prep_media_paged = try g.attn.function("fn_attn_prep_media_paged"),
+            .prep_paged = try g.attn.function(if (kv8) "fn_attn_prep_paged_fp8" else "fn_attn_prep_paged"),
+            .prep_media_paged = try g.attn.function(if (kv8) "fn_attn_prep_media_paged_fp8" else "fn_attn_prep_media_paged"),
             .pool_paged = try g.attn.function("fn_qsa_pool_paged"),
             .pool_media_paged = try g.attn.function("fn_qsa_pool_media_paged"),
             .scores_paged = try g.attn.function("fn_qsa_scores_paged"),
-            .chunks_ahead_paged = try g.attn.function("fn_attn_chunks_ahead_paged"),
-            .prep_lanes = try g.attn.function("fn_attn_prep_lanes"),
+            .chunks_ahead_paged = try g.attn.function(if (kv8) "fn_attn_chunks_ahead_paged_fp8" else "fn_attn_chunks_ahead_paged"),
+            .prep_lanes = try g.attn.function(if (kv8) "fn_attn_prep_lanes_fp8" else "fn_attn_prep_lanes"),
             .pool_lanes = try g.attn.function("fn_qsa_pool_lanes"),
             .scores_lanes = try g.attn.function("fn_qsa_scores_lanes"),
-            .chunks_lanes = try g.attn.function("fn_attn_chunks_lanes"),
+            .chunks_lanes = try g.attn.function(if (kv8) "fn_attn_chunks_lanes_fp8" else "fn_attn_chunks_lanes"),
             .merge_lanes = try g.attn.function("fn_attn_merge_lanes"),
-            .chunks_one_paged = try g.attn.function("fn_attn_chunks_one_paged"),
-            .fused_paged = try g.attn.function("fn_attn_fused_paged"),
+            .chunks_one_paged = try g.attn.function(if (kv8) "fn_attn_chunks_one_paged_fp8" else "fn_attn_chunks_one_paged"),
+            .fused_paged = try g.attn.function(if (kv8) "fn_attn_fused_paged_fp8" else "fn_attn_fused_paged"),
         };
         try g.f.chunks.allowDynamicShared(chunkSmem(1));
-        try g.f.chunks_ahead.allowDynamicShared(chunkSmem(2));
+        try g.f.chunks_ahead.allowDynamicShared(chunkSmem(if (kv8) 1 else 2));
         try g.f.chunks_one.allowDynamicShared(oneSmem());
         try g.f.fused.allowDynamicShared(oneSmem());
-        try g.f.chunks_ahead_paged.allowDynamicShared(chunkSmem(2));
-        try g.f.chunks_lanes.allowDynamicShared(chunkSmem(2));
+        try g.f.chunks_ahead_paged.allowDynamicShared(chunkSmem(if (kv8) 1 else 2));
+        try g.f.chunks_lanes.allowDynamicShared(chunkSmem(if (kv8) 1 else 2));
         try g.f.chunks_one_paged.allowDynamicShared(oneSmem());
         try g.f.fused_paged.allowDynamicShared(oneSmem());
         return g;
@@ -265,7 +271,7 @@ pub const Glue = struct {
         const ahead = rows <= ahead_rows;
         const f = if (ahead) g.f.chunks_ahead else g.f.chunks_one;
         const paged = if (ahead) g.f.chunks_ahead_paged else g.f.chunks_one_paged;
-        try go(if (pg.pt != 0) paged else f, s, .{ rows, kv, chunks }, 128, if (ahead) chunkSmem(2) else oneSmem(), &a);
+        try go(if (pg.pt != 0) paged else f, s, .{ rows, kv, chunks }, 128, if (ahead) chunkSmem(if (g.kv8) 1 else 2) else oneSmem(), &a);
     }
 
     /// Prompt rows' attention with every chunk merged in the program (fn_attn_fused): out bf16, attnChunks then
@@ -354,7 +360,7 @@ pub const Glue = struct {
         ints(&a, &.{ wt.q_heads, kv, group, 512, wt.nch });
         a.add(@as(f32, 0.0625));
         ints(&a, &.{ wt.index_idw, 1 });
-        try go(g.f.chunks_lanes, s, .{ rows, kv, chunks }, 128, chunkSmem(2), &a);
+        try go(g.f.chunks_lanes, s, .{ rows, kv, chunks }, 128, chunkSmem(if (g.kv8) 1 else 2), &a);
     }
 
     /// attnMerge (sparse) over the round's rows.
@@ -461,9 +467,9 @@ pub const Glue = struct {
         try go(g.f.down, s, .{ cdiv(rows, 16), cdiv(n, 64), sk }, 128, shared, &a);
     }
 
-    /// hcWriteback then hcNormalize with `scale` into `norm`, one block a row: Flash Next's 2560 columns and 4 streams.
+    /// hcWriteback then hcNormalize with `scale` into `norm`, one block a row: Flash Next's 2048 columns and 4 streams.
     pub fn hcWritebackNorm(g: *const Glue, s: cuda.Stream, h: u64, hout: u64, pss: u64, branch: u64, inj: u64, y: u64, wts: u64, scale: u64, norm: u64, eps: f32, rs: usize, rows: usize, dims: usize, streams: usize, mode: usize, topk: usize, slots: usize, world: usize) !void {
-        if (dims != 2560 or streams != 4) return error.RowShape;
+        if (dims != 2048 or streams != 4) return error.RowShape;
         var a: cuda.Args = .{};
         const grid: [3]usize = .{ rows, 1, 1 };
         switch (mode) {

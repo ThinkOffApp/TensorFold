@@ -18,7 +18,9 @@ pub fn check(c: *const cfg.Config, backend: Backend, p: *cfg.Problem) !qsa.Geome
     }
     return g;
 }
-pub const Options = struct { capacity: usize, window: usize = 16, streams: usize = 1, budget: u64, config_digest: ?[32]u8 = null };
+/// `lean` keeps three recurrent frames per stream (current, base and one kept row) instead of window+2: plain
+/// (draft-free) decoding keeps whole windows only, and its prefill writes only each window's last row.
+pub const Options = struct { capacity: usize, window: usize = 16, streams: usize = 1, budget: u64, config_digest: ?[32]u8 = null, lean: bool = false };
 pub const Plan = struct {
     rows: usize,
     scratch: usize,
@@ -37,6 +39,11 @@ pub const Plan = struct {
         var columns = try std.math.mul(usize, c.wide(), 64);
         for ([_]usize{ c.intermediate, c.lowrank, c.ple_dim, c.valueWidth(), c.convWidth(), g.projectionWidth() }) |n| columns = try std.math.add(usize, columns, try std.math.mul(usize, n, 8));
         columns = try std.math.add(usize, columns, c.vocab);
+        // Routed layers: fp32 router logits, every slot's expert output, and one expert's gate/up/act at a time.
+        // Pooled: fp32 logits, picks and weights, every slot's gate/up/act and down output, the shared expert.
+        if (c.routed()) for ([_]usize{ c.experts * 4, (c.top_k + 1) * c.hidden, c.moe_intermediate * 8, c.shared_intermediate * 8, c.hidden * 4, (c.experts + 1) * 2 + 16, (c.top_k + 1) * 8, 3 * (c.top_k + 1) * c.moe_intermediate + 64, (c.top_k + 1) * c.hidden, 3 * c.shared_intermediate + 32 }) |n| {
+            columns = try std.math.add(usize, columns, n);
+        };
         var scratch = try std.math.mul(usize, try std.math.mul(usize, rows, columns), 2);
         if (c.ple_count > 0) {
             const tail = try std.math.mul(usize, c.ple_conv - 1, c.ngram);
@@ -52,7 +59,7 @@ pub const Plan = struct {
             for ([_]usize{ 1, 7, 10, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22 }) |i| scratch = try std.math.add(usize, scratch, try std.math.add(usize, z.bytes[i], 15));
         }
         const layout = try @import("state_layout.zig").Layout.of(c, o.capacity);
-        const state = try layout.deviceBytes(o.window);
+        const state = try layout.deviceBytes(if (o.lean) 1 else o.window);
         const logits = try std.math.mul(usize, c.vocab, 2);
         const slots = try std.math.mul(u64, o.streams, try std.math.add(usize, state, logits));
         const indexed = for (c.kinds[0..c.layers]) |kind| {

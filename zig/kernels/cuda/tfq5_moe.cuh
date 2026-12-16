@@ -171,6 +171,10 @@ extern "C" __global__ __launch_bounds__(256) void tf_tfq5_moe_gu_swiglu(
 }
 
 // Fused MoE down (independent down_rate_x2) -> inv-FWHT -> sv -> ey[row, slot, dims]; zeros non-owned slots.
+#ifndef TFQ5M_XALL_BLOCKS
+#define TFQ5M_XALL_BLOCKS 16u
+#endif
+
 extern "C" __global__ __launch_bounds__(256) void tf_tfq5_moe_down(
     const uint32_t* __restrict__ words, const uint16_t* __restrict__ scales,
     const uint16_t* __restrict__ su_sv, const Tfq5ExpertMeta* __restrict__ metas,
@@ -198,6 +202,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_tfq5_moe_down(
     __shared__ alignas(16) uint16_t s_lut[2048];
     __shared__ alignas(16) float s_xrot[128];
     __shared__ alignas(16) float s_yrot[128];
+    __shared__ alignas(16) float s_xall[TFQ5M_XALL_BLOCKS * 128u];
     reinterpret_cast<uint4*>(s_lut)[tid] = __ldg(&reinterpret_cast<const uint4*>(lut_f16)[tid]);
     __syncthreads();
 
@@ -208,6 +213,20 @@ extern "C" __global__ __launch_bounds__(256) void tf_tfq5_moe_down(
     const uint16_t* d_row_sc = scales + em.down_sc_off + static_cast<uint64_t>(br) * nbc;
 
     float acc_lo = 0.0f, acc_hi = 0.0f;
+    if (nbc <= TFQ5M_XALL_BLOCKS) {
+        for (uint32_t bc = warp; bc < nbc; bc += 8u) {
+            uint32_t col = bc * 128u + lane * 4u;
+            float4 vx = tfq5_load4_x(act_in, static_cast<uint64_t>(slot_flat) * inter + col, act_f32);
+            vx = tfq5m_mul_su(vx, su_sv, em.down_su_off, col, d_has_su);
+            tfq5_fwht128_simd4(vx, lane);
+            *reinterpret_cast<float4*>(s_xall + bc * 128u + lane * 4u) = vx;
+        }
+        __syncthreads();
+        for (uint32_t bc = 0u; bc < nbc; ++bc) {
+            float dsc = __half2float(*reinterpret_cast<const __half*>(&d_row_sc[bc]));
+            tfq5m_block_dispatch(em.down_rate_x2, d_row_w, bc, dsc, s_lut, s_xall + bc * 128u, warp, lane, acc_lo, acc_hi);
+        }
+    } else
     for (uint32_t bc = 0u; bc < nbc; ++bc) {
         if (warp == 0u) {
             uint32_t col = bc * 128u + lane * 4u;
@@ -250,4 +269,103 @@ extern "C" __global__ __launch_bounds__(256) void tf_tfq5_moe_own_picks(
     int32_t id = picks_in[i];
     picks_out[i] = (id >= static_cast<int32_t>(first) && id < static_cast<int32_t>(first + count))
         ? (id - static_cast<int32_t>(first)) : -1;
+}
+
+// Experimental split gate/up: one full 128-output projection per CTA; no split-K.
+extern "C" __global__ __launch_bounds__(256, 6) void tf_tfq5_moe_gu_split(
+    const uint32_t* __restrict__ words, const uint16_t* __restrict__ scales,
+    const uint16_t* __restrict__ su_sv, const Tfq5ExpertMeta* __restrict__ metas,
+    const uint16_t* __restrict__ lut_f16, const void* __restrict__ x,
+    const int32_t* __restrict__ picks, float* __restrict__ parts,
+    uint32_t dims, uint32_t inter, uint32_t experts, uint32_t top_k,
+    uint32_t pick_stride, uint32_t x_stride, uint32_t act_mode,
+    float param0, float param1, uint32_t flags
+) {
+    uint32_t br = blockIdx.x, slot_flat = blockIdx.y;
+    uint32_t row = slot_flat / top_k, s = slot_flat - row * top_k;
+    int32_t eid = picks[static_cast<uint64_t>(row) * pick_stride + s];
+    if (eid < 0 || static_cast<uint32_t>(eid) >= experts) return;
+    const bool up = blockIdx.z != 0;
+    __shared__ alignas(16) uint16_t s_lut[2048];
+    __shared__ alignas(16) float s_xrot[128];
+    __shared__ alignas(16) float s_yrot[128];
+    __shared__ alignas(16) float s_xall[TFQ5M_XALL_BLOCKS * 128u];
+    uint32_t tid = threadIdx.x;
+    uint32_t warp = tid >> 5, lane = tid & 31u;
+    reinterpret_cast<uint4*>(s_lut)[tid] = __ldg(&reinterpret_cast<const uint4*>(lut_f16)[tid]);
+    __syncthreads();
+    Tfq5ExpertMeta em = metas[eid];
+    const uint32_t rate = up ? em.up_rate_x2 : em.gate_rate_x2;
+    const uint64_t word_off = up ? em.up_word_off : em.gate_word_off;
+    const uint32_t sc_off = up ? em.up_sc_off : em.gate_sc_off;
+    const uint32_t su_off = up ? em.up_su_off : em.gate_su_off;
+    const uint32_t sv_off = up ? em.up_sv_off : em.gate_sv_off;
+    const bool has_su = (em.flags & (up ? 4u : 1u)) != 0;
+    const bool has_sv = (em.flags & (up ? 8u : 2u)) != 0;
+    const uint32_t nbc = dims >> 7, in_f32 = flags & 1u;
+    const uint32_t* row_w = words + word_off + static_cast<uint64_t>(br) * nbc * (256ull * rate);
+    const uint16_t* row_sc = scales + sc_off + static_cast<uint64_t>(br) * nbc;
+    float lo = 0.0f, hi = 0.0f;
+    if (nbc <= TFQ5M_XALL_BLOCKS) {
+        // Rotate every input block up front, spread across all 8 warps, then accumulate with no barriers.
+        // Each block is rotated by one full warp exactly as before, and the accumulation order is unchanged.
+        for (uint32_t bc = warp; bc < nbc; bc += 8u) {
+            uint32_t col = bc * 128u + lane * 4u;
+            float4 vx = tfq5_load4_x(x, static_cast<uint64_t>(row) * x_stride + col, in_f32);
+            vx = tfq5m_mul_su(vx, su_sv, su_off, col, has_su);
+            tfq5_fwht128_simd4(vx, lane);
+            *reinterpret_cast<float4*>(s_xall + bc * 128u + lane * 4u) = vx;
+        }
+        __syncthreads();
+        for (uint32_t bc = 0u; bc < nbc; ++bc) {
+            float sc = __half2float(*reinterpret_cast<const __half*>(&row_sc[bc]));
+            tfq5m_block_dispatch(rate, row_w, bc, sc, s_lut, s_xall + bc * 128u, warp, lane, lo, hi);
+        }
+    } else
+    for (uint32_t bc = 0u; bc < nbc; ++bc) {
+        if (warp == 0u) {
+            uint32_t col = bc * 128u + lane * 4u;
+            float4 vx = tfq5_load4_x(x, static_cast<uint64_t>(row) * x_stride + col, in_f32);
+            vx = tfq5m_mul_su(vx, su_sv, su_off, col, has_su);
+            tfq5_fwht128_simd4(vx, lane);
+            *reinterpret_cast<float4*>(s_xrot + lane * 4u) = vx;
+        }
+        __syncthreads();
+        float sc = __half2float(*reinterpret_cast<const __half*>(&row_sc[bc]));
+        tfq5m_block_dispatch(rate, row_w, bc, sc, s_lut, s_xrot, warp, lane, lo, hi);
+        __syncthreads();
+    }
+    lo += __shfl_xor_sync(0xFFFFFFFFu, lo, 1); lo += __shfl_xor_sync(0xFFFFFFFFu, lo, 2);
+    hi += __shfl_xor_sync(0xFFFFFFFFu, hi, 1); hi += __shfl_xor_sync(0xFFFFFFFFu, hi, 2);
+    uint32_t g = lane >> 2, t = lane & 3u;
+    if (t == 0u) {
+        s_yrot[warp * 16u + g] = lo;
+        s_yrot[warp * 16u + g + 8u] = hi;
+    }
+    __syncthreads();
+    if (warp == 0u) {
+        float4 v = *reinterpret_cast<const float4*>(s_yrot + lane * 4u);
+        tfq5_fwht128_simd4(v, lane);
+        uint32_t col = br * 128u + lane * 4u;
+        v = tfq5m_mul_su(v, su_sv, sv_off, col, has_sv);
+        const uint64_t plane = static_cast<uint64_t>(gridDim.y) * inter;
+        *reinterpret_cast<float4*>(parts + (up ? plane : 0) + static_cast<uint64_t>(slot_flat) * inter + col) = v;
+    }
+}
+
+// Same scalar activation helper as the fused kernel, on stored full-precision projections.
+extern "C" __global__ void tf_tfq5_moe_gu_activate(
+    const float* __restrict__ parts, void* __restrict__ act_out,
+    uint64_t n, uint32_t act_mode, float param0, float param1, uint32_t flags,
+    const int32_t* __restrict__ picks, uint32_t top_k, uint32_t pick_stride,
+    uint32_t inter, uint32_t experts
+) {
+    const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const uint64_t slot = i / inter, row = slot / top_k;
+    const int32_t eid = picks[row * pick_stride + slot % top_k];
+    const float v = (eid < 0 || static_cast<uint32_t>(eid) >= experts) ? 0.0f
+        : tfq5m_activate(parts[i], parts[n + i], act_mode, param0, param1);
+    if ((flags >> 2) & 1u) reinterpret_cast<float*>(act_out)[i] = v;
+    else reinterpret_cast<__nv_bfloat16*>(act_out)[i] = __float2bfloat16_rn(v);
 }

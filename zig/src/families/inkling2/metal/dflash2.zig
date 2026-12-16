@@ -54,6 +54,7 @@ pub const Drafter = struct {
     use_embed_norm: bool = true,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, target: *const Model, drafter_dir: []const u8) !*Drafter {
+        if (target.expert_cache != null or target.resident_q8 != null) return error.DrafterUnsupportedWithCacheOrQ8;
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         const d = try gpa.create(Drafter);

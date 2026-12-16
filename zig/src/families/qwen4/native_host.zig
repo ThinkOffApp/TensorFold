@@ -93,6 +93,8 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             if (cache > room) return error.Qwen4PathDoesNotFit;
             var digest: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
+            // TF_QWEN4_LEAN_STATE=1 (draft-free serving only): three recurrent frames per stream instead of 18.
+            const lean = !o.drafts and if (std.c.getenv("TF_QWEN4_LEAN_STATE")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else false;
             var streams: usize = o.lanes;
             while (streams > 0) : (streams -= 1) {
                 const rows = @min(@as(usize, 128), streams * 16);
@@ -101,7 +103,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                     if (o.lanes_fixed) return error.Qwen4PathDoesNotFit;
                     continue;
                 }
-                const options: @import("native_admission.zig").Options = .{ .capacity = cap, .window = 16, .streams = streams, .budget = room - cache - draw, .config_digest = digest };
+                const options: @import("native_admission.zig").Options = .{ .capacity = cap, .window = 16, .streams = streams, .budget = room - cache - draw, .config_digest = digest, .lean = lean };
                 h.e = E.open(a, io, o.dir, &platform.storage, options, p, platform.loader()) catch |err| {
                     if (err == error.Qwen4PathDoesNotFit and !o.lanes_fixed) continue;
                     return err;

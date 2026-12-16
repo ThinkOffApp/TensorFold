@@ -134,6 +134,15 @@ pub fn halfModeIndex(mode: Mode) ?usize {
     };
 }
 
+pub fn fuseModeIndex(mode: Mode) ?usize {
+    return switch (mode) {
+        .mxfp8 => 0,
+        .bf16 => 1,
+        .fp8g => 2,
+        else => null,
+    };
+}
+
 pub const reduce_symbols = [2][:0]const u8{
     "_ZN7tf_qmmf13reduce_kernelILb0EEEvPKfPvxif",
     "_ZN7tf_qmmf13reduce_kernelILb1EEEvPKfPvxif",
@@ -159,6 +168,8 @@ fn loadTiles(mod: Module, comptime mode: Mode, comptime wide: bool) ![7]Function
 pub const prompt_shared: u32 = 3 * (128 + 128) * group * 2 + 128;
 pub const prompt_rows: usize = 512;
 pub const prompt_k32_shared: u32 = 3 * (128 + 128) * 32 * 2;
+pub const prompt_fp8g_shared: u32 = 50688;
+pub const prompt_fp8g_rows: usize = 256;
 
 pub fn promptK32Symbol(comptime out: Out) [:0]const u8 {
     return std.fmt.comptimePrint("_ZN7tf_qmmf22qmmf_prompt_k32_kernelILb{d}EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", .{@intFromBool(out == .f32)});
@@ -176,7 +187,7 @@ pub fn promptSymbol(comptime out: Out, comptime fused: bool) [:0]const u8 {
 /// Only large BF16 grids use the prompt tile; the packed allocation contains complete 128-column tiles.
 pub fn promptEligible(m: usize, w: Weight) bool {
     return m >= prompt_rows and w.mode == .bf16 and w.n >= 128 and
-        (w.k >= 512 or (w.n == 10240 and w.k == 320)) and w.npad % 128 == 0;
+        (w.k >= 512 or (w.n == 10240 and w.k == 320) or (w.n == 8192 and w.k == 256)) and w.npad % 128 == 0;
 }
 
 pub const Lane = struct {
@@ -190,10 +201,11 @@ pub const Lane = struct {
     shared_down: [4]Function = undefined,
     /// Output columns from which this lane fuses a split-K cluster call; 0 keeps its original schedule.
     fuse_split_n: usize = 0,
-    fuse_s: [2][2][2]Function = undefined, // by halfModeIndex, Out, row tile 16 then 32: the fused form at decode rows
+    fuse_s: [3][2][2]Function = undefined, // by fuseModeIndex, Out, row tile 16 then 32: the fused form at decode rows
     many: [6]Function = undefined,
     prompt: ?[2][2]Function = null, // Out, then plain / fused; loadPrompt() fills it on sm_12x
     prompt_k32: ?[2]Function = null, // Out; unsplit BF16 prompt calls, loadPrompt() fills it on sm_12x
+    prompt_fp8g: ?[2]Function = null, // Out; W8A8 FP8G 128x128 prompt calls, loadPrompt() fills it on sm_12x
     prompt_sms: usize = 0, // the device's SMs: the tile runs when its blocks fill more than half of them
     clusters: bool, // sm_90 on: slices meet in a cluster's shared memory
     pdl: bool = false, // decode launches dependent (qmmf_kernel waits after its weight loads); weights fixed after load
@@ -208,7 +220,7 @@ pub const Lane = struct {
             .f32_fns = undefined,
             .reduce = undefined,
             .half = undefined,
-            .clusters = capability_major >= 9,
+            .clusters = capability_major >= 1000,
         };
         inline for (modes, 0..) |mode, mi| {
             l.fns[mi] = try loadTiles(mod, mode, false);
@@ -224,7 +236,7 @@ pub const Lane = struct {
             f.* = try mod.function(name);
             try f.allowDynamicShared(sharedBytes(.bf16, 64));
         }
-        inline for (.{ Mode.mxfp8, Mode.bf16 }, 0..) |mode, mi| inline for (.{ false, true }, 0..) |wide, oi| inline for (.{ 16, 32 }, 0..) |bm, bi| {
+        inline for (.{ Mode.mxfp8, Mode.bf16, Mode.fp8g }, 0..) |mode, mi| inline for (.{ false, true }, 0..) |wide, oi| inline for (.{ 16, 32 }, 0..) |bm, bi| {
             const f = try mod.function(symbol(mode, bm, false, true, wide));
             try f.allowDynamicShared(sharedBytes(mode, bm));
             l.fuse_s[mi][oi][bi] = f;
@@ -253,12 +265,19 @@ pub const Lane = struct {
             try f.allowDynamicShared(prompt_k32_shared);
             k32[oi] = f;
         }
+        var fp8g_p: [2]Function = undefined;
+        inline for (.{ "tf_qmmf_prompt_fp8g_bf16", "tf_qmmf_prompt_fp8g_f32" }, 0..) |name, oi| {
+            const f = try l.mod.function(name);
+            try f.allowDynamicShared(prompt_fp8g_shared);
+            fp8g_p[oi] = f;
+        }
         var dev: abi.Device = 0;
         try d.check(d.api.cuCtxGetDevice(&dev), "cuCtxGetDevice");
         var sms: c_int = 0;
         try d.check(d.api.cuDeviceGetAttribute(&sms, .multiprocessor_count, dev), "cuDeviceGetAttribute");
         l.prompt = prompt;
         l.prompt_k32 = k32;
+        l.prompt_fp8g = fp8g_p;
         l.prompt_sms = @intCast(@max(sms, 1));
     }
 
@@ -292,22 +311,30 @@ pub const Lane = struct {
             2 * promptBlocks(m, w.n) > l.prompt_sms;
     }
 
+    pub fn usesPromptFp8g(l: Lane, m: usize, w: Weight) bool {
+        return m >= prompt_fp8g_rows and w.mode == .fp8g and w.n >= 128 and w.k >= 512 and w.npad % 128 == 0 and
+            l.prompt_fp8g != null and 2 * promptBlocks(m, w.n) > l.prompt_sms;
+    }
+
     /// matmul() writing y as `out` says: bf16, or fp32.
     pub fn matmulOut(l: Lane, s: Stream, x: u64, ldx: usize, m: usize, w: Weight, y: u64, out: Out, part: u64) !void {
         const p = planFor(m, w, l.clusters);
-        if (p.reduce and part == 0) return error.MissingLanePart;
+        const prompt_fp8g = l.usesPromptFp8g(m, w);
+        const reduce = p.reduce and !prompt_fp8g;
+        if (reduce and part == 0) return error.MissingLanePart;
         const set = (if (out == .f32) l.f32_fns else l.fns)[modeIndex(w.mode)];
         const ti: usize = if (p.bm == 16) 0 else if (p.bm == 32) 1 else 2;
-        const prompt = l.usesPrompt(m, w);
-        const k32 = prompt and p.sk == 1 and l.prompt_k32 != null;
-        const bm: usize = if (prompt) 128 else p.bm;
+        const prompt = l.usesPrompt(m, w) or prompt_fp8g;
+        const k32 = !prompt_fp8g and prompt and p.sk == 1 and l.prompt_k32 != null;
+        const bm: usize = if (prompt_fp8g) 64 else if (prompt) 128 else p.bm;
         const rows_t = (m + bm - 1) / bm;
         const hm = halfModeIndex(w.mode);
+        const fm = fuseModeIndex(w.mode);
         // fuse_split_n: a cluster call this wide on the fused form (row tile 64: the fused instance), one block a tile
-        const fs = l.fuse_split_n != 0 and p.cluster and w.n >= l.fuse_split_n and hm != null;
+        const fs = !prompt_fp8g and l.fuse_split_n != 0 and p.cluster and w.n >= l.fuse_split_n and fm != null;
         const hn = if (l.half_n != null) @import("qmmf_half.zig").index(w.mode) else null;
-        const half = (hm != null or hn != null) and p.bm == 16 and !p.fused and !fs and rows_t * ((w.n + bn - 1) / bn) * p.sk < l.half_below;
-        const f = if (k32) l.prompt_k32.?[@backingInt(out)] else if (prompt) l.prompt.?[@backingInt(out)][@intFromBool(p.fused)] else if (half) (if (hm) |i| l.half[i] else l.half_n.?[hn.?])[@backingInt(out)][@intFromBool(p.cluster)] else if (fs) (if (p.bm == 64) set[6] else l.fuse_s[hm.?][@backingInt(out)][@intFromBool(p.bm == 32)]) else if (p.fused) set[6] else set[ti * 2 + @intFromBool(p.cluster)];
+        const half = !prompt and (hm != null or hn != null) and p.bm == 16 and !p.fused and !fs and rows_t * ((w.n + bn - 1) / bn) * p.sk < l.half_below;
+        const f = if (prompt_fp8g) l.prompt_fp8g.?[@backingInt(out)] else if (k32) l.prompt_k32.?[@backingInt(out)] else if (prompt) l.prompt.?[@backingInt(out)][@intFromBool(p.fused)] else if (half) (if (hm) |i| l.half[i] else l.half_n.?[hn.?])[@backingInt(out)][@intFromBool(p.cluster)] else if (fs) (if (p.bm == 64) set[6] else l.fuse_s[fm.?][@backingInt(out)][@intFromBool(p.bm == 32)]) else if (p.fused) set[6] else set[ti * 2 + @intFromBool(p.cluster)];
         const cols: usize = if (prompt) 128 else if (half) 32 else bn;
         const band = @max(1, @min(rows_t, (12 << 20) / (bm * w.k * 2)));
         var args: launch_.Args = .{};
@@ -316,7 +343,7 @@ pub const Lane = struct {
         args.add(w.scales);
         args.add(w.scale);
         args.add(y);
-        args.add(if (p.reduce) part else @as(u64, 0));
+        args.add(if (reduce) part else @as(u64, 0));
         args.add(@as(i32, @intCast(m)));
         args.add(@as(i32, @intCast(w.n)));
         args.add(@as(i32, @intCast(w.k)));
@@ -325,13 +352,13 @@ pub const Lane = struct {
         args.add(@as(i32, @intCast(if (m == 1) w.k else ldx)));
         args.add(@as(i32, @intCast(band)));
         try launch_.launch(f, .{
-            .grid = .{ .x = @intCast(rows_t * ((w.n + cols - 1) / cols)), .y = 1, .z = if (p.fused or fs) 1 else p.sk },
+            .grid = .{ .x = @intCast(rows_t * ((w.n + cols - 1) / cols)), .y = 1, .z = if (p.fused or fs or prompt_fp8g) 1 else p.sk },
             .block = .{ .x = if (prompt) 256 else threads, .y = 1, .z = 1 },
-            .shared = if (k32) prompt_k32_shared else if (prompt) prompt_shared else if (half) halfShared(w.mode) else sharedBytes(w.mode, p.bm),
-            .cluster = if (p.cluster and !fs) .{ .x = 1, .y = 1, .z = p.sk } else null,
+            .shared = if (prompt_fp8g) prompt_fp8g_shared else if (k32) prompt_k32_shared else if (prompt) prompt_shared else if (half) halfShared(w.mode) else sharedBytes(w.mode, p.bm),
+            .cluster = if (p.cluster and !fs and !prompt_fp8g) .{ .x = 1, .y = 1, .z = p.sk } else null,
             .pdl = l.pdl and !prompt, // the prompt entries do not wait
         }, s, &args);
-        if (p.reduce) {
+        if (reduce) {
             const total: usize = m * w.n;
             var r: launch_.Args = .{};
             r.add(part);

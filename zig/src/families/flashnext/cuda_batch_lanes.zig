@@ -56,12 +56,21 @@ pub fn putCaches(tab: []u8, ai: usize, i: usize, kc: u64, vc: u64, ikc: u64, poo
 
 /// Lane `i`'s position, rows and first round row in a lane table.
 pub fn putLane(tab: []u8, i: usize, row0: usize, pos: usize, rows: usize) void {
-    const ints: []i32 = @alignCast(std.mem.bytesAsSlice(i32, tab[state.lanes_ptrs..]));
+    const ints: []i32 = @alignCast(std.mem.bytesAsSlice(i32, tab[state.lanes_ints_off..]));
     ints[i] = @as(i32, @intCast(pos)) - @as(i32, @intCast(row0));
     ints[lanes_n + i] = @intCast(pos);
     ints[2 * lanes_n + i] = @intCast(rows);
     ints[3 * lanes_n + i] = @intCast(row0);
     for (0..rows) |r| ints[4 * lanes_n + row0 + r] = @intCast(i);
+}
+
+/// Lane `i`'s page table descriptor (pt, ps, ptok); pt == 0 means contiguous.
+pub fn putPg(tab: []u8, i: usize, pg: glue.Pg) void {
+    const pg_u64: []u64 = @alignCast(std.mem.bytesAsSlice(u64, tab[state.lanes_ptrs..state.lanes_ints_off]));
+    pg_u64[2 * i] = pg.pt;
+    pg_u64[2 * i + 1] = @bitCast(pg.ps);
+    const ints: []i32 = @alignCast(std.mem.bytesAsSlice(i32, tab[state.lanes_ints_off..]));
+    ints[4 * lanes_n + att_rows + i] = pg.ptok;
 }
 
 /// Whether a round's `n` rows take attn: 2 to 32 lanes of decode rows, text on contiguous whole-head caches, our glue.
@@ -72,7 +81,7 @@ pub fn useAttn(pass: anytype, n: usize) bool {
     // its launches take the whole layer's heads; a rank's half under the head split goes lane by lane
     if (!pass.m.layers[0].heads.eql(.full)) return false;
     for (pass.lanes) |l| {
-        if (l.seq.media != null or l.seq.pg.pt != 0 or l.rows == 0 or l.rows > glue.ahead_rows) return false;
+        if (l.seq.media != null or l.rows == 0 or l.rows > glue.ahead_rows) return false;
         if (l.seq.kc.len > wt.layers_n / 4 or l.seq.scores != pass.lanes[0].seq.scores or l.pos + l.rows > l.seq.cap) return false;
     }
     return true;
@@ -86,6 +95,7 @@ pub fn stageAttn(pass: anytype) !void {
     for (pass.lanes, 0..) |l, i| {
         for (0..l.seq.kc.len) |ai| putCaches(tab, ai, i, l.seq.kc[ai].ptr, l.seq.vc[ai].ptr, l.seq.ikc[ai].ptr, l.seq.pooled[ai].ptr);
         putLane(tab, i, row0, l.pos, l.rows);
+        putPg(tab, i, l.seq.pg);
         row0 += l.rows;
     }
     try pass.upload(pass.s.lanes_tab, tab);
@@ -98,7 +108,7 @@ pub fn attn(pass: anytype, lw: anytype, ai: usize, pa: u64) !void {
     const g = pass.tri.lanesGlue() orelse return error.NativeGlueRequired;
     const n = pass.rows;
     const lp = s.lanes_tab + ai * lanes_n * 4 * 8;
-    const li = s.lanes_tab + state.lanes_ptrs;
+    const li = s.lanes_tab + state.lanes_ints_off;
     var max_rows: usize = 0;
     var max_blocks: usize = 0;
     var chunks: usize = 0;

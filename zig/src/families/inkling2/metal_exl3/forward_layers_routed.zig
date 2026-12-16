@@ -58,6 +58,51 @@ const bankAndReset = base.bankAndReset;
 const lw8Ref = base.lw8Ref;
 const gnrRot = base.gnrRot;
 
+/// Helper for HIT/MISS split MoE at rows == 1: runs a subset of experts (`sub_ids`) with `split_stage`.
+fn routedExpertsSplit(
+    m: *const Model,
+    st: *Stages,
+    s: *state.Scratch,
+    layer: usize,
+    sub_ids: exl3x.View,
+    full_ids: exl3x.View,
+    split_stage: exl3_enc.SplitStage,
+) !void {
+    const xs = &m.exl3.?;
+    var e = st.enc();
+    var groups: ?exl3x.Groups = null;
+    if (xs.wantsUnits(1) and xs.directM1Pipeline(layer) == null) {
+        const g = xs.groups() orelse return error.ExpertDispatch;
+        const pairs = xs.topk;
+        if (xs.hasGroupCompactW7(1, pairs)) {
+            xs.encodeGroupCompactW7(e, sub_ids, g, pairs);
+            e.barrier();
+            e = try st.boundary(.x_group);
+            groups = .{ .counts = g.counts, .members = g.members, .cap = g.cap, .compacted = true };
+        } else {
+            try experts.groupPairs(&m.experts, e, .{ .buf = sub_ids.buffer, .off = sub_ids.offset }, .{ .buf = g.counts.buffer, .off = g.counts.offset }, .{ .buf = g.members.buffer, .off = g.members.offset }, g.cap, pairs, xs.experts);
+            e.barrier();
+            e = try st.boundary(.x_group);
+            groups = g;
+        }
+    }
+    try exl3_enc.encodeWithPlanSplit(
+        xs,
+        st,
+        @intCast(layer),
+        xv(at(s.mlp_normed, 0)),
+        sub_ids,
+        full_ids,
+        xv(at(s.route_weights, 0)),
+        xv(at(s.mlp_out, 0)),
+        1,
+        groups,
+        null,
+        false,
+        split_stage,
+    );
+}
+
 /// The combine's output is written by the last launch: the caller's barrier follows.
 pub fn routedExperts(m: *const Model, st: *Stages, s: *state.Scratch, layer: usize, rows: usize, row0: usize, pregrouped: ?exl3x.Groups) !void {
     var e = st.enc();
@@ -71,7 +116,7 @@ pub fn routedExperts(m: *const Model, st: *Stages, s: *state.Scratch, layer: usi
         } else null else null;
         var groups: ?exl3x.Groups = pregrouped;
         var slc_planned = false;
-        if (take_units and groups == null) {
+        if (take_units and groups == null and !(rows == 1 and xs.directM1Pipeline(layer) != null)) {
             const g = xs.groups() orelse return error.ExpertDispatch;
             const pairs = std.math.mul(u32, @intCast(rows), xs.topk) catch return error.ExpertDispatch;
             if (groups == null and xs.hasGroupCompactW7(@intCast(rows), pairs)) {
@@ -241,7 +286,66 @@ pub fn routedHalf(
         e.barrier();
         e = try st.boundary(.router);
     }
-    try routedExperts(m, st, s, v.layer, rows, 0, null);
+    var did_split_moe = false;
+    if (m.exl3) |*xs| if (xs.cache) |cache| {
+        st.e.?.end();
+        st.cb.?.commit();
+        st.cb.?.wait();
+        if (st.cb.?.failure()) |msg| {
+            std.log.err("inkling2_loop stream sync: {s}", .{msg});
+            return error.GpuFailed;
+        }
+        const route_ids = s.route_ids.slice(u32, rows * xs.topk);
+        const descs = xs.descriptors.slice(exl3x.exl3.ExpertDescriptor, xs.layers * 3 * xs.experts);
+        const unretained = m.decode_cb_batch;
+        if (rows == 1) {
+            const sp = cache.planLayerSplit(v.layer, route_ids);
+            if (sp.n_hits > 0 and sp.n_misses > 0) {
+                // Launch HIT experts on GPU asynchronously while 8 reader threads stream MISS experts from flash.
+                const hit_cb = if (unretained) m.queue.commandBufferUnretained() else m.commandBuffer();
+                const hit_e = hit_cb.compute(.concurrent);
+                st.cb = hit_cb;
+                st.e = hit_e;
+                xs.declareWeightResources(hit_e);
+                st.weights_declared = true;
+                try routedExpertsSplit(m, st, s, v.layer, .{ .buffer = cache.hit_ids, .offset = 0 }, xv(at(s.route_ids, 0)), .partial_hits);
+                st.e.?.end();
+                st.cb.?.commit();
+
+                try cache.loadPlannedMisses(v.layer, &sp, descs);
+
+                const next_cb = if (unretained) m.queue.commandBufferUnretained() else m.commandBuffer();
+                const next_e = next_cb.compute(.concurrent);
+                st.cb = next_cb;
+                st.e = next_e;
+                if (segments.len > 1 or rows <= state.window_rows) conv.declareConvResources(next_e, s, segments);
+                xs.declareWeightResources(next_e);
+                st.weights_declared = true;
+                try routedExpertsSplit(m, st, s, v.layer, .{ .buffer = cache.miss_ids, .offset = 0 }, xv(at(s.route_ids, 0)), .final_misses);
+                did_split_moe = true;
+            } else {
+                if (sp.n_misses > 0) try cache.loadPlannedMisses(v.layer, &sp, descs);
+                const next_cb = if (unretained) m.queue.commandBufferUnretained() else m.commandBuffer();
+                const next_e = next_cb.compute(.concurrent);
+                st.cb = next_cb;
+                st.e = next_e;
+                if (segments.len > 1 or rows <= state.window_rows) conv.declareConvResources(next_e, s, segments);
+                xs.declareWeightResources(next_e);
+                st.weights_declared = true;
+            }
+        } else {
+            try cache.ensureLayerExperts(v.layer, route_ids, descs);
+            const next_cb = if (unretained) m.queue.commandBufferUnretained() else m.commandBuffer();
+            const next_e = next_cb.compute(.concurrent);
+            st.cb = next_cb;
+            st.e = next_e;
+            if (segments.len > 1 or rows <= state.window_rows) conv.declareConvResources(next_e, s, segments);
+            xs.declareWeightResources(next_e);
+            st.weights_declared = true;
+        }
+        e = st.enc();
+    };
+    if (!did_split_moe) try routedExperts(m, st, s, v.layer, rows, 0, null);
     e = st.enc();
     if (!(st.split and m.exl3 != null)) {
         e.barrier();

@@ -14,6 +14,7 @@ const attention_dense = @import("forward_attention_dense.zig");
 const tree = @import("tree.zig");
 const conv = @import("forward_conv.zig");
 const state = @import("state.zig");
+const gpu_warm = @import("gpu_warm.zig");
 const sample = @import("sample.zig");
 const model_file = @import("model.zig");
 const explain = @import("explain.zig");
@@ -291,6 +292,144 @@ pub fn convInputsForAttention(m: *const Model, e: mtl.ComputeEncoder, s: *state.
     }
 }
 
+pub fn routedExpertsCached(
+    m: *const Model,
+    cb: *mtl.CommandBuffer,
+    e: *mtl.ComputeEncoder,
+    s: *state.Scratch,
+    segments: []const Segment,
+    use_fused_conv: bool,
+    layer: usize,
+    visit_index: usize,
+    next_layer: ?usize,
+    next2_layer: ?usize,
+    rows: usize,
+) !void {
+    const ec = m.expert_cache.?;
+    const w = &m.weights.layers[layer];
+    const lp = m.weight_plan.at(@intCast(layer)).precision;
+    const precision: experts.Format = if (lp == .nvfp4) .nvfp4 else if (lp == .mxfp8) .mxfp8 else return error.UnsupportedInkling2ExpertFormat;
+    const pool = ec.poolFor(layer);
+    const max_chunk_rows: usize = @max(1, pool.capacity / state.experts_per_token);
+    const all_ids: [*]const u32 = @ptrCast(@alignCast(s.route_ids.contents()));
+    const gu_amax_host: ?[]const f32 = if (precision == .nvfp4) w.gu.amax.?.host(f32) else null;
+    const down_amax_host: ?[]const f32 = if (precision == .nvfp4) w.down.amax.?.host(f32) else null;
+
+    // Fast pipelined path: zero host cb.wait() per visit; GPU signals MTLSharedEvent after router and waits before experts.
+    if (ec.pipe != null and rows <= max_chunk_rows) {
+        const use_split = (rows == 1 and ec.expert_split);
+        const g = if (use_split) ec.nextSplitGate() else ec.nextGate();
+        e.end();
+        cb.signal(ec.pipe.?.ev, g.in);
+        if (rows == 1 and !use_split) {
+            if (ec.handoff) |h| h.recordCb(cb.*);
+        }
+        cb.commit();
+        const next_nv = if (next_layer) |nl| m.weight_plan.at(@intCast(nl)).precision == .nvfp4 else false;
+        const next_gu_amax: ?[]const f32 = if (next_nv) m.weights.layers[next_layer.?].gu.amax.?.host(f32) else null;
+        const next_down_amax: ?[]const f32 = if (next_nv) m.weights.layers[next_layer.?].down.amax.?.host(f32) else null;
+        const next2_nv = if (next2_layer) |nl2| m.weight_plan.at(@intCast(nl2)).precision == .nvfp4 else false;
+        const next2_gu_amax: ?[]const f32 = if (next2_nv) m.weights.layers[next2_layer.?].gu.amax.?.host(f32) else null;
+        const next2_down_amax: ?[]const f32 = if (next2_nv) m.weights.layers[next2_layer.?].down.amax.?.host(f32) else null;
+        try ec.postPipe(.{
+            .gate_in = g.in,
+            .gate_hits = g.hits,
+            .gate_out = g.out,
+            .checkpoint = &m.checkpoint,
+            .layer = layer,
+            .visit_index = visit_index,
+            .next_layer = next_layer,
+            .next_gu_amax = next_gu_amax,
+            .next_down_amax = next_down_amax,
+            .next2_layer = next2_layer,
+            .next2_gu_amax = next2_gu_amax,
+            .next2_down_amax = next2_down_amax,
+            .count = rows * state.experts_per_token,
+            .ids_ptr = all_ids,
+            .gu_amax = gu_amax_host,
+            .down_amax = down_amax_host,
+        });
+
+        const chunk_gu = experts.Call{ .rows = @intCast(rows), .k = state.hidden, .n = state.intermediate, .experts = @intCast(pool.capacity), .format = precision };
+        const chunk_down = experts.Call{ .rows = @intCast(rows), .k = state.intermediate, .n = state.hidden, .experts = @intCast(pool.capacity), .format = precision };
+        const x_in = x(at(s.mlp_normed, 0));
+        const gu_out = x(at(s.gu, 0));
+        const down_out = x(at(s.down, 0));
+
+        if (use_split) {
+            // Early CB: waits on g.hits (signalled in <5 us) and computes all resident hit experts in parallel with flash reads.
+            const cb_early = m.queue.commandBuffer();
+            cb_early.waitFor(ec.pipe.?.ev, g.hits);
+            const e_early = cb_early.compute(.serial);
+            const early_ref = x(at(ec.early_slot_ids, 0));
+            if (precision == .nvfp4) {
+                try experts.gu(&m.experts, e_early, x_in, x(at(pool.gu_w, 0)), x(at(pool.gu_s, 0)), .{ .amax = x(at(pool.gu_amax.?, 0)), .denominator = x(r(w.gu.denominator.?)) }, early_ref, gu_out, chunk_gu);
+                try experts.nvfp4Down(&m.experts, e_early, gu_out, x(at(pool.down_w, 0)), x(at(pool.down_s, 0)), x(at(pool.down_amax.?, 0)), x(r(w.down.denominator.?)), early_ref, down_out, chunk_down);
+            } else {
+                try experts.gu(&m.experts, e_early, x_in, x(at(pool.gu_w, 0)), x(at(pool.gu_s, 0)), null, early_ref, gu_out, chunk_gu);
+                try experts.mxfp8Down(&m.experts, e_early, gu_out, x(at(pool.down_w, 0)), x(at(pool.down_s, 0)), early_ref, down_out, chunk_down);
+            }
+            e_early.end();
+            cb_early.commit();
+        }
+
+        cb.* = m.queue.commandBuffer();
+        cb.waitFor(ec.pipe.?.ev, g.out);
+        e.* = cb.compute(.serial);
+        if (use_fused_conv) conv.declareConvResources(e.*, s, segments);
+
+        const slot_ids_ref = if (use_split) x(at(ec.late_slot_ids, 0)) else x(at(ec.slot_ids, 0));
+
+        if (precision == .nvfp4) {
+            try experts.gu(&m.experts, e.*, x_in, x(at(pool.gu_w, 0)), x(at(pool.gu_s, 0)), .{ .amax = x(at(pool.gu_amax.?, 0)), .denominator = x(r(w.gu.denominator.?)) }, slot_ids_ref, gu_out, chunk_gu);
+            try experts.nvfp4Down(&m.experts, e.*, gu_out, x(at(pool.down_w, 0)), x(at(pool.down_s, 0)), x(at(pool.down_amax.?, 0)), x(r(w.down.denominator.?)), slot_ids_ref, down_out, chunk_down);
+        } else {
+            try experts.gu(&m.experts, e.*, x_in, x(at(pool.gu_w, 0)), x(at(pool.gu_s, 0)), null, slot_ids_ref, gu_out, chunk_gu);
+            try experts.mxfp8Down(&m.experts, e.*, gu_out, x(at(pool.down_w, 0)), x(at(pool.down_s, 0)), slot_ids_ref, down_out, chunk_down);
+        }
+        const down_call = experts.Call{ .rows = @intCast(rows), .k = state.intermediate, .n = state.hidden, .format = precision };
+        try experts.combine(&m.experts, e.*, x(at(s.down, 0)), x(at(s.route_ids, 0)), x(at(s.route_weights, 0)), x(at(s.mlp_out, 0)), down_call);
+        return;
+    }
+
+    if (ec.pipe != null) try ec.quiescePipe();
+    var row0: usize = 0;
+    while (row0 < rows) {
+        // Drain GPU so route_ids are visible (chunk 0) and previous chunk's cached slab reads finish before eviction.
+        e.end();
+        cb.commit();
+        cb.wait();
+        if (cb.failure()) |msg| {
+            std.log.err("inkling2_loop cached experts drain: {s}", .{msg});
+            return error.GpuFailed;
+        }
+        const take: usize = @min(rows - row0, max_chunk_rows);
+        try ec.demand(&m.checkpoint, layer, all_ids[row0 * state.experts_per_token ..][0 .. take * state.experts_per_token], gu_amax_host, down_amax_host);
+
+        cb.* = m.queue.commandBuffer();
+        e.* = cb.compute(.serial);
+        if (use_fused_conv) conv.declareConvResources(e.*, s, segments);
+
+        const chunk_gu = experts.Call{ .rows = @intCast(take), .k = state.hidden, .n = state.intermediate, .experts = @intCast(pool.capacity), .format = precision };
+        const chunk_down = experts.Call{ .rows = @intCast(take), .k = state.intermediate, .n = state.hidden, .experts = @intCast(pool.capacity), .format = precision };
+        const x_in = x(row(s.mlp_normed, row0, state.hidden * 2));
+        const gu_out = x(row(s.gu, row0, state.experts_per_token * state.intermediate * 2));
+        const down_out = x(row(s.down, row0, state.experts_per_token * state.hidden * 2));
+        const slot_ids_ref = x(at(ec.slot_ids, 0));
+
+        if (precision == .nvfp4) {
+            try experts.gu(&m.experts, e.*, x_in, x(at(pool.gu_w, 0)), x(at(pool.gu_s, 0)), .{ .amax = x(at(pool.gu_amax.?, 0)), .denominator = x(r(w.gu.denominator.?)) }, slot_ids_ref, gu_out, chunk_gu);
+            try experts.nvfp4Down(&m.experts, e.*, gu_out, x(at(pool.down_w, 0)), x(at(pool.down_s, 0)), x(at(pool.down_amax.?, 0)), x(r(w.down.denominator.?)), slot_ids_ref, down_out, chunk_down);
+        } else {
+            try experts.gu(&m.experts, e.*, x_in, x(at(pool.gu_w, 0)), x(at(pool.gu_s, 0)), null, slot_ids_ref, gu_out, chunk_gu);
+            try experts.mxfp8Down(&m.experts, e.*, gu_out, x(at(pool.down_w, 0)), x(at(pool.down_s, 0)), slot_ids_ref, down_out, chunk_down);
+        }
+        row0 += take;
+    }
+    const down_call = experts.Call{ .rows = @intCast(rows), .k = state.intermediate, .n = state.hidden, .format = precision };
+    try experts.combine(&m.experts, e.*, x(at(s.down, 0)), x(at(s.route_ids, 0)), x(at(s.route_weights, 0)), x(at(s.mlp_out, 0)), down_call);
+}
+
 pub fn routedExperts(m: *const Model, e: mtl.ComputeEncoder, s: *state.Scratch, layer: usize, rows: usize) !void {
     const w = &m.weights.layers[layer];
     const lp = m.weight_plan.at(@intCast(layer)).precision;
@@ -423,7 +562,7 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     const trace = if (options.flight == null) options.profile else null;
     const visits = m.weight_plan.visits[0..m.weight_plan.n_visits];
     if (trace) |p| p.visit_count = visits.len;
-    const cb = m.queue.commandBuffer();
+    var cb = m.queue.commandBuffer();
     var need_backup = false;
     for (segments) |seg| if (seg.cache.pending != null and !seg.cache.conv_backed_up) {
         need_backup = true;
@@ -447,20 +586,35 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     errdefer scope.cancel();
     e = scope.encoder;
     if (use_fused_conv) conv.declareConvResources(e, s, segments);
-    glue.embedNorm(&m.glue, e, options.ids orelse at(s.ids, 0), r(m.weights.embed), r(m.weights.embed_norm), at(s.p, 0), @intCast(rows));
+    if (m.expert_cache) |ec| {
+        if (options.ids != null) return error.Inkling2CachedIdsUnsupported;
+        gpu_warm.end(.idle);
+        if (rows == 1) {
+            if (ec.handoff) |h| h.beginToken();
+        }
+        try ec.stageEmbed(&m.checkpoint, ids);
+        glue.embedNorm(&m.glue, e, at(ec.embed_seq, 0), at(ec.embed_rows, 0), r(m.weights.embed_norm), at(s.p, 0), @intCast(rows));
+    } else {
+        glue.embedNorm(&m.glue, e, options.ids orelse at(s.ids, 0), r(m.weights.embed), r(m.weights.embed_norm), at(s.p, 0), @intCast(rows));
+    }
     for (options.images) |im| copyBf16(m, e, at(im.buf, im.off), at(s.p, im.row * state.hidden * 2), im.rows * state.hidden);
     for (visits, 0..) |*v, vi| {
         const prev_fused = vi > 0 and canPreFuse(v);
         const prev_fused_norm = vi > 0 and canPreFuseNorm(&m.weight_plan, v);
         const next_v: ?*const layer_plan.Visit = if (vi + 1 < visits.len) &visits[vi + 1] else null;
+        const next2_v: ?*const layer_plan.Visit = if (vi + 2 < visits.len) &visits[vi + 2] else null;
         try visit_impl.transition(m, s, segments, use_fused_conv, trace, &scope, &e, .attention, vi);
-        try visit_impl.visit(m, &e, s, v, prev_fused, prev_fused_norm, next_v, final.work_rows, segments, seg_meta[0..segments.len], rows, options.taps, options.meta, options.decode, trace, &scope, vi);
+        try visit_impl.visit(m, &cb, &e, s, v, prev_fused, prev_fused_norm, next_v, next2_v, final.work_rows, segments, seg_meta[0..segments.len], rows, options.taps, options.meta, options.decode, trace, &scope, vi);
     }
     try visit_impl.transition(m, s, segments, use_fused_conv, trace, &scope, &e, .head, 0);
     if (options.taps) |to| captureTap(m, e, at(s.mlp_normed, 0), to, final.capture_rows, 3);
     const logits = if (options.all) at(s.logits_all, 0) else at(segments[0].cache.logits, 0);
     if (options.logits) {
-        glue.logits(&m.glue, e, at(s.mlp_normed, final.logits_row * state.hidden * 2), r(m.weights.unembed), logits, @intCast(final.logits_rows), m.config.text.unpadded_vocab);
+        if (m.resident_q8) |*q8| {
+            q8.encodeLogits(e, at(s.mlp_normed, final.logits_row * state.hidden * 2), logits, final.logits_rows, m.config.text.unpadded_vocab, m.config.text.logit_cap);
+        } else {
+            glue.logits(&m.glue, e, at(s.mlp_normed, final.logits_row * state.hidden * 2), r(m.weights.unembed), logits, @intCast(final.logits_rows), m.config.text.unpadded_vocab);
+        }
         try visit_impl.transition(m, s, segments, use_fused_conv, trace, &scope, &e, .sampling, 0);
         sample.encodeForwardDraw(m, e, s, logits, options.draw, options.draws, m.config.text.unpadded_vocab);
     }
@@ -469,6 +623,11 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     const completed_cb = if (scope.buffer) |buffer| buffer else cb;
     if (trace == null) {
         e.end();
+        if (rows == 1) {
+            if (m.expert_cache) |ec| {
+                if (ec.handoff) |h| h.recordCb(cb);
+            }
+        }
         cb.commit();
     } else try scope.end();
     for (segments) |seg| if (seg.cache.pending != null) {
@@ -480,6 +639,13 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     }
     if (trace != null) return;
     cb.wait();
+    if (m.expert_cache) |ec| {
+        if (rows == 1) gpu_warm.begin(.idle);
+        try ec.quiescePipe();
+        if (rows == 1) {
+            if (ec.handoff) |h| h.finishToken();
+        }
+    }
     if (cb.failure()) |msg| {
         std.log.err("inkling2_loop forward: {s}", .{msg});
         return error.GpuFailed;

@@ -10,6 +10,7 @@ const attention = @import("attention.zig");
 const glue = @import("glue.zig");
 const experts = @import("experts.zig");
 const experts_exl3 = @import("experts_exl3.zig");
+const exl3_proj = @import("../../../core/exl3_projection.zig");
 const state = @import("state.zig");
 const loop = @import("loop.zig");
 const dense_fuse = @import("dense_fuse.zig");
@@ -60,6 +61,10 @@ pub const Model = struct {
     experts: experts.Pipelines,
     /// Present exactly when every layer's routed experts are EXL3 trellis groups.
     exl3: ?experts_exl3.Store = null,
+    /// Scratch buffer for native EXL3 dense attention / unembed projections.
+    exl3_dense_scratch: ?mtl.Buffer = null,
+    /// Single-row BF16 raw logit buffer for native EXL3 unembed before logits_finish.
+    exl3_unembed_raw: ?mtl.Buffer = null,
     loop: loop.Pipelines,
     dense: mv.Pipelines,
     dense_fuse: dense_fuse.Pipelines,
@@ -101,6 +106,8 @@ pub const Model = struct {
     pub const LoadOptions = struct {
         /// Execution profile controlling chip-aware and RAM-aware fast paths.
         profile: Profile = Profile.bare(),
+        /// When true, resolves chip-aware fast profile using the opened Metal device (compact mobile prompt_rows=128).
+        auto_fast: bool = false,
         /// Keep unembed resident for a drafter that reads it at runtime.
         keep_bf16_unembed: bool = false,
         /// Keep deferred shard descriptors open until `finishLoad` (for a drafter shortlist read).
@@ -134,7 +141,11 @@ pub const Model = struct {
         m.queue = try m.device.queue();
         errdefer m.queue.deinit();
 
-        const prof = options.profile;
+        const prof = if (options.auto_fast) blk: {
+            const env_mod_p = @import("sys").environment;
+            const want_fast = env_mod_p.read(bool, "TF_INK_FAST_PROFILE", true) catch true;
+            break :blk Profile.resolve(want_fast, m.device.tensorUnits(), 8 * @import("profile.zig").gib);
+        } else options.profile;
         const env_mod = @import("sys").environment;
         m.stage_ms = env_mod.read(bool, "TF_INK_STAGE_MS", false) catch false;
         m.stage_ms_prefill = try env_mod.read(bool, "TF_INK_STAGE_MS_PREFILL", false);
@@ -159,30 +170,62 @@ pub const Model = struct {
         }
 
         m.exl3 = null;
+        m.exl3_dense_scratch = null;
+        m.exl3_unembed_raw = null;
         m.fp8 = null;
         m.checkpoint = ck.Checkpoint.init(gpa);
         errdefer m.checkpoint.deinit();
         const files = try shards.shardFiles(gpa, io, dir);
         defer shards.freeShardFiles(gpa, files);
         const fmt = try fp8d.detectTargetFormat(gpa, files);
-        for (files) |path| try m.checkpoint.addFileSplit(m.device, path, "", "model.llm.", null);
+        const cache_budget = try experts_exl3.cache_mod.budgetFromEnv();
+        const later: ?ck.Later = if (cache_budget != null) experts_exl3.cache_mod.deferExl3Trellis else null;
+        for (files) |path| try m.checkpoint.addFileSplit(m.device, path, "", "model.llm.", later);
 
         var precisions: [24]layer_plan.Precision = undefined;
         var exl3_model = false;
         for (&precisions, 0..) |*p, i| {
             var namebuf: [128]u8 = undefined;
             const trellis = try std.fmt.bufPrint(&namebuf, "model.llm.layers.{d}.mlp.experts.0.gate_proj.trellis", .{i});
-            p.* = if (m.checkpoint.has(trellis)) .exl3 else if (i < 20) .nvfp4 else .mxfp8;
+            p.* = if (m.checkpoint.has(trellis) or m.checkpoint.deferred.contains(trellis)) .exl3 else if (i < 20) .nvfp4 else .mxfp8;
             exl3_model = exl3_model or p.* == .exl3;
         }
         if (exl3_model) for (precisions) |p| if (p != .exl3) return error.MixedExpertFormat;
         m.weight_plan = try layer_plan.build(&m.config.text, &precisions);
         if (m.weight_plan.n_visits != m.config.text.visitCount() or m.weight_plan.n_visits > state.max_visit_slots) return error.UnsupportedInkling2Loop;
-        m.weights = try loadWeights(&m.checkpoint, &m.config, &m.weight_plan, fmt);
+        m.weights = try loadWeights(gpa, m.device, &m.checkpoint, &m.config, &m.weight_plan, fmt);
+        errdefer m.weights.deinit(gpa);
         if (exl3_model) {
-            m.exl3 = try experts_exl3.Store.loadWith(gpa, m.device, &m.checkpoint, &m.config, @intCast(m.prompt_rows), .{ .profile = prof });
+            m.exl3 = try experts_exl3.Store.loadWith(gpa, m.device, &m.checkpoint, &m.config, @intCast(m.prompt_rows), .{ .profile = prof, .cache_budget = cache_budget });
         }
         errdefer if (m.exl3) |*xs| xs.deinit();
+        if (fmt.exl3_attn or fmt.exl3_unembed) {
+            if (m.exl3 == null) return error.UnexpectedInkling2Tensor;
+            var scratch_bytes: usize = 0;
+            if (fmt.exl3_attn) {
+                scratch_bytes = @max(scratch_bytes, try exl3_proj.scratchBytes(state.query_width, state.query_width, m.prompt_rows));
+                // Ensure 5 concurrent attention projections fit at decode/verify (rows <= 32).
+                const par32 =
+                    try exl3_proj.scratchBytes(state.hidden, state.query_width, 32) +
+                    try exl3_proj.scratchBytes(state.hidden, state.kv_width, 32) +
+                    try exl3_proj.scratchBytes(state.hidden, state.kv_width, 32) +
+                    try exl3_proj.scratchBytes(state.hidden, state.rel_width, 32) +
+                    try exl3_proj.scratchBytes(state.hidden, state.query_width, 32);
+                scratch_bytes = @max(scratch_bytes, par32);
+            }
+            if (fmt.exl3_unembed) {
+                const unembed_n = m.weights.unembed_exl3.?.n;
+                scratch_bytes = @max(scratch_bytes, try exl3_proj.scratchBytes(state.hidden, unembed_n, 1));
+                m.exl3_unembed_raw = try m.device.buffer(unembed_n * 2, mtl.ResourceOptions.private);
+            }
+            m.exl3_dense_scratch = try m.device.buffer(scratch_bytes, mtl.ResourceOptions.private);
+            std.log.info(
+                "inkling2_loop: native EXL3 dense enabled (attn={}, unembed={}, embed={s}, scratch={d} KB)",
+                .{ fmt.exl3_attn, fmt.exl3_unembed, @tagName(fmt.embed_format), scratch_bytes / 1024 },
+            );
+        }
+        errdefer if (m.exl3_dense_scratch) |b| b.deinit();
+        errdefer if (m.exl3_unembed_raw) |b| b.deinit();
         if (fmt.fp8_attn or fmt.fp8_unembed) {
             m.fp8 = try fp8_matmul.Pipelines.loadWith(m.device, prof.fast);
             std.log.info(
@@ -269,6 +312,8 @@ pub const Model = struct {
     pub fn residentBytes(m: *const Model) usize {
         var total = m.checkpoint.residentBytes();
         if (m.exl3) |*xs| total += @intCast(xs.ownedBytes());
+        if (m.exl3_dense_scratch) |b| total += b.length();
+        if (m.exl3_unembed_raw) |b| total += b.length();
         if (m.fp8) |*f| total += @intCast(f.ownedBytes());
         return total;
     }
@@ -296,6 +341,7 @@ pub const Model = struct {
     /// Copies BF16 unembed rows for sorted `ids` into `dst`, decoding resident Block-FP8 when needed.
     pub fn copyUnembedRows(m: *const Model, gpa: std.mem.Allocator, ids: []const u32, dst: []u16) !void {
         _ = gpa;
+        if (m.weights.unembed_exl3 != null) return error.UnexpectedInkling2Tensor;
         const h: usize = m.config.text.hidden;
         if (m.weights.unembed_scale) |sc| {
             const total_rows = m.weights.unembed.shape[0];
@@ -308,6 +354,8 @@ pub const Model = struct {
     }
 
     pub fn deinit(m: *Model) void {
+        if (m.exl3_unembed_raw) |b| b.deinit();
+        if (m.exl3_dense_scratch) |b| b.deinit();
         if (m.exl3) |*xs| xs.deinit();
         if (m.fp8) |*f| f.deinit();
         for (m.runtime) |p| p.deinit();
@@ -331,6 +379,7 @@ pub const Model = struct {
         m.tree_ops.deinit();
         m.glue.deinit();
         m.attention.deinit();
+        m.weights.deinit(m.gpa);
         m.checkpoint.deinit();
         m.queue.deinit();
         m.device.deinit();

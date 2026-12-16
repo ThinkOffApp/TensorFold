@@ -50,6 +50,8 @@ pub fn encodeWithOverride(
     try encodeWithPlan(s, st, physical_layer, x, ids, weights, out, rows, group_plan, combine_override, false);
 }
 
+pub const SplitStage = enum { full, partial_hits, final_misses };
+
 pub fn encodeWithPlan(
     s: *const Store,
     st: *stage_prof.Stages,
@@ -62,6 +64,24 @@ pub fn encodeWithPlan(
     group_plan: ?Groups,
     combine_override: ?CombineOverride,
     slc_planned: bool,
+) !void {
+    try encodeWithPlanSplit(s, st, physical_layer, x, ids, ids, weights, out, rows, group_plan, combine_override, slc_planned, .full);
+}
+
+pub fn encodeWithPlanSplit(
+    s: *const Store,
+    st: *stage_prof.Stages,
+    physical_layer: u32,
+    x: View,
+    ids: View,
+    combine_ids: View,
+    weights: View,
+    out: View,
+    rows: u32,
+    group_plan: ?Groups,
+    combine_override: ?CombineOverride,
+    slc_planned: bool,
+    split_stage: SplitStage,
 ) !void {
     var e = st.enc();
     if (rows == 0 or rows > s.max_rows or @as(usize, physical_layer) >= s.layers) return error.ExpertDispatch;
@@ -147,7 +167,7 @@ pub fn encodeWithPlan(
     const hoisted = gate_units and up_units and s.hoists(layer, rows);
     const fused_gu = gate_units and up_units and swiglu_epi != null;
     const fused_swiglu_rot = fused_gu and down_take_units and swiglu_rot_epi != null;
-    const fused_down = down_take_units and combine_epi != null;
+    const fused_down = (split_stage == .full) and down_take_units and combine_epi != null;
     const use_sorted_io = s.usesPrefill2d(rows) and fused_swiglu_rot and fused_down;
     if (use_sorted_io and hoisted and s.rot_row and combine_override == null and
         prefill_slc_mod.canRun(s.hidden, s.inter, s.experts, s.topk, rows, s.planes[3] - s.planes[0]))
@@ -194,6 +214,98 @@ pub fn encodeWithPlan(
             return;
         };
     }
+    // Direct 128-thread (4-SG) 1-tile-per-lane M=1 3-bit mul1 fast path: skips group_compact_w7, overlaps gate/up rotate_in and matvec.
+    if (rows == 1) if (s.directM1Pipeline(layer)) |m1_pipe| {
+        const u = &s.units.?;
+        const hoisted_m1 = s.hoists(layer, 1);
+        const up_x_view = plane(s, s.up_x);
+        if (!hoisted_m1) {
+            try exl3.encodeRotateIndexed(&s.proj, e, s.expertsAt(layer, 0), x, ids, sc, pairs, s.topk, s.hidden);
+            try exl3.encodeRotateIndexed(&s.proj, e, s.expertsAt(layer, 1), x, ids, up_x_view, pairs, s.topk, s.hidden);
+            e.barrier();
+        }
+        const RoutedM1Args = extern struct { k: u32, n: u32, experts: u32, x_div: u32 };
+        const x_div: u32 = if (hoisted_m1 and s.rot_row) s.topk else 1;
+        const gu_sums_off = s.planes[4] + ((@as(usize, pairs) * s.hidden * 2 + 15) & ~@as(usize, 15));
+        const sums_g = plane(s, gu_sums_off);
+        const sums_u = plane(s, gu_sums_off + @as(usize, pairs) * s.inter * 4);
+        const gu_args = RoutedM1Args{ .k = s.hidden, .n = s.inter, .experts = s.experts, .x_div = x_div };
+        e.setPipeline(m1_pipe);
+        bind(e, &.{ sc, s.expertsAt(layer, 0).descriptors, ids, sums_g });
+        e.setValue(gu_args, 4);
+        e.dispatchGroups(mtl.Size.of(s.inter / 16, pairs, 1), mtl.Size.of(128, 1, 1));
+        bind(e, &.{ up_x_view, s.expertsAt(layer, 1).descriptors, ids, sums_u });
+        e.setValue(gu_args, 4);
+        e.dispatchGroups(mtl.Size.of(s.inter / 16, pairs, 1), mtl.Size.of(128, 1, 1));
+        e.barrier();
+        e = try st.boundary(.x_up);
+
+        const down_x = plane(s, s.down_x);
+        const use_sr_zero = s.epi_zero and u.swiglu_rot_zero != null;
+        e.setPipeline(if (use_sr_zero) u.swiglu_rot_zero.? else u.swiglu_rot_epi.?);
+        bind(e, &.{ sums_g, sums_u, s.expertsAt(layer, 0).descriptors, s.expertsAt(layer, 1).descriptors, s.expertsAt(layer, 2).descriptors, ids, down_x });
+        e.setValue(SwigluArgs{ .pairs = pairs, .inter = s.inter, .gate_cap = s.gate_cap, .up_cap = s.up_cap }, 7);
+        e.dispatchGroups(mtl.Size.of(s.inter / 128, pairs, 1), mtl.Size.of(if (use_sr_zero) 32 else 64, 1, 1));
+        e.barrier();
+        e = try st.boundary(.x_swiglu);
+
+        const down_sums_off = s.planes[4] + ((@as(usize, pairs) * s.inter * 2 + 15) & ~@as(usize, 15));
+        const sums_d = plane(s, down_sums_off);
+        e.setPipeline(m1_pipe);
+        bind(e, &.{ down_x, s.expertsAt(layer, 2).descriptors, ids, sums_d });
+        e.setValue(RoutedM1Args{ .k = s.inter, .n = s.hidden, .experts = s.experts, .x_div = 1 }, 4);
+        e.dispatchGroups(mtl.Size.of(s.hidden / 16, pairs, 1), mtl.Size.of(128, 1, 1));
+        e.barrier();
+        if (split_stage != .full) {
+            const rot_a = exl3.Args{
+                .k = s.inter,
+                .n = s.hidden,
+                .rows = pairs,
+                .halves = 0,
+                .codebook = 0,
+                .su_signs = 0,
+                .sv_signs = 0,
+                .has_bias = 0,
+                .output_f32 = 0,
+                .input_ids = 0,
+                .output_ids = 0,
+                .routed = 1,
+                .expert_id = 0,
+                .repeat = 1,
+                .indexed = 1,
+                .experts = s.experts,
+                .x_stride = s.inter,
+                .y_stride = s.hidden,
+                .tile_k_stride = 0,
+                .tile_n_stride = 0,
+            };
+            e.setPipeline(s.proj.rotate_out);
+            bind(e, &.{ sums_d, sc, sc, dy });
+            e.setValue(rot_a, 4);
+            exl3.bind(e, sc, 5);
+            exl3.bind(e, ids, 6);
+            exl3.bind(e, s.expertsAt(layer, 2).descriptors, 7);
+            e.dispatchGroups(mtl.Size.of(s.hidden / 128, pairs, 1), mtl.Size.of(32, 1, 1));
+            e.barrier();
+        }
+        e = try st.boundary(.x_down);
+        if (split_stage == .partial_hits) return;
+        if (split_stage == .full) {
+            const use_cb_zero = s.epi_zero and u.combine_zero != null;
+            const use_ov = combine_override != null;
+            e.setPipeline(if (use_ov) combine_override.?.pipeline else if (use_cb_zero) u.combine_zero.? else u.combine_epi.?);
+            bind(e, &.{ sums_d, s.expertsAt(layer, 2).descriptors, ids, weights, out });
+            e.setValue(CombineArgs{ .rows = 1, .topk = s.topk, .hidden = s.hidden, .experts = s.experts }, 5);
+            e.dispatchGroups(mtl.Size.of(s.hidden / 128, 1, 1), mtl.Size.of(if (use_ov) combine_override.?.threads else if (use_cb_zero) 32 else 256, 1, 1));
+        } else {
+            e.setPipeline(s.combine);
+            bind(e, &.{ dy, combine_ids, weights, out });
+            e.setValue(CombineArgs{ .rows = 1, .topk = s.topk, .hidden = s.hidden, .experts = s.experts }, 4);
+            e.dispatchThreads(mtl.Size.of(s.hidden, 1, 1), mtl.Size.of(combine_threads, 1, 1));
+        }
+        e = try st.boundary(.x_combine);
+        return;
+    };
     const par = hoisted and fused_gu and s.gu_par;
     const gate_rows: exl3.Rows = .{
         .count = @intCast(pairs),
@@ -312,6 +424,7 @@ pub fn encodeWithPlan(
         try exl3.encodeUnitsIndexed(&s.proj, e, s.expertsAt(layer, 2), ay, dy, sc, down_rows, ul);
     } else try exl3.encodeIndexedRoute32(&s.proj, e, s.expertsAt(layer, 2), ay, dy, sc, down_rows);
     e = try st.boundary(.x_down);
+    if (split_stage == .partial_hits) return;
     if (fused_down) {
         const sums_off = s.planes[4] + ((@as(usize, pairs) * s.inter * 2 + 15) & ~@as(usize, 15));
         const sums_d = plane(s, sums_off);
@@ -339,7 +452,7 @@ pub fn encodeWithPlan(
         }
     } else {
         e.setPipeline(s.combine);
-        bind(e, &.{ dy, ids, weights, out });
+        bind(e, &.{ dy, combine_ids, weights, out });
         e.setValue(CombineArgs{ .rows = rows, .topk = s.topk, .hidden = s.hidden, .experts = s.experts }, 4);
         e.dispatchThreads(mtl.Size.of(s.hidden, rows, 1), mtl.Size.of(combine_threads, 1, 1));
     }

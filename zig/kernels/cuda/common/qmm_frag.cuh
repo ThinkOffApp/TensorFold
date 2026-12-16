@@ -29,13 +29,21 @@ using tf_common::smem;
 
 using tf_common::cp16;
 
+using tf_common::cp16_w;
+
 using tf_common::cp16z;
 
 using tf_common::cp8;
 
+using tf_common::cp8_w;
+
 using tf_common::cp4;
 
 using tf_common::ld_nc;
+
+using tf_common::ld_nc_w;
+
+using tf_common::ld_nc2_w;
 
 __device__ __forceinline__ void commit() { tf_common::cp_commit(); }
 

@@ -1,0 +1,24 @@
+{
+  "model": "turboderp/Inkling-2-Mini-exl3",
+  "branch": "sc_3.10bpw",
+  "local_dir": "~/models/hf/inkling-2-mini-exl3-3.1bpw",
+  "commit": "7940e288c",
+  "device": "Apple M5 Max (Metal, gen=17, tensorUnits=true)",
+  "command": "./zig-out/bin/inkling2-app-check ~/models/hf/inkling-2-mini-exl3-3.1bpw 64 9419",
+  "verified_modes": [
+    "pre-split-K TwoSum (tf_exl3_matmul_row) full-resident",
+    "4-SG split-K (0c64ab2e6) full-resident and TF_INK_EXL3_CACHE_MB=2048",
+    "8-SG split-K (7940e288c) full-resident, TF_INK_FAST_PROFILE=0, TF_INK_EXL3_CACHE_MB=2048, and TF_INK_EXL3_CACHE_MB=4096"
+  ],
+  "prompt_ids": [9419],
+  "generated_ids": [
+    198, 28, 68014, 145039, 150299, 12, 1737, 145037,
+    68014, 149859, 196987, 196973, 220, 9419, 150058, 10,
+    69981, 33, 20, 11, 196992, 2, 85738, 69032,
+    26, 199792, 42, 198305, 148321, 198766, 46, 147463,
+    12, 69981, 33, 20, 190793, 220, 9419, 196989,
+    52, 10, 69981, 33, 19, 60, 199792, 42,
+    150214, 70849, 220, 49723, 85085, 220, 9419, 151239,
+    196989, 52, 10, 69981, 33, 21, 60, 68014
+  ]
+}

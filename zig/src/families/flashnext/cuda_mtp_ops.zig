@@ -380,7 +380,15 @@ pub fn Ops(comptime Tri: type) type {
         /// The log's first pending row | its pending rows << 16 on the device (fn_late's ctl), in stream order.
         fn lateCtl(o: Self, d: *const Draft) !void {
             const st = o.stream();
-            try st.d.check(st.d.api.cuMemsetD32Async(d.log.?.ptr, d.log_first | d.pending << 16, 1, st.handle), "cuMemsetD32Async");
+            // macuda experiment: the word rides as a small host-to-device copy (in the pushbuffer, in launch order)
+            const S = struct {
+                var ring: [1024]u32 = undefined;
+                var at: usize = 0;
+            };
+            const slot = &S.ring[S.at % S.ring.len];
+            S.at +%= 1;
+            slot.* = @intCast(d.log_first | d.pending << 16);
+            try st.d.check(st.d.api.cuMemcpyHtoDAsync_v2(d.log.?.ptr, @ptrCast(slot), 4, st.handle), "cuMemcpyHtoDAsync");
         }
 
         /// The pending rows applied to the DeltaNet states in place: they stand at seq.fed as without a log.

@@ -41,7 +41,7 @@ __device__ __forceinline__ void load_stage(Stage<M>& st, const uint4* blk, int g
   const uint4* b = blk + (size_t)(g >> 1) * (M * PAIR4);
 #pragma unroll
   for (int m = 0; m < M; ++m) {
-    st.w[m] = ld_nc(b + m * PAIR4 + odd * 32 + lane);
+    st.w[m] = tf_common::ld_nc_w(b + m * PAIR4 + odd * 32 + lane);
     st.s[m] = ld_nc32(reinterpret_cast<const uint32_t*>(b + m * PAIR4 + 64 + odd) + t);
   }
   const uint2 zero = make_uint2(0u, 0u);
@@ -217,7 +217,7 @@ __device__ __forceinline__ void prompt_tiles(const __nv_bfloat16* __restrict__ X
     uint4* ws = xs + P::XU;
     for (int q = tid; q < cbs * P::WB; q += P::THREADS) {
       const int j = q / P::WB, o = q - j * P::WB;
-      cp16(ws + q, wsrc + (size_t)j * CB + M * BASE4 + (size_t)(g0 / 2) * P::WB + o);
+      tf_common::cp16_w(ws + q, wsrc + (size_t)j * CB + M * BASE4 + (size_t)(g0 / 2) * P::WB + o);
     }
   };
   constexpr int TA = NT > 0 ? NT : 1;  // array extent

@@ -136,6 +136,7 @@ fn projection(q: std.json.ObjectMap, name: []const u8, algo: []const u8, group: 
 }
 
 fn modeloptMismatch(text: std.json.ObjectMap, quant: std.json.ObjectMap) ?[]const u8 {
+    if (holds(quant.get("quant_method") orelse return "quantization_config.quant_method", .{ .word = "fp8" })) return geometry(text);
     if (!holds(quant.get("quant_method") orelse return "quantization_config.quant_method", .{ .word = "modelopt" })) return "quantization_config.quant_method";
     if (!holds(quant.get("quant_algo") orelse return "quantization_config.quant_algo", .{ .word = "MIXED_PRECISION" })) return "quantization_config.quant_algo";
     if (given(quant, "kv_cache_quant_algo") != null) return "quantization_config.kv_cache_quant_algo";
@@ -238,7 +239,7 @@ pub fn read(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Checked {
     var field = switch (selected) {
         .tfq3 => tfq3Mismatch(text, quant),
         .affine => mismatch(text, quant),
-        .modelopt => if (object(root, "quantization_config")) |q| modeloptMismatch(text, q) else "quantization",
+        .modelopt => if (object(root, "quantization_config")) |q| modeloptMismatch(text, q) else geometry(text),
     };
     if (field == null) if (given(root, "tie_word_embeddings")) |v| if (!holds(v, .{ .flag = false })) {
         field = "tie_word_embeddings";

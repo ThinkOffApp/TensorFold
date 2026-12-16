@@ -9,6 +9,7 @@ const Glue = @import("cuda_glue.zig").Glue;
 const images = @import("cuda_images.zig");
 pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, captured: ?[]const u8, o: F.Options) !F.Loaded {
     try @import("env_validate.zig").startup();
+    @import("cuda_heads.zig").kv8 = o.kv8;
     if (o.vision) |v| try @import("qwen_vision").media.checkLimits(v);
     // --vision on a checkpoint without a tower refuses by name (core's gate) before a stream or a weight loads
     if (o.vision != null) _ = try @import("engine_api").visionGate(true, try @import("qwen_vision").Settings.read(gpa, io, dir) != null);
@@ -51,7 +52,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     own.parts.on = try @import("sys").environment.read(bool, "TF_FLASHNEXT_LANE_PARTS", true);
     own.stream = try cuda.Stream.init(driver, true);
     errdefer own.stream.deinit();
-    own.glue = try Glue.load(driver);
+    own.glue = try Glue.loadWith(driver, o.kv8);
     errdefer own.glue.deinit();
     // a captured set replaces our glue, for comparison, when it holds every entry point this engine launches
     if (captured) |kernels| own.set = try F.comparison(gpa, io, driver, ctx, kernels, o.drafts);
@@ -138,7 +139,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     // the weights are in: the n-gram table into the page cache behind them, so the first prompt finds its rows in RAM
     own.engine.ngram.warm();
     var facts = own.facts();
-    if (own.head != null) facts.draft_kv = .{ .bytes = 2 * @import("cuda_seq_bytes.zig").kvBytes(window, .full), .dtype = .bf16, .scope = .stream_limit };
+    if (own.head != null) facts.draft_kv = .{ .bytes = 2 * @import("cuda_seq_bytes.zig").kvBytes(window, .full), .dtype = if (o.kv8) .fp8 else .bf16, .scope = .stream_limit };
     return .{
         .layout = own.kv.layout,
         .vision = own.vision,

@@ -18,7 +18,11 @@ const head_heads: Heads = .full;
 pub const ladder = .{ .tokens = 8192, .most = 4 };
 
 /// A state's shape for its disk image (cuda_disk.zig, one rank, the whole layer): layer counts and bytes a row.
-pub const shape = .{ .linear = wt.linear_n, .attn = wt.attn_n, .conv = sizes.convBytes(.full), .state = sizes.stateBytes(.full), .kv_row = Heads.full.kvRow(), .index_row = index_row, .ratio = wt.index_ratio, .tail = tail_bytes };
+pub const shape = .{ .linear = wt.linear_n, .attn = wt.attn_n, .conv = sizes.convBytes(.full), .state = sizes.stateBytes(.full), .index_row = index_row, .ratio = wt.index_ratio, .tail = tail_bytes };
+
+pub fn kvRow() usize {
+    return Heads.full.kvRow();
+}
 
 /// One attention cache's first `at` key, value and indexer-key rows at heads `h`, and the pooled blocks they complete.
 fn attnBytes(at: usize, h: Heads) usize {

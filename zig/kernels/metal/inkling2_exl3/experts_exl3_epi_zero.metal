@@ -26,6 +26,7 @@ inline void exl3_epi_zero_rot_in(const thread ushort (&act_bf)[4], const device 
   if (pair >= a.pairs) return;
   const uint base = tg.x * 128u;
   const uint expert = ids[pair];
+  if (expert == 0xffffffffu) return;
   const device TfExl3Expert* dg = desc_g + expert;
   const device TfExl3Expert* du = desc_u + expert;
   const device TfExl3Expert* dd = desc_d + expert;

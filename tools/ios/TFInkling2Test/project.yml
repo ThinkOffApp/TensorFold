@@ -1,0 +1,34 @@
+# xcodegen spec for the standalone Inkling 2 Mini test app (generate with: xcodegen generate).
+# The engine is zig-out/ios/libtfinkling2.a from `zig build inkling2-app-lib -Dinkling2-ios-zig-lib=DIR`
+# (see tools/ios/build_inkling2_app.sh).
+name: TFInkling2Test
+options:
+  bundleIdPrefix: com.thinkoff
+  deploymentTarget:
+    iOS: "17.0"
+settings:
+  base:
+    DEVELOPMENT_TEAM: 6XS3LF6MYQ
+targets:
+  TFInkling2Test:
+    type: application
+    platform: iOS
+    sources:
+      - TFInkling2Test
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.thinkoff.tfinkling2test
+        PRODUCT_NAME: TFInkling2Test
+        INFOPLIST_FILE: TFInkling2Test/Info.plist
+        CODE_SIGN_ENTITLEMENTS: TFInkling2Test/TFInkling2Test.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: TFInkling2Test/TFInkling2Test-Bridging-Header.h
+        HEADER_SEARCH_PATHS: $(SRCROOT)/../../../zig-out/ios
+        LIBRARY_SEARCH_PATHS: $(SRCROOT)/../../../zig-out/ios
+        OTHER_LDFLAGS: -ltfinkling2
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.0"
+        ENABLE_BITCODE: NO
+        DEAD_CODE_STRIPPING: YES
+    dependencies:
+      - sdk: Metal.framework
+      - sdk: Foundation.framework
