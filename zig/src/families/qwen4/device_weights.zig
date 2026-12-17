@@ -26,6 +26,9 @@ pub fn Placed(comptime B: type) type {
             scales: B.Buffer,
             biases: B.Buffer,
             params: wo.Params,
+            w_offset: usize = 0,
+            s_offset: usize = 0,
+            b_offset: usize = 0,
         };
         /// One layer's NVFP4 experts for one projection in a single strided pool (expert e at e * stride), with
         /// every expert's global scale in `globals`; the indexed expert kernels read it through `slot_map`.

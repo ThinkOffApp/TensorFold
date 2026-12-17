@@ -329,7 +329,7 @@ pub fn Kernels(comptime metal: type) type {
             e.setBuffer(slot_map.buffer, slot_map.offset, 8);
             e.setBuffer(act.buffer, act.offset, 9);
             e.setBytes(std.mem.asBytes(&args), 10);
-            e.dispatchGroups(metal.Size.of(@intCast(@divTrunc(args.n + 63, 64)), @intCast(args.n_tiles), 1), metal.Size.of(256, 1, 1));
+            e.dispatchGroups(metal.Size.of(@intCast(args.n_tiles), @intCast(@divTrunc(args.n + 63, 64)), 1), metal.Size.of(256, 1, 1));
             e.barrier();
         }
 
@@ -357,7 +357,7 @@ pub fn Kernels(comptime metal: type) type {
             e.setBuffer(slot_map.buffer, slot_map.offset, 5);
             e.setBuffer(ys.buffer, ys.offset, 6);
             e.setBytes(std.mem.asBytes(&args), 7);
-            e.dispatchGroups(metal.Size.of(@intCast(@divTrunc(args.n + 63, 64)), @intCast(args.n_tiles), 1), metal.Size.of(256, 1, 1));
+            e.dispatchGroups(metal.Size.of(@intCast(args.n_tiles), @intCast(@divTrunc(args.n + 63, 64)), 1), metal.Size.of(256, 1, 1));
             e.barrier();
         }
 

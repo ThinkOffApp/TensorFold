@@ -10,6 +10,9 @@ const G = F.metal_gpu.Gpu(M);
 const B = G.Storage;
 const E = F.engine.Engine(G);
 const Draft = F.mtp_gpu.Draft(G);
+const Mini = @import("qwen4").minicpm5_app;
+const MiniEngine = Mini.engine.Engine(M);
+const SmallDense = @import("small_dense");
 
 // On iOS this library is compiled against a std with the Zig 0.17 iOS Io.Threaded fix (zig/build/qwen4_app.zig).
 
@@ -75,11 +78,11 @@ fn now() f64 {
     return @as(f64, @floatFromInt(t.sec)) + @as(f64, @floatFromInt(t.nsec)) * 1e-9;
 }
 
-fn argmax(logits: []const u16) u32 {
+fn argmax(logits: anytype) u32 {
     var best: usize = 0;
     var bv: f32 = -std.math.inf(f32);
     for (logits, 0..) |h, i| {
-        const v: f32 = @bitCast(@as(u32, h) << 16);
+        const v: f32 = if (@TypeOf(h) == u16) @bitCast(@as(u32, h) << 16) else h;
         if (v > bv) {
             bv = v;
             best = i;
@@ -97,6 +100,7 @@ fn roomOn(device: M.Device) u64 {
 }
 
 fn run(dir: []const u8, prompt: []const u32, out: []u32, context: usize, stats: *Stats) !void {
+    if (try Mini.matches(std.heap.c_allocator, dir)) return Mini.greedy(M, dir, prompt, out, context, stats);
     const a = split.allocator;
     var threaded: std.Io.Threaded = .init_single_threaded;
     const io = threaded.io();
@@ -107,6 +111,46 @@ fn run(dir: []const u8, prompt: []const u32, out: []u32, context: usize, stats: 
     defer device.deinit();
     const queue = try device.queue();
     defer queue.deinit();
+    if (SmallDense.isDenseModel(a, io, dir)) {
+        const d = try SmallDense.MetalDense.open(a, io, device, queue, dir, context);
+        defer d.deinit();
+        stats.load_seconds = now() - t0;
+        const t1 = now();
+        var at: usize = 0;
+        var logits: []const u16 = &.{};
+        while (at < prompt.len) {
+            const end = @min(prompt.len, at + SmallDense.CHUNK);
+            logits = try d.forward(prompt[at..end], end == prompt.len);
+            at = end;
+        }
+        const vocab = d.cfg.vocab;
+        var token = argmax(logits[0..vocab]);
+        stats.prefill_seconds = now() - t1;
+        const t2 = now();
+        var forced: []u32 = &.{};
+        if (std.c.getenv("TF_QWEN4_FORCED_IDS")) |path| {
+            const f = std.c.fopen(path, "rb") orelse return error.Qwen4ForcedIds;
+            defer _ = std.c.fclose(f);
+            forced = try a.alloc(u32, out.len);
+            forced = forced[0..std.c.fread(@ptrCast(forced.ptr), 4, forced.len, f)];
+        }
+        const dump: ?*std.c.FILE = if (std.c.getenv("TF_QWEN4_LOGITS_OUT")) |path| std.c.fopen(path, "wb") orelse return error.Qwen4LogitsOut else null;
+        defer if (dump) |f| {
+            _ = std.c.fclose(f);
+        };
+        for (out, 0..) |*o, i| {
+            o.* = token;
+            stats.generated = @intCast(i + 1);
+            if (dump) |f| if (std.c.fwrite(@ptrCast(logits.ptr), 2, vocab, f) != vocab) return error.Qwen4LogitsOut;
+            if (i + 1 == out.len) break;
+            if (i < forced.len) token = forced[i];
+            logits = try d.forward(&.{token}, true);
+            token = argmax(logits[0..vocab]);
+        }
+        stats.decode_seconds = now() - t2;
+        if (out.len > 1 and stats.decode_seconds > 0) stats.decode_tokens_per_second = @as(f64, @floatFromInt(out.len - 1)) / stats.decode_seconds;
+        return;
+    }
     var commands = M.CommandSession.init(a, queue);
     defer commands.deinit() catch {};
     var b: B = .{ .device = device, .queue = queue, .commands = &commands };
@@ -195,6 +239,7 @@ pub const Piece = *const fn (user: ?*anyopaque, bytes: [*]const u8, len: usize) 
 const Message = struct { role: []const u8, content: []u8 };
 
 pub const Session = struct {
+    mini: ?MiniEngine = null,
     a: std.mem.Allocator,
     threaded: std.Io.Threaded,
     device: M.Device,
@@ -203,6 +248,7 @@ pub const Session = struct {
     b: B,
     e: *E,
     slot: *E.Slot,
+    dense: ?*SmallDense.MetalDense = null,
     tok: tokenizer.Tokenizer,
     compiled: template.Compiled,
     /// tokenizer_config.json's *_token strings (template globals, as the server passes them) and its JSON arena.
@@ -323,9 +369,15 @@ fn openSession(dir: []const u8, context: usize, stats: *Stats) !*Session {
     const bound = try tokenizer.eos.vocabulary(model_config, vocab_n);
     var eos: std.ArrayList(u32) = .empty;
     try eos.appendSlice(ja, try tokenizer.eos.resolve(ja, model_config, generation, bound));
-    s.im_end = s.tok.specialTokenId("<|im_end|>") orelse return error.NoImEnd;
+    s.im_end = s.tok.specialTokenId("<|im_end|>") orelse (if (eos.items.len > 0) eos.items[0] else return error.NoImEnd);
     try tokenizer.eos.appendId(ja, &eos, s.im_end, bound);
     s.eos = eos.items;
+
+    if (Mini.isConfig(model_config)) {
+        s.mini = try Mini.open(M, a, dir, context);
+        stats.load_seconds = now() - t0;
+        return s;
+    }
 
     const pool = M.objc.Pool.push();
     defer pool.pop();
@@ -336,9 +388,15 @@ fn openSession(dir: []const u8, context: usize, stats: *Stats) !*Session {
     s.commands = M.CommandSession.init(a, s.queue);
     errdefer s.commands.deinit() catch {};
     s.b = .{ .device = s.device, .queue = s.queue, .commands = &s.commands };
+    if (SmallDense.isDenseModel(a, io, dir)) {
+        s.dense = try SmallDense.MetalDense.open(a, io, s.device, s.queue, dir, context);
+        stats.load_seconds = now() - t0;
+        return s;
+    }
     var p: F.Problem = .{};
     const budget = roomOn(s.device);
-    s.e = E.open(a, io, dir, &s.b, .{ .capacity = context, .window = 16, .streams = 1, .budget = budget, .lean = true }, &p, Loader{}) catch |err| {
+    const mtp_lean_rows: usize = if (F.mtp_gpu.on() and F.mtp_gpu.depthFromEnv() > 1) F.mtp_gpu.depthFromEnv() + 1 else 1;
+    s.e = E.open(a, io, dir, &s.b, .{ .capacity = context, .window = 16, .streams = 1, .budget = budget, .lean = true, .lean_rows = mtp_lean_rows }, &p, Loader{}) catch |err| {
         if (p.name().len > 0) std.log.err("qwen4 open refused {s}", .{p.name()});
         return err;
     };
@@ -373,6 +431,8 @@ fn clearConversation(s: *Session) void {
 }
 
 fn clearVision(s: *Session) void {
+    if (s.mini != null) return;
+    if (s.dense != null) return;
     s.slot.state.vision = null;
     if (s.vis_rows) |b| {
         s.b.drain() catch {};
@@ -386,6 +446,14 @@ fn clearVision(s: *Session) void {
 }
 
 fn resetStream(s: *Session) !void {
+    if (s.mini) |*m| {
+        m.reset();
+        return;
+    }
+    if (s.dense) |d| {
+        d.reset();
+        return;
+    }
     clearVision(s);
     if (s.mtp) |m| m.restart();
     if (s.draft) |d| d.restart();
@@ -443,13 +511,13 @@ fn bf16(h: u16) f32 {
 }
 
 /// Temperature, top-k 20 and top-p 0.95 (generation_config.json's), or argmax when `temperature` <= 0.
-fn sample(s: *Session, logits: []const u16, temperature: f32) u32 {
+pub fn sample(s: *Session, logits: anytype, temperature: f32) u32 {
     if (!(temperature > 0)) return argmax(logits);
     const k = 20;
     var ids: [k]u32 = undefined;
     var vals: [k]f32 = @splat(-std.math.inf(f32));
     for (logits, 0..) |h, i| {
-        const v = bf16(h);
+        const v: f32 = if (@TypeOf(h) == u16) bf16(h) else h;
         if (!(v > vals[k - 1])) continue;
         var j: usize = k - 1;
         while (j > 0 and vals[j - 1] < v) : (j -= 1) {
@@ -707,8 +775,113 @@ const ImageInput = struct {
     grid_w: u32,
 };
 
+fn denseChatTurn(s: *Session, d: *SmallDense.MetalDense, role: []const u8, text: []const u8, max_new: usize, temperature: f32, piece: ?Piece, user: ?*anyopaque, stats: *Stats) !void {
+    const a = s.a;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ta = arena.allocator();
+    const pool = M.objc.Pool.push();
+    defer pool.pop();
+    try s.history.append(a, .{ .role = role, .content = try a.dupe(u8, text) });
+    var committed = false;
+    defer if (!committed) {
+        const m = s.history.pop().?;
+        a.free(m.content);
+    };
+    const rendered = try render(s, ta);
+    var ids: std.ArrayList(u32) = .empty;
+    const incremental = s.said.items.len > 0 and std.mem.startsWith(u8, rendered.s, s.said.items) and std.mem.endsWith(u8, s.said.items, "<|im_end|>");
+    s.open = null;
+    if (incremental) {
+        try ids.appendSlice(ta, s.pending.items);
+        try ids.appendSlice(ta, try encodeFrom(s, ta, rendered, s.said.items.len));
+    } else {
+        d.reset();
+        try ids.appendSlice(ta, try encodeFrom(s, ta, rendered, 0));
+    }
+    if (d.pos + ids.items.len + max_new + 1 > d.max_ctx) return error.ContextFull;
+    s.last_prompt.clearRetainingCapacity();
+    try s.last_prompt.appendSlice(a, ids.items);
+    s.last_ids.clearRetainingCapacity();
+    s.said.clearRetainingCapacity();
+    s.pending.clearRetainingCapacity();
+    stats.prompt_tokens = @intCast(ids.items.len);
+
+    const t1 = now();
+    var at: usize = 0;
+    var logits: []const u16 = &.{};
+    while (at < ids.items.len) {
+        const end = @min(ids.items.len, at + SmallDense.CHUNK);
+        logits = d.forward(ids.items[at..end], end == ids.items.len) catch |err| {
+            d.reset();
+            return err;
+        };
+        at = end;
+    }
+    stats.prefill_seconds = now() - t1;
+    if (stats.prefill_seconds > 0) stats.prefill_tokens_per_second = @as(f64, @floatFromInt(ids.items.len)) / stats.prefill_seconds;
+
+    const vocab = d.cfg.vocab;
+    const t2 = now();
+    var bytes: std.ArrayList(u8) = .empty;
+    var sent: usize = 0;
+    var stopped_by_eos = false;
+    var fed_decode: usize = 0;
+    while (true) {
+        const token = sample(s, logits[0..vocab], temperature);
+        try s.last_ids.append(a, token);
+        if (std.mem.indexOfScalar(u32, s.eos, token) != null or d.cfg.isEos(token)) {
+            stopped_by_eos = true;
+            break;
+        }
+        const raw = s.tok.tokenBytes(ta, token) catch null;
+        if (raw) |r| try bytes.appendSlice(ta, r) else {
+            const all = try s.tok.decode(ta, s.last_ids.items, false);
+            bytes.clearRetainingCapacity();
+            try bytes.appendSlice(ta, all);
+        }
+        stats.generated = @intCast(s.last_ids.items.len);
+        const ready = completeUtf8(bytes.items);
+        var stop = false;
+        if (ready > sent) {
+            if (piece) |f| stop = f(user, bytes.items[sent..ready].ptr, ready - sent) != 0;
+            sent = ready;
+        }
+        if (stop or s.last_ids.items.len >= max_new) break;
+        logits = d.forward(&.{token}, true) catch |err| {
+            d.reset();
+            return err;
+        };
+        fed_decode += 1;
+    }
+    stats.decode_seconds = now() - t2;
+    if (fed_decode > 0 and stats.decode_seconds > 0) stats.decode_tokens_per_second = @as(f64, @floatFromInt(fed_decode)) / stats.decode_seconds;
+    if (sent < bytes.items.len) if (piece) |f| {
+        _ = f(user, bytes.items[sent..].ptr, bytes.items.len - sent);
+    };
+    const reply_ids = if (stopped_by_eos) s.last_ids.items[0 .. s.last_ids.items.len - 1] else s.last_ids.items;
+    const content = try s.tok.decode(a, reply_ids, false);
+    errdefer a.free(content);
+    try s.history.append(a, .{ .role = "assistant", .content = content });
+    committed = true;
+    if (!stopped_by_eos and reply_ids.len > 0) try s.pending.append(a, reply_ids[reply_ids.len - 1]);
+    try s.pending.append(a, s.im_end);
+    try s.said.appendSlice(a, rendered.s);
+    try s.said.appendSlice(a, content);
+    try s.said.appendSlice(a, "<|im_end|>");
+    stats.context_tokens = @intCast(d.pos + s.pending.items.len);
+}
+
 /// One turn on a message of `role` ("user", or "tool" for the result of the call the last reply asked for).
 fn chatTurn(s: *Session, role: []const u8, text: []const u8, image: ?ImageInput, max_new: usize, temperature: f32, piece: ?Piece, user: ?*anyopaque, stats: *Stats) !void {
+    if (s.mini != null) {
+        if (image != null) return error.MiniCPM5VisionUnsupported;
+        return Mini.chat(@This(), s, role, text, max_new, temperature, piece, user, stats);
+    }
+    if (s.dense) |d| {
+        if (image != null) return error.UnsupportedMultimodal;
+        return denseChatTurn(s, d, role, text, max_new, temperature, piece, user, stats);
+    }
     const a = s.a;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -813,11 +986,13 @@ fn chatTurn(s: *Session, role: []const u8, text: []const u8, image: ?ImageInput,
     s.said.clearRetainingCapacity();
     s.pending.clearRetainingCapacity();
     stats.prompt_tokens = @intCast(ids.items.len);
+    var mem = F.mem_report.Steps.start();
     const t1 = now();
     prefill(s, ids.items) catch |err| {
         resetStream(s) catch {};
         return err;
     };
+    mem.mark("turn_prefill");
     const vocab = s.e.c.vocab;
     var logits: [*]const u16 = @ptrCast(@alignCast(s.slot.last.contents()));
     stats.prefill_seconds = now() - t1;
@@ -828,13 +1003,16 @@ fn chatTurn(s: *Session, role: []const u8, text: []const u8, image: ?ImageInput,
     var stopped_by_eos = false;
     var p: F.Problem = .{};
     var fed_decode: usize = 0;
-    // TF_QWEN4_MTP: the two tokens the last forward read, the second one drafted, while that second row is neither
-    // kept nor dropped. The recurrent frames are banked for the reply (state.zig), so either costs no copy.
-    var pair: ?[2]u32 = null;
-    // Rows of that pair the stream has kept already (TF_QWEN4_MTP_CHECK reads the pair as two forwards, else 0).
+    // TF_QWEN4_MTP: the tokens the last forward read (token + 1..depth drafted tokens) while unverified rows are
+    // neither kept nor dropped.
+    var draft_tokens: [F.mtp_gpu.max_depth + 1]u32 = @splat(0);
+    var draft_len: usize = 0;
+    var draft_idx: usize = 0;
+    // Rows of that pass the stream has kept already (TF_QWEN4_MTP_CHECK reads the pair as two forwards, else 0).
     var pair_kept: usize = 0;
-    // The head's probability for that pair's drafted token.
+    // The head's probability for the first drafted token.
     var pair_p: f32 = 0;
+    const chain_min_p = F.mtp_gpu.chainMinPFromEnv();
     if (s.draft != null) s.slot.state.bank() catch |err| {
         resetStream(s) catch {};
         return err;
@@ -887,57 +1065,77 @@ fn chatTurn(s: *Session, role: []const u8, text: []const u8, image: ?ImageInput,
         }
         if (stop or s.last_ids.items.len >= max_new) break;
         if (s.draft) |d| {
-            if (pair) |read| {
-                pair = null;
-                const kept: usize = if (read[1] == token) 2 else 1;
+            if (draft_len > 0) {
+                if (draft_idx + 1 < draft_len and draft_tokens[draft_idx + 1] == token) {
+                    draft_idx += 1;
+                    if (draft_idx == 1) s.gate.land(pair_p);
+                    stats.accepted += 1;
+                    fed_decode += 1;
+                    logits = if (draft_idx + 1 < draft_len)
+                        @ptrCast(@alignCast(d.first.contents() + draft_idx * vocab * 2))
+                    else
+                        @ptrCast(@alignCast(s.slot.last.contents()));
+                    continue;
+                }
+                const kept: usize = draft_idx + 1;
+                draft_len = 0;
+                draft_idx = 0;
                 s.e.keep(s.slot, kept - pair_kept) catch |err| {
                     resetStream(s) catch {};
                     return err;
                 };
-                try d.took(read[0..kept]);
-                if (kept == 2) {
-                    // The second row read this very token: its logits are the next token's, no forward needed.
-                    logits = @ptrCast(@alignCast(s.slot.last.contents()));
-                    s.gate.land(pair_p);
-                    stats.accepted += 1;
-                    fed_decode += 1;
-                    continue;
-                }
+                try d.took(draft_tokens[0..kept]);
             }
-            // No draft behind the reply's last token: its second row could only be dropped.
+            // No draft behind the reply's last token: its extra rows could only be dropped.
             const t_head = now();
-            const guessed: ?F.mtp_gpu.Guess = if (s.last_ids.items.len + 1 >= max_new or !s.gate.ask()) null else d.guess(token) catch |err| {
-                resetStream(s) catch {};
-                return err;
-            };
-            // A guess that is not likely enough to land for what its row costs is not drafted (mtp_gate.zig).
-            var guess: ?u32 = null;
-            if (guessed) |g| {
-                // the drafted row's experts are read ahead by the chance that the row is kept
-                if (s.e.weights.expert_cache) |ec| ec.second_chance = @intFromFloat(@round(s.gate.chance(g.p) * 100));
-                pair_p = g.p;
-                if (s.gate.draft(g.p)) guess = g.token;
+            const room_left = if (s.last_ids.items.len + 1 < max_new) max_new - 1 - s.last_ids.items.len else 0;
+            var chain: [F.mtp_gpu.max_depth]F.mtp_gpu.Guess = undefined;
+            var n_draft: usize = 0;
+            var guessed_any = false;
+            if (room_left > 0 and (d.depth > 1 or s.gate.ask())) {
+                if (d.depth > 1) {
+                    n_draft = d.guessChain(token, @min(d.depth, room_left), chain_min_p, &chain) catch |err| {
+                        resetStream(s) catch {};
+                        return err;
+                    };
+                    guessed_any = n_draft > 0;
+                    if (n_draft > 0) pair_p = chain[0].p;
+                } else if (d.guess(token) catch |err| {
+                    resetStream(s) catch {};
+                    return err;
+                }) |g| {
+                    guessed_any = true;
+                    if (s.e.weights.expert_cache) |ec| ec.second_chance = @intFromFloat(@round(s.gate.chance(g.p) * 100));
+                    pair_p = g.p;
+                    if (s.gate.draft(g.p)) {
+                        chain[0] = g;
+                        n_draft = 1;
+                    }
+                }
             }
             const t_pass = now();
             s.e.streams_tap.?.rows = 0;
-            if (guess) |g| {
-                s.e.forward(&.{.{ .state = &s.slot.state, .tokens = &.{ token, g } }}, Draft.First{ .to = d.first, .len = vocab * 2 }, &p) catch |err| {
+            if (n_draft > 0) {
+                draft_tokens[0] = token;
+                for (0..n_draft) |k| draft_tokens[1 + k] = chain[k].token;
+                const total_rows = 1 + n_draft;
+                s.e.forward(&.{.{ .state = &s.slot.state, .tokens = draft_tokens[0..total_rows] }}, Draft.First{ .to = d.first, .len = vocab * 2 }, &p) catch |err| {
                     resetStream(s) catch {};
                     return err;
                 };
                 try s.b.drain();
                 pair_kept = 0;
-                if (s.draft_check) |*n| {
+                if (n_draft == 1) if (s.draft_check) |*n| {
                     pair_kept = 1;
-                    checkPair(s, d, ta, .{ token, g }, n, &p) catch |err| {
+                    checkPair(s, d, ta, .{ token, chain[0].token }, n, &p) catch |err| {
                         resetStream(s) catch {};
                         return err;
                     };
-                }
-                // the first row's logits decide the token after `token`; the second row waits for that token
+                };
                 logits = @ptrCast(@alignCast(d.first.contents()));
-                pair = .{ token, g };
-                stats.drafted += 1;
+                draft_len = total_rows;
+                draft_idx = 0;
+                stats.drafted += @intCast(n_draft);
             } else {
                 s.e.forward(&.{.{ .state = &s.slot.state, .tokens = &.{token} }}, E.NoDraw{}, &p) catch |err| {
                     resetStream(s) catch {};
@@ -952,8 +1150,8 @@ fn chatTurn(s: *Session, role: []const u8, text: []const u8, image: ?ImageInput,
                 logits = @ptrCast(@alignCast(s.slot.last.contents()));
             }
             const t_end = now();
-            s.gate.passed(guess != null, if (guessed != null) t_pass - t_head else null, t_end - t_pass);
-            if (tally.on) tally.pass(guess != null, guessed != null, t_pass - t_head, t_end - t_pass);
+            s.gate.passed(n_draft > 0, if (guessed_any) t_pass - t_head else null, t_end - t_pass);
+            if (tally.on) tally.pass(n_draft > 0, guessed_any, t_pass - t_head, t_end - t_pass);
             stats.passes += 1;
             fed_decode += 1;
             continue;
@@ -978,14 +1176,14 @@ fn chatTurn(s: *Session, role: []const u8, text: []const u8, image: ?ImageInput,
         fed_decode += 1;
     }
     if (s.draft) |d| {
-        // A reply that ended on the first row's token: the drafted row is dropped, and the stream is where a
-        // forward a token leaves it. Then the current frame goes back where every other path reads it.
-        if (pair) |read| {
-            s.e.keep(s.slot, 1 - pair_kept) catch |err| {
+        // A reply that ended mid-chain: keep the verified prefix and drop unverified drafted rows.
+        if (draft_len > 0) {
+            const kept: usize = draft_idx + 1;
+            s.e.keep(s.slot, kept - pair_kept) catch |err| {
                 resetStream(s) catch {};
                 return err;
             };
-            try d.took(read[0..1]);
+            try d.took(draft_tokens[0..kept]);
         }
         s.slot.state.settle() catch |err| {
             resetStream(s) catch {};
@@ -995,6 +1193,8 @@ fn chatTurn(s: *Session, role: []const u8, text: []const u8, image: ?ImageInput,
     }
     stats.decode_seconds = now() - t2;
     if (fed_decode > 0 and stats.decode_seconds > 0) stats.decode_tokens_per_second = @as(f64, @floatFromInt(fed_decode)) / stats.decode_seconds;
+    mem.mark("turn_decode");
+    mem.total("footprint_after_turn");
     if (s.mtp) |m| m.report();
     if (tally.on) tally.print(s, fed_decode, stats);
     if (s.draft_check) |n| std.debug.print("\nQWEN4_MTP_CHECK pairs={d} first_row_identical={d} second_row_identical={d}\n", .{ n[0], n[1], n[2] });
@@ -1020,6 +1220,8 @@ fn chatTurn(s: *Session, role: []const u8, text: []const u8, image: ?ImageInput,
 /// message. The next turn then prefills only that message and what follows it. Nothing to do when the template does
 /// not render a stand-in message as expected.
 fn primeStream(s: *Session, stats: *Stats) !void {
+    if (s.mini != null) return;
+    if (s.dense != null) return;
     if (s.open != null) return;
     const a = s.a;
     var arena = std.heap.ArenaAllocator.init(a);
@@ -1123,6 +1325,10 @@ pub export fn tf_qwen4_chat_image(
     stats: *Stats,
 ) c_int {
     stats.* = .{};
+    if (s.mini != null) {
+        setError(stats, error.MiniCPM5VisionUnsupported);
+        return 1;
+    }
     const n_vis: usize = (@as(usize, grid_h) / 2) * (@as(usize, grid_w) / 2);
     const img: ImageInput = .{
         .rows_bf16 = image_rows_bf16[0 .. n_vis * s.e.c.hidden],
@@ -1171,21 +1377,30 @@ pub export fn tf_qwen4_close(s: *Session) void {
     s.pending.deinit(s.a);
     s.last_prompt.deinit(s.a);
     s.last_ids.deinit(s.a);
-    s.e.release(s.slot) catch {};
-    if (s.mtp) |m| {
-        m.summary();
-        m.close();
+    if (s.mini) |*m| {
+        m.deinit();
+    } else if (s.dense) |d| {
+        d.deinit();
+    } else {
+        s.e.release(s.slot) catch {};
+        if (s.mtp) |m| {
+            m.summary();
+            m.close();
+        }
+        if (s.draft) |d| {
+            if (decodeLog()) calibration(s);
+            // nothing queued may still read the head's buffers
+            s.b.drain() catch {};
+            d.close();
+        }
+        s.e.close() catch {};
     }
-    if (s.draft) |d| {
-        if (decodeLog()) calibration(s);
-        // nothing queued may still read the head's buffers
-        s.b.drain() catch {};
-        d.close();
+    // Mini owns its Metal device/queue and returns before the Qwen command context is initialized.
+    if (s.mini == null) {
+        s.commands.deinit() catch {};
+        s.queue.deinit();
+        s.device.deinit();
     }
-    s.e.close() catch {};
-    s.commands.deinit() catch {};
-    s.queue.deinit();
-    s.device.deinit();
     s.compiled.deinit();
     s.tok.deinit();
     s.arena.deinit();

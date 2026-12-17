@@ -104,6 +104,102 @@ pub fn minFromEnv() u32 {
     return @min(std.fmt.parseInt(u32, std.mem.span(raw), 10) catch 20, 100);
 }
 
+/// TF_QWEN4_EXPERT_FORECAST_HIST (default 1; 0 turns it off, for A/B): correct next-layer router logits using a
+/// per-(layer, expert) rolling residual bias (actual_logit - predicted_logit over recent decode tokens) before
+/// picking the top-K experts to read ahead.
+pub fn histFromEnv() bool {
+    const raw = std.c.getenv("TF_QWEN4_EXPERT_FORECAST_HIST") orelse return true;
+    return !std.mem.eql(u8, std.mem.span(raw), "0");
+}
+
+/// TF_QWEN4_EXPERT_FORECAST_HIT_CAP (experiment, default 0: off): adaptive off-switch. When > 0 and the rolling
+/// decode cache hit rate reaches this percentage, speculative read-ahead (and the GPU's speculative next-layer router
+/// pass) pauses; it resumes if the rolling hit rate drops 4 points below the cap.
+pub fn hitCapFromEnv() u32 {
+    const raw = std.c.getenv("TF_QWEN4_EXPERT_FORECAST_HIT_CAP") orelse return 0;
+    return @min(std.fmt.parseInt(u32, std.mem.span(raw), 10) catch 0, 100);
+}
+
+/// Per-(layer, expert) residual bias tracker for history-corrected router scores.
+/// Tracks `bias[layer][e] ≈ E[actual_logit[layer][e] - early_pred_logit[layer][e]]` with an exact warm-up mean for
+/// the first 16 decode tokens and a 1/16 EMA thereafter. Only affects which experts are read ahead.
+pub const History = struct {
+    layers: usize,
+    experts: usize,
+    bias: []f32,
+    prev_pred: []f32,
+    has_prev: []bool,
+    seen: []u16,
+
+    const window: u16 = 16;
+
+    pub fn init(a: std.mem.Allocator, layers: usize, experts: usize) !History {
+        const total = layers * experts;
+        const bias = try a.alloc(f32, total);
+        errdefer a.free(bias);
+        const prev_pred = try a.alloc(f32, total);
+        errdefer a.free(prev_pred);
+        const has_prev = try a.alloc(bool, layers);
+        errdefer a.free(has_prev);
+        const seen = try a.alloc(u16, layers);
+        @memset(bias, 0);
+        @memset(prev_pred, 0);
+        @memset(has_prev, false);
+        @memset(seen, 0);
+        return .{ .layers = layers, .experts = experts, .bias = bias, .prev_pred = prev_pred, .has_prev = has_prev, .seen = seen };
+    }
+
+    pub fn deinit(h: *History, a: std.mem.Allocator) void {
+        a.free(h.bias);
+        a.free(h.prev_pred);
+        a.free(h.has_prev);
+        a.free(h.seen);
+    }
+
+    /// Records the actual router logits for `layer` and updates its residual bias against the saved early prediction.
+    pub fn observe(h: *History, layer: usize, actual: []const f32) void {
+        if (layer >= h.layers or actual.len < h.experts) return;
+        if (!h.has_prev[layer]) return;
+        h.has_prev[layer] = false;
+        if (h.seen[layer] < window) h.seen[layer] += 1;
+        const alpha: f32 = 1.0 / @as(f32, @floatFromInt(h.seen[layer]));
+        const base = layer * h.experts;
+        const b = h.bias[base..][0..h.experts];
+        const p = h.prev_pred[base..][0..h.experts];
+        for (0..h.experts) |e| {
+            const err = actual[e] - p[e];
+            b[e] += alpha * (err - b[e]);
+        }
+    }
+
+    /// Saves `raw` early router logits for `next_layer`, applies the learned residual bias, and writes the top
+    /// `out.len` expert indices (highest corrected logit first) into `out`.
+    pub fn predict(h: *History, next_layer: usize, raw: []const f32, out: []u32) void {
+        if (next_layer >= h.layers or raw.len < h.experts or out.len == 0) return;
+        const base = next_layer * h.experts;
+        const b = h.bias[base..][0..h.experts];
+        @memcpy(h.prev_pred[base..][0..h.experts], raw[0..h.experts]);
+        h.has_prev[next_layer] = true;
+
+        // Track top-k corrected scores directly in O(experts * k) with zero heap allocation.
+        var best_val: [16]f32 = @splat(-std.math.inf(f32));
+        var best_idx: [16]u32 = @splat(0);
+        const k = @min(out.len, best_val.len);
+        for (0..h.experts) |e| {
+            const v = raw[e] + b[e];
+            if (v <= best_val[k - 1]) continue;
+            var pos = k - 1;
+            while (pos > 0 and v > best_val[pos - 1]) : (pos -= 1) {
+                best_val[pos] = best_val[pos - 1];
+                best_idx[pos] = best_idx[pos - 1];
+            }
+            best_val[pos] = v;
+            best_idx[pos] = @intCast(e);
+        }
+        @memcpy(out[0..k], best_idx[0..k]);
+    }
+};
+
 /// Percent of the predicted experts that were not resident and were then routed, by predicted rank (rows, best
 /// first) and heat in demands (columns: none, under 0.25, under 0.5, under 0.9, under 1.5, more). Three decode traces
 /// of 256 tokens (raw, essay, code) at 768 MB under the `lfu` policy, 135,000 predictions.
@@ -153,8 +249,8 @@ pub const Odds = struct {
     last: []usize,
     count: []u8,
 
-    /// A forward's rows that can each have a prediction: a decode token and the token drafted after it.
-    pub const rows = 2;
+    /// A forward's rows that can each have a prediction: a decode token and up to max_depth drafted successors.
+    pub const rows = 9;
 
     pub fn init(a: std.mem.Allocator, keys: usize, layers: usize, min: u32) !Odds {
         const told = try a.alloc(u16, keys * 2);
@@ -339,4 +435,22 @@ test "expert forecast: the mixer's table rates a cold first rank likelier, and i
     const routed: Told = .{ .gate = told.gate, .at = @ptrCast(&logits), .experts = 5 };
     try std.testing.expect(routed.fetch(3, &out));
     try std.testing.expectEqualSlices(u32, &.{ 1, 3, 5 }, &out);
+}
+
+test "expert forecast: history correction learns residual logit bias and re-ranks picks" {
+    const a = std.testing.allocator;
+    var h = try History.init(a, 4, 6);
+    defer h.deinit(a);
+    // Raw early prediction favours experts 0, 1, 2; actual router consistently boosts expert 4 by +3.0.
+    const raw = [_]f32{ 1.0, 0.8, 0.6, 0.1, 0.0, -0.5 };
+    const actual = [_]f32{ 0.5, 0.8, 0.6, 0.1, 3.0, -0.5 };
+    var out: [3]u32 = undefined;
+    // Token 1: bias is 0 -> picks raw top-3: 0, 1, 2.
+    h.predict(2, &raw, &out);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, &out);
+    // Observe actual logits for layer 2 -> bias[2][4] = +3.0, bias[2][0] = -0.5.
+    h.observe(2, &actual);
+    // Token 2: corrected logits -> expert 4 is now 3.0 (rank 1), expert 1 is 0.8, expert 2 is 0.6.
+    h.predict(2, &raw, &out);
+    try std.testing.expectEqualSlices(u32, &.{ 4, 1, 2 }, &out);
 }

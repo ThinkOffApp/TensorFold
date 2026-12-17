@@ -21,6 +21,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len < 2) return error.Usage;
     const dir: [:0]const u8 = args[1];
     if (args.len > 2 and std.mem.eql(u8, args[2], "chat")) return chat(init, dir, if (args.len > 3) args[3] else null);
+    if (args.len > 3 and std.mem.eql(u8, args[2], "suite")) return runSuite(init, dir, args[3]);
     if (args.len > 6 and std.mem.eql(u8, args[2], "image")) {
         const a = init.arena.allocator();
         const rows_bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, args[3], a, .limited(64 << 20));
@@ -169,4 +170,24 @@ fn chat(init: std.process.Init, dir: [:0]const u8, reference: ?[]const u8) !void
         if (diverge) |d| std.debug.print(" at {d}\n", .{d});
     }
     std.debug.print("\nREFERENCE {s}\n", .{if (all) "ALL MATCH" else "MISMATCH"});
+}
+
+fn runSuite(init: std.process.Init, dir: [:0]const u8, path: []const u8) !void {
+    var stats: app.Stats = .{};
+    const s = app.tf_qwen4_open(dir, 4096, &stats) orelse {
+        std.debug.print("open failed: {s}\n", .{std.mem.sliceTo(&stats.error_name, 0)});
+        return error.Open;
+    };
+    defer app.tf_qwen4_close(s);
+    std.debug.print("loaded in {d:.2} s\n", .{stats.load_seconds});
+    const a = init.arena.allocator();
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, path, a, .limited(16 << 20));
+    const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
+    for (doc.object.get("sequences").?.array.items) |seq| {
+        const text = seq.object.get("chat") orelse continue;
+        const max: usize = @intCast(seq.object.get("max_tokens").?.integer);
+        if (app.tf_qwen4_reset(s) != 0) return error.Reset;
+        try turn(s, text.string, max);
+        std.debug.print("REF {s}: prompt {d} tokens, {d}/0 ids\n", .{ seq.object.get("name").?.string, s.last_prompt.items.len, s.last_ids.items.len });
+    }
 }

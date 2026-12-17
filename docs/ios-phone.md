@@ -76,6 +76,7 @@ With routed experts and an expert cache that holds at least one layer's 256 expe
 | --- | --- | --- |
 | `TF_QWEN4_PREFILL_LAYER_MAJOR` | on | `0` goes back to reading the prompt one 16-token window at a time (for comparison) |
 | `TF_QWEN4_PREFILL_WARM_ROWS` | `1` | How many trailing prompt tokens have their experts warmed after the pass (`0` turns it off) |
+| `TF_QWEN4_PREFILL_WARM_RANKED` | off | `N,K`: instead, per layer the experts of the last `N` prompt tokens ranked by how many of them picked each, the top `K` warmed (`K` cut so every layer's warm together fits in the expert cache); the reply is the same |
 | `TF_QWEN4_EXPERT_FORECAST_PREFILL` | off | `1` restores next-layer read-ahead during multi-token prompt reading (for comparison) |
 | `TF_QWEN4_PREFILL_STATS` | off | `1` prints per-window and whole-prompt counters: unique experts, misses, MB read, wall, GPU and read time |
 

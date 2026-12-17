@@ -34,6 +34,10 @@ pub fn Engine(comptime G: type) type {
         scratch: Scratch = undefined,
         /// Scratch beyond what one single-row forward is planned for: the room deferred writebacks may hold.
         retain_limit: usize = 0,
+        /// The same for a forward of `r` rows (index r, 1 to 16): beyond what an r-row forward is planned for.
+        /// A prefill window of r rows needs r rows' room below the retained writebacks, not one row's; with the
+        /// single-row limit a 15-token window ran out of scratch in a later layer (Qwen4ScratchFull).
+        retain_limits: [17]usize = @splat(0),
         plan: admission.Plan = undefined,
         slots: []Slot = undefined,
         created: usize = 0,
@@ -46,6 +50,9 @@ pub fn Engine(comptime G: type) type {
         pub fn open(a: std.mem.Allocator, io: std.Io, dir: []const u8, b: *B, o: admission.Options, p: *cfg.Problem, loader: anytype) !*Self {
             // A supplied backend may not transfer pending work into a new engine's cold teardown path.
             try b.drain();
+            const mem = @import("mem_report.zig");
+            var steps = mem.Steps.start();
+            steps.total("footprint_before_open");
             const e = try a.create(Self);
             e.* = .{ .a = a, .backend = b, .o = o };
             errdefer {
@@ -66,19 +73,25 @@ pub fn Engine(comptime G: type) type {
             _ = try admission.check(&e.c, G.kind, p);
             e.reader = try @import("reader.zig").Reader.open(a, io, dir, &e.c, p);
             e.stage = .reader;
+            steps.mark("reader");
             const bytes = try Placed.measure(a, &e.reader, &e.c, p);
             e.plan = try admission.Plan.make(&e.c, G.kind, bytes, o, p);
             e.weights = try Placed.open(a, b, &e.reader, &e.c, e.plan.weights, p);
             e.stage = .weights;
+            steps.mark("weights_and_expert_cache");
             e.model = try Model.init(a, &e.weights, p);
             e.stage = .model;
+            steps.mark("model");
             if (G.kind == .cuda) @import("load_cache.zig").release(&e.reader.checkpoint, &e.model);
             // Lazily mapped (iOS): the model holds no checkpoint slice, so nothing stays mapped once it is built.
             if (e.reader.lazy) e.reader.checkpoint.unmapLazy();
+            steps.mark("unmap_lazy");
             e.gpu = try loader.load(a, b, &e.c, p);
             e.stage = .gpu;
+            steps.mark("gpu_kernels");
             e.scratch = try Scratch.open(b, e.plan.scratch, e.plan.scratch);
             e.stage = .scratch;
+            steps.mark("scratch");
             // The fused decode keeps each layer's writeback operands until the next layer's norm, on top of what
             // the plan counts for a row; it may do so only in the scratch the plan holds beyond one single-row
             // forward (none with window 1 and one stream, where every layer flushes its writeback instead).
@@ -88,10 +101,15 @@ pub fn Engine(comptime G: type) type {
             single.budget = std.math.maxInt(u64);
             single.config_digest = null;
             e.retain_limit = e.plan.scratch -| (try admission.Plan.make(&e.c, G.kind, 0, single, p)).scratch;
+            e.retain_limits[1] = e.retain_limit;
+            for (2..@min(e.retain_limits.len, o.window * o.streams + 1)) |r| {
+                single.window = r;
+                e.retain_limits[r] = e.plan.scratch -| (try admission.Plan.make(&e.c, G.kind, 0, single, p)).scratch;
+            }
             e.slots = try a.alloc(Slot, o.streams);
             e.stage = .slots;
             for (e.slots) |*slot| {
-                var state = try State.openWith(a, b, &e.c, o.capacity, o.window, e.plan.state, o.lean);
+                var state = try State.openWithRows(a, b, &e.c, o.capacity, o.window, e.plan.state, o.lean, o.lean_rows);
                 const last = b.allocate(e.plan.last_logits) catch |err| {
                     state.deinitDrained();
                     return err;
@@ -99,9 +117,29 @@ pub fn Engine(comptime G: type) type {
                 slot.* = .{ .state = state, .last = last };
                 e.created += 1;
             }
+            steps.mark("kv_state_and_logits");
+            steps.total("footprint_after_open");
+            if (mem.on()) {
+                // Sizes as placed (MiB), what the footprint grows by once their pages are touched; mapped bytes are
+                // clean file pages, not counted by jetsam.
+                const w = &e.weights;
+                const mapped: u64 = if (w.q8_store) |st| st.mapped else 0;
+                const resident_placed: u64 = if (mapped > 0) 0 else w.q8_bytes;
+                const cache_bytes: u64 = if (comptime Placed.cacheable) (if (w.expert_cache) |ec| ec.plan.slabs else 0) else 0;
+                const l = e.slots[0].state.layout;
+                const frames: u64 = if (o.lean) @max(@as(usize, 1), o.lean_rows) + 2 else o.window + 2;
+                mem.size("resident_weights_placed", resident_placed);
+                mem.size("resident_weights_mapped_clean", mapped);
+                mem.size("expert_cache_slab", cache_bytes);
+                mem.size("other_weights", e.plan.weights -| resident_placed -| cache_bytes);
+                mem.size("scratch", e.plan.scratch);
+                mem.size("kv_cache", l.kv_bytes * o.streams);
+                mem.size("recurrent_frames", l.state_bytes * frames * o.streams);
+                mem.size("logits", e.plan.last_logits * o.streams);
+            }
             if (std.c.getenv("TF_QWEN4_MEM_REPORT") != null) {
                 const l = e.slots[0].state.layout;
-                std.debug.print("QWEN4_MEMORY streams={d} capacity={d} window={d} rows={d} weights_mb={d:.1} scratch_mb={d:.1} state_per_stream_mb={d:.1} (kv_mb={d:.1} frame_mb={d:.2} x{d} frames) logits_mb={d:.2} device_mb={d:.1}\n", .{ o.streams, o.capacity, o.window, e.plan.rows, mib(e.plan.weights), mib(e.plan.scratch), mib(e.plan.state), mib(l.kv_bytes), mib(l.state_bytes), if (o.lean) @as(usize, 3) else o.window + 2, mib(e.plan.last_logits), mib(e.plan.device) });
+                std.debug.print("QWEN4_MEMORY streams={d} capacity={d} window={d} rows={d} weights_mb={d:.1} scratch_mb={d:.1} state_per_stream_mb={d:.1} (kv_mb={d:.1} frame_mb={d:.2} x{d} frames) logits_mb={d:.2} device_mb={d:.1}\n", .{ o.streams, o.capacity, o.window, e.plan.rows, mib(e.plan.weights), mib(e.plan.scratch), mib(e.plan.state), mib(l.kv_bytes), mib(l.state_bytes), if (o.lean) @max(@as(usize, 1), o.lean_rows) + 2 else o.window + 2, mib(e.plan.last_logits), mib(e.plan.device) });
             }
             return e;
         }
@@ -222,7 +260,7 @@ pub fn Engine(comptime G: type) type {
                 }
                 patch_off += item.tokens.len;
             }
-            var ops: Ops = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace, .retain_limit = e.retain_limit, .embed_patches = patches[0..patch_count] };
+            var ops: Ops = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace, .retain_limit = if (tokens.len < e.retain_limits.len) e.retain_limits[tokens.len] else 0, .embed_patches = patches[0..patch_count] };
             if (e.streams_tap) |*t| ops.streams_tap = t;
             ops.ahead_rows = e.ahead_rows;
             // NoDraw reads only each segment's last row, so the head skips the rest (a prefill window's other rows).

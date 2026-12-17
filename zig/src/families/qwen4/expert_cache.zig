@@ -197,6 +197,8 @@ pub fn Cache(comptime B: type) type {
         heat: []u32,
         /// which predicted experts are read ahead (TF_QWEN4_EXPERT_FORECAST_MIN); null: the ranks in order
         odds: ?ahead.Odds,
+        /// per-(layer, expert) residual logit bias (TF_QWEN4_EXPERT_FORECAST_HIST); null: off
+        history: ?ahead.History = null,
         /// TF_QWEN4_EXPERT_SPLIT: which resident experts the GPU may compute before the gate; null: none.
         split: ?Trust,
         layout: Layout,
@@ -211,6 +213,15 @@ pub fn Cache(comptime B: type) type {
         ticket: u64 = 0,
         every: usize,
         forecast_width: usize,
+        hit_cap: u32 = 0,
+        hit_unique: [hit_window]u8 = @splat(0),
+        hit_misses: [hit_window]u8 = @splat(0),
+        hit_pos: usize = 0,
+        hit_filled: usize = 0,
+        hit_sum_unique: u32 = 0,
+        hit_sum_misses: u32 = 0,
+        adaptive_paused: std.atomic.Value(bool) = .init(false),
+        adaptive_skips: u64 = 0,
         fail_layer: ?usize,
         forecasts: usize = 0,
         /// Host wall time (ns) per phase of routedPooled: the route's drain, demand (reads and waits), forecast setup.
@@ -225,6 +236,8 @@ pub fn Cache(comptime B: type) type {
         /// Percent: the chance that the drafted token of the forward under way is the model's own (the caller's
         /// estimate); the second row's read-ahead chances are scaled by it.
         second_chance: u32 = 100,
+
+        const hit_window = 64;
 
         /// `buffers` and `map` come from the caller's tracked allocations (shared storage) and outlive the cache.
         /// `extra` (see `catalog`): a layer of keys after the model's `model_layers`, demanded as layer
@@ -283,6 +296,10 @@ pub fn Cache(comptime B: type) type {
             const least = if (heat.len != 0) ahead.minFromEnv() else 0;
             var odds: ?ahead.Odds = if (least != 0) try ahead.Odds.init(a, n_keys, layers, least) else null;
             errdefer if (odds) |*o| o.deinit(a);
+            const use_hist = ahead.histFromEnv();
+            var history: ?ahead.History = if (use_hist) try ahead.History.init(a, layers, experts) else null;
+            errdefer if (history) |*h| h.deinit(a);
+            const hit_cap = ahead.hitCapFromEnv();
             // a 2-bit read's FP4 codes go through a reader's scratch: one whole run of them
             const readers = try read_pool.Pool.create(a, read_pool.threadsFromEnv(), if (q2) cat.strides[0] else 0);
             errdefer readers.destroy();
@@ -322,6 +339,7 @@ pub fn Cache(comptime B: type) type {
                 .host_globals = host_globals,
                 .heat = heat,
                 .odds = odds,
+                .history = history,
                 .split = split,
                 .layout = cat.layout,
                 .readers = readers,
@@ -331,6 +349,7 @@ pub fn Cache(comptime B: type) type {
                 .keys = keys,
                 .every = trace.statsEvery(),
                 .forecast_width = ahead.widthFromEnv(),
+                .hit_cap = hit_cap,
                 .fail_layer = env.failLayer(),
                 .extra_layer = if (extra != null) model_layers else null,
             };
@@ -339,7 +358,7 @@ pub fn Cache(comptime B: type) type {
             // fast mode: how many slots the same request gives at 4 bits, beside the 2-bit count
             var tail: [64]u8 = undefined;
             const q2_text = if (!q2) "" else std.fmt.bufPrint(&tail, " q2=1 slots_4bit={d} q2_file_keys={d}", .{ if (plan(p.requested, cat.strides, layers, experts, topk)) |four| four.slots else |_| 0, pre_keys }) catch "";
-            std.debug.print("QWEN4_EXPERT_CACHE slots={d} ({d:.1} per layer) slab_mb={d:.1} expert_kb={d:.1} requested_mb={d} split_runs={d} readers={d} policy={s} nocache={d} thread_qos={d} forecast_min={d} forecast_src={s} ahead_join={d} ahead_hostk={d} ahead_qos={d}{s}\n", .{ p.slots, @as(f64, @floatFromInt(p.slots)) / @as(f64, @floatFromInt(layers)), mb(p.slabs), @as(f64, @floatFromInt(p.stride)) / 1024.0, p.requested >> 20, cat.splits.len, readers.threads.len, if (heat.len != 0) "lfu" else "clock", @intFromBool(nocache), @intFromBool(read_pool.qosFromEnv()), least, @tagName(ahead.source()), @intFromBool(ahead.joined()), @intFromBool(ahead.hostTopK()), @intFromBool(read_pool.aheadQosFromEnv()), q2_text });
+            std.debug.print("QWEN4_EXPERT_CACHE slots={d} ({d:.1} per layer) slab_mb={d:.1} expert_kb={d:.1} requested_mb={d} split_runs={d} readers={d} policy={s} nocache={d} thread_qos={d} forecast_min={d} forecast_src={s} ahead_join={d} ahead_hostk={d} ahead_qos={d} ahead_chunk_kb={d} preempt={d} forecast_hist={d} forecast_hit_cap={d}{s}\n", .{ p.slots, @as(f64, @floatFromInt(p.slots)) / @as(f64, @floatFromInt(layers)), mb(p.slabs), @as(f64, @floatFromInt(p.stride)) / 1024.0, p.requested >> 20, cat.splits.len, readers.threads.len, if (heat.len != 0) "lfu" else "clock", @intFromBool(nocache), @intFromBool(read_pool.qosFromEnv()), least, @tagName(ahead.source()), @intFromBool(ahead.joined()), @intFromBool(ahead.hostTopK()), @intFromBool(read_pool.aheadQosFromEnv()), readers.ahead_chunk >> 10, @intFromBool(readers.preempt), @intFromBool(use_hist), hit_cap, q2_text });
             return out;
         }
 
@@ -347,6 +366,7 @@ pub fn Cache(comptime B: type) type {
             if (s.pipe) |p| {
                 p.stopAndJoin();
                 s.a.free(p.ids);
+                if (p.logits.len != 0) s.a.free(p.logits);
                 s.a.destroy(p);
                 s.pipe = null;
             }
@@ -359,6 +379,7 @@ pub fn Cache(comptime B: type) type {
             s.a.free(s.host_globals);
             s.a.free(s.heat);
             if (s.odds) |*o| o.deinit(s.a);
+            if (s.history) |*h| h.deinit(s.a);
             if (s.split) |*x| x.deinit(s.a);
             for (s.files) |f| f.close();
             s.a.free(s.files);
@@ -418,10 +439,29 @@ pub fn Cache(comptime B: type) type {
                 }
                 h.here = layer;
             }
+            const prev_unique = s.arena.unique_demand_keys;
             const misses = s.arena.demand_misses;
             if (s.split) |*x| if (rows <= s.pair_rows) x.before(&s.arena.clock, s.keys[0..n]);
             if (logged) lat.routed(layer, rows, s.arena.aheadState(s.keys[0..n]));
             try s.arena.demand(s.keys[0..n]);
+            if (s.hit_cap != 0 and rows <= s.pair_rows and layer != s.extra_layer) {
+                const du: u32 = @intCast(@min(s.arena.unique_demand_keys - prev_unique, 255));
+                const dm: u32 = @intCast(@min(s.arena.demand_misses - misses, 255));
+                s.hit_sum_unique = s.hit_sum_unique - s.hit_unique[s.hit_pos] + du;
+                s.hit_sum_misses = s.hit_sum_misses - s.hit_misses[s.hit_pos] + dm;
+                s.hit_unique[s.hit_pos] = @intCast(du);
+                s.hit_misses[s.hit_pos] = @intCast(dm);
+                s.hit_pos = (s.hit_pos + 1) % hit_window;
+                if (s.hit_filled < hit_window) s.hit_filled += 1;
+                if (s.hit_filled >= 32 and s.hit_sum_unique > 0) {
+                    const hits = s.hit_sum_unique - s.hit_sum_misses;
+                    const hit_pct = hits * 100 / s.hit_sum_unique;
+                    const was_paused = s.adaptive_paused.load(.monotonic);
+                    const resume_at = if (s.hit_cap > 4) s.hit_cap - 4 else 0;
+                    const now_paused = if (was_paused) hit_pct >= resume_at else hit_pct >= s.hit_cap;
+                    if (now_paused != was_paused) s.adaptive_paused.store(now_paused, .release);
+                }
+            }
             s.arena.clock.passed(base, keysPerLayer(s.experts));
             if (s.odds) |*o| o.settle(layer, s.keys[0..n]);
             // the arena's read tickets of this demand (its misses) are still in `jobs`
@@ -496,29 +536,37 @@ pub fn Cache(comptime B: type) type {
         /// Post-prefill cache warm-up: releases the last prefill layer's leases (caller has drained the GPU) and
         /// reads ahead `keys` (global expert keys across layers) via the arena's read-ahead worker so the first
         /// decode tokens hit early layers instead of starting cold.
-        pub fn warmKeys(s: *Self, keys: []const usize) !void {
+        /// `keep`: the warm's experts already resident are marked used (their heat raised, or a CLOCK use) before
+        /// the reads choose their victims, so a large warm (TF_QWEN4_PREFILL_WARM_RANKED) does not push out the experts
+        /// it asks for; the heat each warmed expert ends with is the same.
+        pub fn warmKeys(s: *Self, keys: []const usize, keep: bool) !void {
             if (keys.len == 0) return;
             try s.quiesce();
             try s.arena.join();
             s.arena.clock.release();
             const n = @min(keys.len, s.keys.len);
+            const clock = &s.arena.clock;
+            if (keep) for (keys[0..n]) |key| {
+                if (s.heat.len != 0) s.heat[key] +|= heat_one else if (clock.map[key] >= 0) {
+                    clock.slots[@intCast(clock.map[key])].uses +|= 1;
+                }
+            };
             try s.arena.forecast(keys[0..n]);
             try s.arena.finishAhead();
-            const clock = &s.arena.clock;
             for (keys[0..n]) |key| {
                 const at = clock.map[key];
                 if (at < 0) continue;
                 if (s.split == null or s.split.?.dress(@intCast(at), key)) for (s.globals, 0..) |g, p| {
                     g[@intCast(at)] = s.host_globals[key * projections.len + p];
                 };
-                if (s.heat.len != 0) s.heat[key] +|= heat_one;
+                if (s.heat.len != 0 and !keep) s.heat[key] +|= heat_one;
             }
             clock.epoch +%= 1;
         }
 
         /// One routed layer's demand for the pipe: `picks` (rows x stride ids, then as many predicted rows when
         /// `predicted`) are read once the GPU sets the gate to `reached`; the demand thread then sets `reached + 1`.
-        pub const Job = struct { layer: usize, picks: [*]const u32, rows: usize, stride: usize, topk: usize, predicted: bool, reached: u64, gate: Gate, told: ?ahead.Told = null };
+        pub const Job = struct { layer: usize, picks: [*]const u32, rows: usize, stride: usize, topk: usize, predicted: bool, reached: u64, gate: Gate, told: ?ahead.Told = null, logits: ?[*]const f32 = null, logit_stride: usize = 0 };
 
         pub const Pipe = struct {
             mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
@@ -532,6 +580,7 @@ pub fn Cache(comptime B: type) type {
             failure: ?anyerror = null,
             thread: ?std.Thread = null,
             ids: []u32 = &.{},
+            logits: []f32 = &.{},
 
             fn stopAndJoin(p: *Pipe) void {
                 _ = std.c.pthread_mutex_lock(&p.mu);
@@ -554,10 +603,18 @@ pub fn Cache(comptime B: type) type {
                     s.a.destroy(p);
                     return false;
                 };
+                if (s.history != null) {
+                    p.logits = s.a.alloc(f32, 2 * (s.experts + 1)) catch {
+                        s.a.free(p.ids);
+                        s.a.destroy(p);
+                        return false;
+                    };
+                }
                 // The pipe is published before its thread starts, and the thread gets it as an argument.
                 s.pipe = p;
                 p.thread = std.Thread.spawn(.{ .stack_size = fsr.arena.worker_stack_bytes }, run, .{ s, p }) catch {
                     s.pipe = null;
+                    if (p.logits.len != 0) s.a.free(p.logits);
                     s.a.free(p.ids);
                     s.a.destroy(p);
                     return false;
@@ -614,19 +671,24 @@ pub fn Cache(comptime B: type) type {
                 const failed = p.failure != null;
                 _ = std.c.pthread_mutex_unlock(&p.mu);
                 _ = std.c.pthread_cond_broadcast(&p.idle);
-                const err = if (failed) null else s.serve(job, p.ids);
+                const err = if (failed) null else s.serve(job, p.ids, p.logits);
                 // The GPU resumes whatever happened; a failure poisons the pipe and surfaces at the next post.
                 warm.end(.gate);
                 lat.pipe(.set, job.layer, job.rows);
                 job.gate.set(job.gate.ctx, job.reached + 1);
-                const err2 = if (failed or err != null or !job.predicted) err else s.forecastAfter(job, p.ids);
+                if (!failed and err == null) {
+                    if (s.history) |*hist| if (job.rows == 1 and job.logits != null and job.logit_stride >= s.experts and p.logits.len >= s.experts) {
+                        hist.observe(job.layer, p.logits[0..s.experts]);
+                    };
+                }
+                const err2 = if (failed or err != null or !job.predicted) err else s.forecastAfter(job, p.ids, p.logits);
                 _ = std.c.pthread_mutex_lock(&p.mu);
                 if (err2) |e| p.failure = p.failure orelse e;
             }
             _ = std.c.pthread_mutex_unlock(&p.mu);
         }
 
-        fn serve(s: *Self, job: Job, ids: []u32) ?anyerror {
+        fn serve(s: *Self, job: Job, ids: []u32, logits: []f32) ?anyerror {
             const t0 = now();
             lat.pipe(.asked, job.layer, job.rows);
             if (!job.gate.reach(job.reached)) return error.Qwen4ExpertGateTimeout;
@@ -637,6 +699,11 @@ pub fn Cache(comptime B: type) type {
             if (n > ids.len) return error.Qwen4ExpertCacheUnion;
             // the route wrote these before the gate; nothing writes them until the host sets it again
             @memcpy(ids[0..n], job.picks[0..n]);
+            if (s.history != null and job.rows == 1 and job.logits != null and job.logit_stride >= s.experts) {
+                const lrows: usize = if (job.predicted and job.told == null) 2 else 1;
+                const lcount = lrows * job.logit_stride;
+                if (lcount <= logits.len) @memcpy(logits[0..lcount], job.logits.?[0..lcount]);
+            }
             const t = now();
             s.demand(job.layer, ids[0 .. job.rows * job.stride], job.rows, job.stride, job.topk) catch |err| return err;
             lat.demanded(job.layer, job.rows, s.arena.demand_misses, s.arena.ns_join, s.arena.ns_read);
@@ -644,14 +711,23 @@ pub fn Cache(comptime B: type) type {
             return null;
         }
 
-        fn forecastAfter(s: *Self, job: Job, ids: []u32) ?anyerror {
+        fn forecastAfter(s: *Self, job: Job, ids: []u32, logits: []const f32) ?anyerror {
+            if (s.adaptive_paused.load(.acquire)) {
+                s.adaptive_skips += 1;
+                return null;
+            }
             if (job.told) |t| if (!t.fetch(job.reached, ids[job.rows * job.stride ..][0 .. job.rows * job.stride])) return null;
+            if (job.told == null and job.rows == 1 and job.logits != null and job.logit_stride >= s.experts and logits.len >= 2 * job.logit_stride) {
+                if (s.history) |*hist| {
+                    hist.predict(job.layer + 1, logits[job.logit_stride..][0..s.experts], ids[job.rows * job.stride ..][0..job.topk]);
+                }
+            }
             s.forecast(job.layer + 1, ids[job.rows * job.stride ..][0 .. job.rows * job.stride], job.rows, job.stride, job.topk) catch |err| return err;
             return null;
         }
 
         pub fn forecasting(s: *const Self) bool {
-            return s.forecast_width != 0;
+            return s.forecast_width != 0 and !s.adaptive_paused.load(.acquire);
         }
 
         /// Reads ahead the experts `picks` predicts for `layer` (rows x `stride` ids, the first `topk` routed) on a
@@ -713,7 +789,7 @@ pub fn Cache(comptime B: type) type {
             const hit = if (unique == 0) 0 else 1.0 - @as(f64, @floatFromInt(ar.demand_misses)) / @as(f64, @floatFromInt(unique));
             const held = ar.clock.occupancy();
             std.debug.print("QWEN4_EXPERT_CACHE_TIME {s} drain_ms={d:.1} demand_ms={d:.1} (join_ms={d:.1} read_ms={d:.1}) host_after_drain_ms={d:.1}\n", .{ when, ms(s.ns_drain), ms(s.ns_demand), ms(s.arena.ns_join), ms(s.arena.ns_read), ms(s.ns_forecast) });
-            std.debug.print("QWEN4_EXPERT_CACHE {s} demands={d} keys={d} unique={d} misses={d} hit_rate={d:.4} evictions={d} held={d}/{d} read_mb={d:.1} reads={d} forecasts={d} forecast_reads={d} forecast_cancelled={d} forecast_used={d} forecast_late={d} forecast_wasted={d}\n", .{ when, s.demands, ar.demand_keys, unique, ar.demand_misses, hit, held.evictions, held.held, held.capacity, mb(ar.io.bytes + ar.ahead_io.bytes), ar.io.calls + ar.ahead_io.calls, s.forecasts, ar.forecast_misses, ar.cancelled_forecasts, ar.clock.ahead_used, ar.clock.ahead_late, ar.clock.ahead_wasted });
+            std.debug.print("QWEN4_EXPERT_CACHE {s} demands={d} keys={d} unique={d} misses={d} hit_rate={d:.4} evictions={d} held={d}/{d} read_mb={d:.1} reads={d} forecasts={d} forecast_reads={d} forecast_cancelled={d} forecast_used={d} forecast_late={d} forecast_wasted={d} forecast_resident_unused={d} adaptive_paused={d} adaptive_skips={d}\n", .{ when, s.demands, ar.demand_keys, unique, ar.demand_misses, hit, held.evictions, held.held, held.capacity, mb(ar.io.bytes + ar.ahead_io.bytes), ar.io.calls + ar.ahead_io.calls, s.forecasts, ar.forecast_misses, ar.cancelled_forecasts, ar.clock.ahead_used, ar.clock.ahead_late, ar.clock.ahead_wasted, ar.clock.aheadResidentUnused(), @intFromBool(s.adaptive_paused.load(.acquire)), s.adaptive_skips });
         }
     };
 }
@@ -760,6 +836,7 @@ test "Qwen4 expert cache: sentinel keys stay absent, runs merge per expert, plan
     try std.testing.expectError(error.ExpertPoolTooSmall, plan(216, cat.strides, 2, 3, 2));
     try std.testing.expectEqual(@as(usize, 48), mapBytes(2, 3));
     _ = @import("expert_split.zig");
+    _ = @import("prefill_warm_rank.zig");
     _ = @import("expert_q2.zig");
     _ = @import("expert_q2_file.zig");
     _ = source;

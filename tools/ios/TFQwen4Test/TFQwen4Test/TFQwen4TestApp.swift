@@ -11,7 +11,7 @@ import UIKit
 let promptTokens: [UInt32] = [9419]
 let newTokens = 32
 let contextTokens = 4096
-let replyTokens = 512
+let replyTokens = Int(ProcessInfo.processInfo.environment["TF_QWEN4_REPLY_TOKENS"] ?? "") ?? 512
 let referenceIds: [UInt32] = [11, 353, 2688, 4313, 310, 1236, 264, 4145, 1746, 1332, 488, 599, 310, 4066, 383, 264,
                               3037, 310, 1236, 264, 3542, 7538, 13, 353, 599, 279, 1970, 364, 279, 3542, 28055, 11]
 
@@ -72,11 +72,16 @@ func errorName(_ s: TFQwen4Stats) -> String {
 /// rest of the engine peaks at ~2.82 GiB, so a few hundred MB is all that fits, and below ~1 GB the cache buys little:
 /// a token routes 320 experts (540 MB), so a smaller cache keeps almost nothing from one token to the next (measured
 /// 64 / 128 / 192 / 256 / 320 / 384 MB: 2.3-2.4 tok/s each, peak 2.88 / 2.94 / 3.00 / 3.06 / 3.12 / 3.19 GiB).
-let expertCacheChoices = [64, 128, 192, 256, 320, 384, 512, 1024, 1536, 2048]
+let expertCacheChoices = [64, 128, 192, 256, 320, 384, 512, 1024, 1536, 2048, 3072, 3584, 4096, 4608]
 let expertCacheKey = "expertCacheMB"
 let expertCacheDefaultMB = 256
-/// What the rest of the engine needs besides the cache at a full 4096-token context, plus a margin (MB).
-let engineNeedMB = 3060
+/// What the rest of the engine needs besides the cache at a full 4096-token context, plus a margin (MB). Measured on
+/// a Mac (Fast mode, resident matrices mapped from tf-resident-q4.bin, 4034-token context): 819 MB steady, 1045 MB
+/// at the peak of a 3601-token prefill, the process's 33 MB before the load included; 1700 leaves ~650 MB for what
+/// the phone adds (was 3060 while the resident 4-bit matrices were copied). TF_QWEN4_ENGINE_NEED_MB overrides it
+/// (a test of a larger cache than the default margin allows).
+let engineNeedDefaultMB = 1700
+let engineNeedMB = Int(ProcessInfo.processInfo.environment["TF_QWEN4_ENGINE_NEED_MB"] ?? "") ?? engineNeedDefaultMB
 /// The chosen size (any positive value; a launch argument `-expertCacheMB N` sets it for measurements), capped to what
 /// the process limit leaves: a size that does not fit is jetsam-killed in the first reply.
 func expertCacheMB() -> Int {
@@ -92,6 +97,10 @@ func expertCacheMB() -> Int {
 func setProfile() {
     setenv("TF_QWEN4_ROUTED", "1", 0)
     setenv("TF_QWEN4_RESIDENT_Q8", "1", 0)
+    // The resident 8/4-bit matrices from tf-resident-q8.bin / tf-resident-q4.bin beside the checkpoint (written on
+    // the first load if missing or stale), wrapped no-copy over a read-only mapping: clean file pages that jetsam
+    // does not count, instead of ~1.2 GB (4-bit) of copies in the footprint. Same codes, same output ids.
+    setenv("TF_QWEN4_RESIDENT_Q8_FILE", "1", 0)
     // At phone flash speed (~2.2 GB/s) reading ahead the 4 best predicted next-layer experts fits in one layer's
     // GPU time; all 8 (the engine default) overruns it (iPhone 16 Pro Max: 2.1 / 2.3 / 2.6 / 2.5 / 2.4 tok/s for 0/2/4/6/8).
     setenv("TF_QWEN4_EXPERT_FORECAST", "4", 0)
@@ -187,6 +196,9 @@ func modelDir() -> URL? {
     let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     if FileManager.default.fileExists(atPath: docs.appendingPathComponent("config.json").path) { return docs }
     let kids = (try? FileManager.default.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil)) ?? []
+    if let q = kids.first(where: { $0.lastPathComponent.localizedCaseInsensitiveContains("qwen4") && FileManager.default.fileExists(atPath: $0.appendingPathComponent("config.json").path) }) {
+        return q
+    }
     return kids.first { FileManager.default.fileExists(atPath: $0.appendingPathComponent("config.json").path) }
 }
 
@@ -236,7 +248,7 @@ struct ChatMessage: Identifiable {
         watchLifecycle()
         print("TFQ4 keep_awake=\(keepAwake ? 1 : 0) low_power=\(ProcessInfo.processInfo.isLowPowerModeEnabled ? 1 : 0) battery=\(batteryText()) app_state=\(UIApplication.shared.applicationState.rawValue) brightness=\(UIScreen.main.brightness)")
         status = "limit \(gib(UInt64(os_proc_available_memory()))) available"
-        print("TFQ4 before load: \(status), footprint \(gib(footprint().now)), cache \(expertCacheMB()) MB, thermal \(ProcessInfo.processInfo.thermalState.rawValue)")
+        print("TFQ4 before load: \(status) (\(os_proc_available_memory() / 1048576) MB), footprint \(gib(footprint().now)), cache \(expertCacheMB()) MB, engine_need \(engineNeedMB) MB, thermal \(ProcessInfo.processInfo.thermalState.rawValue)")
         headlessThermalGate()
         setProfile()
         if ProcessInfo.processInfo.environment["TF_QWEN4_AUTOGEMV"] == "1" {
@@ -269,12 +281,20 @@ struct ChatMessage: Identifiable {
                     print("TFQ4 " + self.status)
                     // Headless test hook: `devicectl device process launch --console -e '{"TF_QWEN4_AUTOCHAT":"..."}'`
                     // sends one turn on launch and prints the reply and stats to stdout.
-                    if let q = ProcessInfo.processInfo.environment["TF_QWEN4_AUTOCHAT"], !q.isEmpty { self.send(q) }
+                    // Turns separated by "||" are sent one after another, each when the previous reply ends.
+                    if let q = ProcessInfo.processInfo.environment["TF_QWEN4_AUTOCHAT"], !q.isEmpty {
+                        var turns = q.components(separatedBy: "||")
+                        let first = turns.removeFirst()
+                        self.pendingTurns = turns
+                        self.send(first)
+                    }
                 }
                 if s == nil { print("TFQ4 load failed: \(err), peak \(gib(fp.peak)), now \(gib(fp.now)), available after \(gib(UInt64(os_proc_available_memory()))), cache \(expertCacheMB()) MB") }
             }
         }
     }
+
+    var pendingTurns: [String] = []
 
     func send(_ text: String) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -314,7 +334,13 @@ struct ChatMessage: Identifiable {
                 self.status = String(format: "prefill %u tok %.1f tok/s · decode %u tok %.1f tok/s · ctx %u · peak %@",
                                      stats.prompt_tokens, stats.prefill_tokens_per_second, stats.generated,
                                      stats.decode_tokens_per_second, stats.context_tokens, gib(fp.peak))
-                if ProcessInfo.processInfo.environment["TF_QWEN4_AUTOCHAT"] != nil {
+                if ProcessInfo.processInfo.environment["TF_QWEN4_AUTOCHAT"] != nil, !self.pendingTurns.isEmpty {
+                    print("TFQ4 reply: " + (index < self.messages.count ? self.messages[index].text : ""))
+                    print("TFQ4 rc \(rc) " + self.status + " · thermal \(ProcessInfo.processInfo.thermalState.rawValue)")
+                    let next = self.pendingTurns.removeFirst()
+                    print("TFQ4 next turn: " + next)
+                    self.send(next)
+                } else if ProcessInfo.processInfo.environment["TF_QWEN4_AUTOCHAT"] != nil {
                     print("TFQ4 reply: " + (index < self.messages.count ? self.messages[index].text : ""))
                     print("TFQ4 battery_end \(batteryText()) low_power \(ProcessInfo.processInfo.isLowPowerModeEnabled ? 1 : 0)")
                     print("TFQ4 rc \(rc) " + self.status + " · thermal \(ProcessInfo.processInfo.thermalState.rawValue)")
@@ -542,8 +568,7 @@ struct ContentView: View {
                             }
                         }
                         .scrollDismissesKeyboard(.interactively)
-                        .onChange(of: chat.messages.last?.text) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
-                        .onChange(of: chat.messages.count) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
+                        .modifier(FollowEnd(proxy: proxy, count: chat.messages.count))
                     }
 
                     telemetryBar
@@ -873,5 +898,59 @@ struct ContentView: View {
 }
 
 @main struct TFQwen4TestApp: App {
+    /// The process limit at launch (LSSupportsGameMode may raise it on iOS 27.2), before anything is loaded.
+    init() {
+        print("TFQ4 launch: limit \(gib(UInt64(os_proc_available_memory()))) available (\(os_proc_available_memory() / 1048576) MB), footprint \(gib(footprint().now)), engine_need \(engineNeedMB) MB, game_mode_key \(Bundle.main.object(forInfoDictionaryKey: "LSSupportsGameMode") as? Bool ?? false)")
+    }
     var body: some Scene { WindowGroup { ContentView() } }
+}
+
+
+/// Keeps the newest text in view while a reply streams, without a jump per token: it scrolls only when the content
+/// grows taller (a new line), and stops following while the reader scrolls up; a new message follows again.
+/// Same logic as LocalFrontier 0.5 (FollowEndByGeometry). iOS 17 falls back to one scroll per new line.
+private struct FollowEnd: ViewModifier {
+    let proxy: ScrollViewProxy
+    let count: Int
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.modifier(FollowEndByGeometry(proxy: proxy, count: count))
+        } else {
+            content.onChange(of: count) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
+        }
+    }
+}
+
+@available(iOS 18.0, *)
+private struct FollowEndByGeometry: ViewModifier {
+    let proxy: ScrollViewProxy
+    let count: Int
+    @State private var overflows = false
+    @State private var following = true
+    @State private var atEnd = true
+    @State private var dragging = false
+    private struct Extent: Equatable { var height: CGFloat; var overflows: Bool; var atEnd: Bool }
+    func body(content: Content) -> some View {
+        content.onScrollGeometryChange(for: Extent.self) { g in
+            let end = g.contentSize.height + g.contentInsets.bottom
+            return Extent(height: g.contentSize.height,
+                          overflows: end + g.contentInsets.top > g.containerSize.height,
+                          atEnd: g.contentOffset.y + g.containerSize.height >= end - 40)
+        } action: { before, now in
+            overflows = now.overflows
+            atEnd = now.atEnd
+            if dragging { following = now.atEnd || !now.overflows; return }
+            if following, now.overflows, now.height > before.height {
+                proxy.scrollTo("end", anchor: .bottom)
+            }
+        }
+        .onScrollPhaseChange { _, phase in
+            dragging = phase == .interacting || phase == .decelerating
+            if !dragging { following = atEnd || !overflows }
+        }
+        .onChange(of: count) { _, _ in
+            following = true
+            if overflows { proxy.scrollTo("end", anchor: .bottom) }
+        }
+    }
 }

@@ -50,16 +50,24 @@
         const uint sc = es[g];
         const float sa0 = tf_fast_fp8(uchar(sc)), sa1 = tf_fast_fp8(uchar(sc >> 8));
         const float sb0 = tf_fast_fp8(uchar(sc >> 16)), sb1 = tf_fast_fp8(uchar(sc >> 24));
+        const float va0_0 = (1.0772f * sa0) * gs, va0_1 = (3.9342f * sa0) * gs;
+        const float vb0_0 = (1.0772f * sb0) * gs, vb0_1 = (3.9342f * sb0) * gs;
+        const float va1_0 = (1.0772f * sa1) * gs, va1_1 = (3.9342f * sa1) * gs;
+        const float vb1_0 = (1.0772f * sb1) * gs, vb1_1 = (3.9342f * sb1) * gs;
         threadgroup const float* xg = xs + g * 65u;
         float m[32];
         for (uint i = 0; i < 16u; ++i) {
-            const float wa = (TF_Q2_LUT[(cw.x >> (2u * i)) & 3u] * sa0) * gs;
-            const float wb = (TF_Q2_LUT[(cw.z >> (2u * i)) & 3u] * sb0) * gs;
+            const uint ca = (cw.x >> (2u * i)) & 3u;
+            const uint cb = (cw.z >> (2u * i)) & 3u;
+            const float wa = (ca & 2u) ? -((ca & 1u) ? va0_1 : va0_0) : ((ca & 1u) ? va0_1 : va0_0);
+            const float wb = (cb & 2u) ? -((cb & 1u) ? vb0_1 : vb0_0) : ((cb & 1u) ? vb0_1 : vb0_0);
             m[i] = fma(xg[32u + i], wb, fma(xg[i], wa, 0.0f));
         }
         for (uint i = 0; i < 16u; ++i) {
-            const float wa = (TF_Q2_LUT[(cw.y >> (2u * i)) & 3u] * sa1) * gs;
-            const float wb = (TF_Q2_LUT[(cw.w >> (2u * i)) & 3u] * sb1) * gs;
+            const uint ca = (cw.y >> (2u * i)) & 3u;
+            const uint cb = (cw.w >> (2u * i)) & 3u;
+            const float wa = (ca & 2u) ? -((ca & 1u) ? va1_1 : va1_0) : ((ca & 1u) ? va1_1 : va1_0);
+            const float wb = (cb & 2u) ? -((cb & 1u) ? vb1_1 : vb1_0) : ((cb & 1u) ? vb1_1 : vb1_0);
             m[16u + i] = fma(xg[48u + i], wb, fma(xg[16u + i], wa, 0.0f));
         }
         for (uint i = 0; i < 16u; ++i) m[i] = m[i] + m[i ^ 16u];

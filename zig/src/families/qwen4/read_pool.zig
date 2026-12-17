@@ -21,6 +21,21 @@ pub fn chunkFromEnv() usize {
     return (std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 0) << 10;
 }
 
+/// TF_QWEN4_EXPERT_AHEAD_CHUNK_KB (experiment, default 0: off, falls back to TF_QWEN4_EXPERT_READ_CHUNK_KB):
+/// speculative read-ahead is cut into pieces of this many KiB so a demand miss can preempt in-flight guesses within
+/// one chunk. Default off: measured +310 ms demand read_ms on iPhone Duo under F_NOCACHE.
+pub fn aheadChunkFromEnv() usize {
+    const raw = std.c.getenv("TF_QWEN4_EXPERT_AHEAD_CHUNK_KB") orelse return 0;
+    return (std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 0) << 10;
+}
+
+/// TF_QWEN4_EXPERT_PREEMPT (experiment, default 0: off; 1 enables): while any demand batch is in flight, reader
+/// threads hold off starting new speculative read-ahead chunks.
+pub fn preemptFromEnv() bool {
+    const raw = std.c.getenv("TF_QWEN4_EXPERT_PREEMPT") orelse return false;
+    return std.mem.eql(u8, std.mem.span(raw), "1");
+}
+
 /// TF_QWEN4_EXPERT_READ_MBPS (diagnostic): emulate a slower flash device. Each read completes no earlier than an
 /// emulated device moving bytes one read after another at this rate (MB/s) would finish it; 0 or unset: off.
 fn emulatedRate() f64 {
@@ -110,6 +125,10 @@ pub const Pool = struct {
     a: std.mem.Allocator,
     rate: f64 = 0,
     chunk: usize = 0,
+    ahead_chunk: usize = 0,
+    preempt: bool = true,
+    /// Active demand batches (under mu): while > 0 and `preempt` is true, workers pause queues[1] (ahead).
+    demand_active: usize = 0,
     device_free_ns: u64 = 0, // under mu: when the emulated device finishes its queued bytes
     /// A thread's buffer for the FP4 codes of a 2-bit read (`create`'s `scratch` bytes each; none without it).
     scratch: [][]u8 = &.{},
@@ -120,7 +139,7 @@ pub const Pool = struct {
     pub fn create(a: std.mem.Allocator, n: usize, scratch: usize) !*Pool {
         const p = try a.create(Pool);
         errdefer a.destroy(p);
-        p.* = .{ .a = a, .rate = emulatedRate(), .chunk = chunkFromEnv() };
+        p.* = .{ .a = a, .rate = emulatedRate(), .chunk = chunkFromEnv(), .ahead_chunk = aheadChunkFromEnv(), .preempt = preemptFromEnv() };
         if (timeFromEnv()) {
             const t = try a.create(Times);
             t.* = .{};
@@ -173,7 +192,7 @@ pub const Pool = struct {
         raiseQos();
         _ = std.c.pthread_mutex_lock(&p.mu);
         while (true) {
-            const q = if (p.queues[0].len > 0) &p.queues[0] else if (p.queues[1].len > 0) &p.queues[1] else {
+            const q = if (p.queues[0].len > 0) &p.queues[0] else if (p.queues[1].len > 0 and (!p.preempt or p.demand_active == 0)) &p.queues[1] else {
                 if (p.stop) break;
                 _ = std.c.pthread_cond_wait(&p.work, &p.mu);
                 continue;
@@ -291,17 +310,23 @@ pub const Pool = struct {
                 if (q2s != null and q2s.?[i]) try readQ2(fd, request, &.{}, null) else try readAll(fd, request);
             }
         } else {
+            const eff_chunk = if (ahead and p.ahead_chunk != 0) p.ahead_chunk else p.chunk;
             var batch: Batch = .{ .left = 0 };
-            for (requests, 0..) |request, i| batch.left += if (q2s != null and q2s.?[i]) q2Pieces(p.chunk, request) else pieces(p.chunk, request);
+            for (requests, 0..) |request, i| batch.left += if (q2s != null and q2s.?[i]) q2Pieces(eff_chunk, request) else pieces(eff_chunk, request);
             const q = &p.queues[@intFromBool(ahead)];
             _ = std.c.pthread_mutex_lock(&p.mu);
             defer _ = std.c.pthread_mutex_unlock(&p.mu);
+            if (!ahead) p.demand_active += 1;
+            defer if (!ahead) {
+                p.demand_active -= 1;
+                if (p.demand_active == 0 and p.queues[1].len > 0) _ = std.c.pthread_cond_broadcast(&p.work);
+            };
             for (requests, 0..) |request, i| {
                 const fd = files[request.span.file].fd;
                 if (q2s != null and q2s.?[i]) {
                     var at: usize = 0;
                     while (at < request.span.length) {
-                        const len = if (p.chunk == 0) request.span.length else @min(p.chunk, request.span.length - at);
+                        const len = if (eff_chunk == 0) request.span.length else @min(eff_chunk, request.span.length - at);
                         while (q.len == capacity) _ = std.c.pthread_cond_wait(&p.done, &p.mu);
                         q.items[(q.head + q.len) % capacity] = .{
                             .fd = fd,
@@ -317,7 +342,7 @@ pub const Pool = struct {
                 }
                 var at: usize = 0;
                 while (at < request.destination.len) {
-                    const len = pieceLen(p.chunk, request.span.offset + at, request.destination.len - at);
+                    const len = pieceLen(eff_chunk, request.span.offset + at, request.destination.len - at);
                     while (q.len == capacity) _ = std.c.pthread_cond_wait(&p.done, &p.mu);
                     q.items[(q.head + q.len) % capacity] = .{
                         .fd = fd,

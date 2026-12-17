@@ -20,7 +20,9 @@ pub fn check(c: *const cfg.Config, backend: Backend, p: *cfg.Problem) !qsa.Geome
 }
 /// `lean` keeps three recurrent frames per stream (current, base and one kept row) instead of window+2: plain
 /// (draft-free) decoding keeps whole windows only, and its prefill writes only each window's last row.
-pub const Options = struct { capacity: usize, window: usize = 16, streams: usize = 1, budget: u64, config_digest: ?[32]u8 = null, lean: bool = false };
+/// `lean_rows` (when `lean` and > 1): allocates `lean_rows + 2` frames so banked multi-token MTP verification can
+/// keep any prefix of up to `lean_rows` rows while prefill still collapses into frame 2.
+pub const Options = struct { capacity: usize, window: usize = 16, streams: usize = 1, budget: u64, config_digest: ?[32]u8 = null, lean: bool = false, lean_rows: usize = 1 };
 pub const Plan = struct {
     rows: usize,
     scratch: usize,
@@ -59,7 +61,7 @@ pub const Plan = struct {
             for ([_]usize{ 1, 7, 10, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22 }) |i| scratch = try std.math.add(usize, scratch, try std.math.add(usize, z.bytes[i], 15));
         }
         const layout = try @import("state_layout.zig").Layout.of(c, o.capacity);
-        const state = try layout.deviceBytes(if (o.lean) 1 else o.window);
+        const state = try layout.deviceBytes(if (o.lean) @max(@as(usize, 1), o.lean_rows) else o.window);
         const logits = try std.math.mul(usize, c.vocab, 2);
         const slots = try std.math.mul(u64, o.streams, try std.math.add(usize, state, logits));
         const indexed = for (c.kinds[0..c.layers]) |kind| {

@@ -42,6 +42,8 @@ pub fn warmRows() usize {
     return std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 1;
 }
 
+const warm_rank = @import("prefill_warm_rank.zig");
+
 pub fn canUse(e: anytype, slot: anytype, len: usize) bool {
     const G = @TypeOf(e.gpu);
     if (!enabled()) return false;
@@ -170,11 +172,20 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
     defer e.a.free(unique_ids);
     const seen = try e.a.alloc(bool, c.experts);
     defer e.a.free(seen);
-    const warm_k = if (compute_logits) @min(n, warmRows()) else 0;
-    const warm_cap = if (warm_k > 0) @min(ec.capacity(), geometry.layers.len * warm_k * c.top_k) else 0;
+    // TF_QWEN4_PREFILL_WARM_RANKED=N,K (prefill_warm_rank.zig) takes the place of the trailing-rows warm.
+    const ranked = if (compute_logits) warm_rank.fromEnv() else null;
+    const ranked_k = if (ranked) |r| warm_rank.perLayer(r.per_layer, ec.capacity(), geometry.layers.len, c.experts) else 0;
+    const warm_k = if (!compute_logits) 0 else if (ranked) |r| (if (ranked_k > 0) @min(n, r.rows) else 0) else @min(n, warmRows());
+    const warm_cap = if (warm_k == 0) 0 else if (ranked != null) geometry.layers.len * ranked_k else @min(ec.capacity(), geometry.layers.len * warm_k * c.top_k);
     const warm_keys = try e.a.alloc(usize, warm_cap);
     defer e.a.free(warm_keys);
     var warm_len: usize = 0;
+    const rank_count = try e.a.alloc(u32, if (ranked_k > 0) c.experts else 0);
+    defer e.a.free(rank_count);
+    const rank_last = try e.a.alloc(u32, rank_count.len);
+    defer e.a.free(rank_last);
+    const rank_ids = try e.a.alloc(u32, ranked_k);
+    defer e.a.free(rank_ids);
 
     // Embed all N tokens into h_all on host, matching ops.embed exactly.
     {
@@ -272,6 +283,8 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
     const chunk_p1: usize = if (mps_on and n >= 1024 and p1_avail >= 96 * 1024 * 1024) 1024 else if (n >= 512 and p1_avail >= 48 * 1024 * 1024) 512 else if (n >= 256 and p1_avail >= 24 * 1024 * 1024) 256 else if (n >= 128 and p1_avail >= 12 * 1024 * 1024) 128 else 64;
 
     for (geometry.layers, 0..) |layer, i| {
+        // TF_QWEN4_MEM_LAYERS (diagnostic): the footprint (MiB) as each layer's prefill starts.
+        if (std.c.getenv("TF_QWEN4_MEM_LAYERS") != null) std.debug.print("QWEN4_MEM_LAYER {d} {d:.1}\n", .{ i, @import("mem_report.zig").mib(@import("mem_report.zig").footprint()) });
         const tp1 = if (profile) @TypeOf(ec.*).now() else 0;
         const l = state.layout.layers[i];
         const r = e.model.layers[i].routed orelse return error.Qwen4RoutedLayer;
@@ -484,7 +497,15 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
         try ec.demandUnique(i, unique_ids[0..u], n);
         ec.ns_demand += @TypeOf(ec.*).now() - td;
 
-        if (warm_k > 0 and warm_len < warm_keys.len) {
+        if (warm_k > 0 and ranked != null and warm_len < warm_keys.len) {
+            const base = i * (c.experts + 1);
+            const got = warm_rank.rank(picks_host, slots, c.top_k, n - warm_k, n, rank_count, rank_last, rank_ids);
+            for (rank_ids[0..got]) |id| {
+                if (warm_len == warm_keys.len) break;
+                warm_keys[warm_len] = base + id;
+                warm_len += 1;
+            }
+        } else if (warm_k > 0 and warm_len < warm_keys.len) {
             const per_layer = c.experts + 1;
             const base = i * per_layer;
             @memset(seen, false);
@@ -697,7 +718,7 @@ fn runMacro(e: anytype, slot: anytype, tokens: []const u32, compute_logits: bool
     try e.backend.drain();
     drained = true;
     try ec.quiesce();
-    if (warm_len > 0) try ec.warmKeys(warm_keys[0..warm_len]);
+    if (warm_len > 0) try ec.warmKeys(warm_keys[0..warm_len], ranked != null);
 
     state.pos = start_pos + n;
     state.base_pos = start_pos + n;

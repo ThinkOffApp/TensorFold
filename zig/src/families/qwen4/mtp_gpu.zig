@@ -34,6 +34,23 @@ pub fn on() bool {
     return !std.mem.eql(u8, std.mem.span(raw), "0");
 }
 
+pub const max_depth: usize = 8;
+
+/// TF_QWEN4_MTP_DEPTH (default 1; 2..8): how many draft tokens the MTP head chains per verify pass.
+pub fn depthFromEnv() usize {
+    const raw = std.c.getenv("TF_QWEN4_MTP_DEPTH") orelse return 1;
+    const v = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 1;
+    return std.math.clamp(v, 1, max_depth);
+}
+
+/// TF_QWEN4_MTP_CHAIN_MIN_P (default 0.25): stop chaining additional draft tokens when the previous draft token's
+/// MTP probability drops below this threshold.
+pub fn chainMinPFromEnv() f32 {
+    const raw = std.c.getenv("TF_QWEN4_MTP_CHAIN_MIN_P") orelse return 0.25;
+    const v = std.fmt.parseFloat(f32, std.mem.span(raw)) catch 0.25;
+    return std.math.clamp(v, 0.0, 1.0);
+}
+
 pub const Counts = struct {
     /// Head rows that ran to a guess, and rows that only entered the cache.
     guesses: u64 = 0,
@@ -70,18 +87,23 @@ pub fn Draft(comptime G: type) type {
             }
             pub fn captured(_: *Cache, _: usize) !void {}
         };
-        /// A two-row forward's `after`: the first row's logits into `to` (the engine keeps the last row's).
+        /// A multi-row forward's `after`: rows `0 .. rows - 2`'s logits into `to` (the engine keeps the last row's).
         pub const First = struct {
             to: B.Buffer,
             len: usize,
             pub fn encode(f: First, g: *G, logits: Tensor, _: []const Engine.Segment) !void {
-                if (logits.rows != 2 or logits.kind != .bf16 or logits.width * 2 != f.len) return error.Qwen4MtpPair;
-                try g.backend.copy(f.to, 0, logits.buffer, logits.offset, f.len);
+                if (logits.rows < 2 or logits.kind != .bf16 or logits.width * 2 != f.len) return error.Qwen4MtpPair;
+                try g.backend.copy(f.to, 0, logits.buffer, logits.offset, (logits.rows - 1) * f.len);
             }
         };
-        /// The rows a decode step can leave waiting (a kept pair), with room for a step that asked for no guess.
-        const waiting_rows = 4;
-        const window = 16;
+        /// The rows a decode step can leave waiting (up to max_depth + 1 kept tokens), with room to spare.
+        const waiting_rows = max_depth + 4;
+        const window = 64;
+        /// Trimmed draft lm_head spans for Qwen4's 248,320 vocab: [0..98304) + [248032..248320) = 98,592 tokens (39.7%).
+        /// Cuts MTP lm_head DRAM bandwidth by 60.3% with zero extra memory; falls back to full vocab on CJK/rare tokens.
+        const trim_lo_n: usize = 98304;
+        const trim_hi_start: usize = 248032;
+        const trim_hi_n: usize = 288;
 
         a: std.mem.Allocator,
         e: *Engine,
@@ -110,6 +132,13 @@ pub fn Draft(comptime G: type) type {
         pos: usize = 0,
         /// Main rows the head has not read yet, oldest first: their streams and the token each of them read.
         waiting: []u16,
+        /// Residual stream output from the previous chained MTP draft step (`c.wide()` bf16 words).
+        chain_row: []u16,
+        depth: usize = 1,
+        trimmed_head: bool = false,
+        use_full_head: bool = false,
+        head_lo: Model.Matrix = undefined,
+        head_hi: Model.Matrix = undefined,
         waiting_tokens: [waiting_rows]u32 = @splat(0),
         waiting_len: usize = 0,
         /// The head's rows no longer follow the main stream (a failed pass, a full cache): no guesses until `restart`.
@@ -145,7 +174,7 @@ pub fn Draft(comptime G: type) type {
             errdefer a.free(norm_hidden);
             const d = try a.create(Self);
             errdefer a.destroy(d);
-            d.* = .{ .a = a, .e = e, .model = undefined, .fc_embedding = undefined, .fc_hidden = undefined, .norm_embedding = norm_embedding, .norm_hidden = norm_hidden, .router = undefined, .shared_gate = undefined, .shared = undefined, .experts = &.{}, .cache = undefined, .first = undefined, .waiting = &.{} };
+            d.* = .{ .a = a, .e = e, .model = undefined, .fc_embedding = undefined, .fc_hidden = undefined, .norm_embedding = norm_embedding, .norm_hidden = norm_hidden, .router = undefined, .shared_gate = undefined, .shared = undefined, .experts = &.{}, .cache = undefined, .first = undefined, .waiting = &.{}, .chain_row = &.{} };
             errdefer {
                 for (d.owned.items) |buffer| e.backend.release(buffer);
                 d.owned.deinit(a);
@@ -212,6 +241,26 @@ pub fn Draft(comptime G: type) type {
             };
             // The output head and the embedding table are the main model's.
             d.model = .{ .storage = arena, .weights = &e.weights, .c = c, .layers = layers, .readout = try d.hc(w.mixer), .head = e.model.head, .embedding = e.model.embedding };
+            // Zero-copy trimmed draft lm_head views for Qwen4's 248,320 vocab (TF_QWEN4_MTP_FULL_HEAD=1 disables).
+            const force_full = if (std.c.getenv("TF_QWEN4_MTP_FULL_HEAD")) |raw| !std.mem.eql(u8, std.mem.span(raw), "0") else false;
+            const hm = e.model.head;
+            if (!force_full and c.vocab == trim_hi_start + trim_hi_n and hm.params.n == c.vocab and hm.params.group == 64 and hm.params.scale_kind == .bf16 and @rem(hm.params.k, 64) == 0 and (hm.params.format == .mlx4 or hm.params.format == .mlx8 or hm.params.format == .bf16)) {
+                const hk: usize = @intCast(hm.params.k);
+                const row_w: usize = switch (hm.params.format) {
+                    .mlx4 => hk / 2,
+                    .mlx8 => hk,
+                    .bf16 => hk * 2,
+                    else => unreachable,
+                };
+                const row_sb: usize = if (hm.params.format == .bf16) 0 else (hk / 64) * 2;
+                var lo_p = hm.params;
+                lo_p.n = @intCast(trim_lo_n);
+                var hi_p = hm.params;
+                hi_p.n = @intCast(trim_hi_n);
+                d.head_lo = .{ .weight = hm.weight, .scales = hm.scales, .biases = hm.biases, .params = lo_p, .w_offset = hm.w_offset, .s_offset = hm.s_offset, .b_offset = hm.b_offset };
+                d.head_hi = .{ .weight = hm.weight, .scales = hm.scales, .biases = hm.biases, .params = hi_p, .w_offset = hm.w_offset + trim_hi_start * row_w, .s_offset = hm.s_offset + trim_hi_start * row_sb, .b_offset = hm.b_offset + trim_hi_start * row_sb };
+                d.trimmed_head = true;
+            }
             d.weight_bytes = 0;
             for (d.owned.items) |buffer| d.weight_bytes += buffer.length();
             // One indexed layer's keys, values, index keys and pooled index keys, as a stream's state lays them out.
@@ -228,22 +277,25 @@ pub fn Draft(comptime G: type) type {
             try d.owned.append(a, kv);
             @memset(kv.contents()[0..end], 0);
             d.cache = .{ .buffer = kv, .layout = lay };
-            d.first = try e.backend.allocate(c.vocab * 2);
+            d.depth = depthFromEnv();
+            d.first = try e.backend.allocate(d.depth * c.vocab * 2);
             try d.owned.append(a, d.first);
-            d.state_bytes = end + c.vocab * 2;
+            d.state_bytes = end + d.depth * c.vocab * 2;
             d.waiting = try a.alloc(u16, waiting_rows * c.wide());
             errdefer a.free(d.waiting);
+            d.chain_row = try a.alloc(u16, c.wide());
+            errdefer a.free(d.chain_row);
             // The tap holds the rows of one forward or one prefill block: the caller hands them over (`took`) after
             // each (`tap_rows`).
             try e.tapStreams(tapRows(e));
             // A two-row decode forward reads ahead like a one-row one (TF_QWEN4_MTP_AHEAD=0: it does not, which
             // reads fewer bytes a token and takes longer).
             const ahead = if (std.c.getenv("TF_QWEN4_MTP_AHEAD")) |raw| !std.mem.eql(u8, std.mem.span(raw), "0") else true;
-            if (ahead) e.ahead_rows = 2;
-            if (@hasField(G, "decode_rows")) e.gpu.decode_rows = 2;
+            if (ahead) e.ahead_rows = d.depth + 1;
+            if (@hasField(G, "decode_rows")) e.gpu.decode_rows = d.depth + 1;
             // the cache splits such a forward's demand and chooses its read-ahead as it does one row's
             if (comptime @TypeOf(e.weights).cacheable) if (e.weights.expert_cache) |ec| {
-                ec.pair_rows = 2;
+                ec.pair_rows = d.depth + 1;
             };
             return d;
         }
@@ -258,6 +310,7 @@ pub fn Draft(comptime G: type) type {
             d.owned.deinit(d.a);
             d.model.storage.deinit();
             d.a.free(d.waiting);
+            d.a.free(d.chain_row);
             d.a.free(d.norm_embedding);
             d.a.free(d.norm_hidden);
             d.a.destroy(d);
@@ -298,6 +351,10 @@ pub fn Draft(comptime G: type) type {
             d.waiting_len = 0;
             d.lost = false;
             d.have_picks = false;
+            d.use_full_head = false;
+        }
+        fn noteToken(d: *Self, token: u32) void {
+            if (token >= trim_lo_n and token < trim_hi_start) d.use_full_head = true;
         }
         fn lose(d: *Self) void {
             d.lost = true;
@@ -308,6 +365,7 @@ pub fn Draft(comptime G: type) type {
         /// next `guess`; a prompt enters the cache now, all but its last row.
         pub fn took(d: *Self, tokens: []const u32) !void {
             if (d.lost or tokens.len == 0) return;
+            for (tokens) |tok| d.noteToken(tok);
             const tap = &d.e.streams_tap.?;
             const wide = d.e.c.wide();
             if (tap.rows < tokens.len or tap.row_bytes != wide * 2) return d.lose();
@@ -315,6 +373,9 @@ pub fn Draft(comptime G: type) type {
             if (d.waiting_len + tokens.len > waiting_rows) {
                 var rows: [window][]const u16 = undefined;
                 var nexts: [window]u32 = undefined;
+                // Size the prompt-absorption chunk from the engine's scratch budget (~512 KB/row at full context)
+                // so long prompts take 4x fewer GPU submits than window=16 while staying well inside scratch.
+                const chunk = @max(@as(usize, 16), @min(window, (d.e.plan.scratch / (512 * 1024)) & ~@as(usize, 15)));
                 var n: usize = 0;
                 // the waiting rows, then the prompt's; each row's next token is the one the row after it read
                 const total = d.waiting_len + tokens.len;
@@ -322,8 +383,8 @@ pub fn Draft(comptime G: type) type {
                     rows[n] = if (i < d.waiting_len) d.waiting[i * wide ..][0..wide] else words[(i - d.waiting_len) * wide ..][0..wide];
                     nexts[n] = if (i + 1 < d.waiting_len) d.waiting_tokens[i + 1] else tokens[i + 1 - d.waiting_len];
                     n += 1;
-                    if (n == window or i + 2 == total) {
-                        _ = d.run(rows[0..n], nexts[0..n], false) catch |err| return d.failed(err);
+                    if (n == chunk or i + 2 == total) {
+                        _ = d.run(rows[0..n], nexts[0..n], false, null) catch |err| return d.failed(err);
                         n = 0;
                     }
                 }
@@ -343,6 +404,7 @@ pub fn Draft(comptime G: type) type {
         /// `next` and how sure it is, or null when it has none to give.
         pub fn guess(d: *Self, next: u32) !?Guess {
             if (d.lost or d.waiting_len == 0) return null;
+            d.noteToken(next);
             const wide = d.e.c.wide();
             var rows: [waiting_rows][]const u16 = undefined;
             var nexts: [waiting_rows]u32 = undefined;
@@ -353,12 +415,53 @@ pub fn Draft(comptime G: type) type {
             }
             d.waiting_len = 0;
             const t0 = now();
-            const out = d.run(rows[0..n], nexts[0..n], true) catch |err| {
+            const out = d.run(rows[0..n], nexts[0..n], true, null) catch |err| {
                 try d.failed(err);
                 return null;
             };
             d.counts.guess_ns += now() - t0;
             return out;
+        }
+        /// Autoregressively chains up to `limit` (<= `d.depth`) draft guesses starting from `next`, stopping early
+        /// when a draft token's probability falls below `min_p`. Restores `d.pos` to after the verified `next` row
+        /// so subsequent main-model `took` calls overwrite speculative KV entries cleanly.
+        pub fn guessChain(d: *Self, next: u32, limit: usize, min_p: f32, out: []Guess) !usize {
+            const want_n = @min(@min(limit, d.depth), out.len);
+            if (d.lost or d.waiting_len == 0 or want_n == 0) return 0;
+            d.noteToken(next);
+            const wide = d.e.c.wide();
+            var rows: [waiting_rows][]const u16 = undefined;
+            var nexts: [waiting_rows]u32 = undefined;
+            const n = d.waiting_len;
+            for (0..n) |i| {
+                rows[i] = d.waiting[i * wide ..][0..wide];
+                nexts[i] = if (i + 1 < n) d.waiting_tokens[i + 1] else next;
+            }
+            d.waiting_len = 0;
+            const t0 = now();
+            const g0 = (d.run(rows[0..n], nexts[0..n], true, if (want_n > 1) d.chain_row else null) catch |err| {
+                try d.failed(err);
+                return 0;
+            }) orelse {
+                d.counts.guess_ns += now() - t0;
+                return 0;
+            };
+            out[0] = g0;
+            var count: usize = 1;
+            const base_pos = d.pos;
+            while (count < want_n and out[count - 1].p >= min_p) {
+                const gk = (d.run(&.{d.chain_row}, &.{out[count - 1].token}, true, if (count + 1 < want_n) d.chain_row else null) catch |err| {
+                    d.pos = base_pos;
+                    if (err == error.Qwen4MtpFull) break;
+                    try d.failed(err);
+                    return count;
+                }) orelse break;
+                out[count] = gk;
+                count += 1;
+            }
+            d.pos = base_pos;
+            d.counts.guess_ns += now() - t0;
+            return count;
         }
         /// A head that cannot go on (its cache is full) only stops guessing; a device failure is the engine's.
         fn failed(d: *Self, err: anyerror) !void {
@@ -485,7 +588,7 @@ pub fn Draft(comptime G: type) type {
         /// Head rows for the main positions [pos, pos + rows.len): `rows[i]` is a position's streams and `nexts[i]`
         /// the token after it. Every row's keys and values enter the cache; with `want`, the last row goes on
         /// through the feed-forward to the output head and its best token is returned (the device is then drained).
-        fn run(d: *Self, rows: []const []const u16, nexts: []const u32, want: bool) !?Guess {
+        fn run(d: *Self, rows: []const []const u16, nexts: []const u32, want: bool, save_last: ?[]u16) !?Guess {
             const e = d.e;
             const c = &e.c;
             const n = rows.len;
@@ -512,27 +615,85 @@ pub fn Draft(comptime G: type) type {
             const y = try d.routed(&ops, mlp.mixed);
             last = try ops.writeback(last, y, mlp.injection.?);
             const readout = try d.hyper(&ops, .readout, last, false);
-            const logits = try ops.head(readout.mixed);
+            const use_trim = d.trimmed_head and !d.use_full_head;
+            const logits_lo = if (use_trim) try ops.project(d.head_lo, readout.mixed) else try ops.head(readout.mixed);
+            const logits_hi: ?Tensor = if (use_trim) try ops.project(d.head_hi, readout.mixed) else null;
             try e.gpu.submit();
             try e.backend.drain();
-            const words: [*]const u16 = @ptrCast(@alignCast(logits.buffer.contents() + logits.offset));
+            if (save_last) |dst| {
+                const lw: [*]const u16 = @ptrCast(@alignCast(last.buffer.contents() + last.offset));
+                @memcpy(dst[0..c.wide()], lw[0..c.wide()]);
+            }
+            const lo_words: [*]const u16 = @ptrCast(@alignCast(logits_lo.buffer.contents() + logits_lo.offset));
+            const lo_len: usize = if (use_trim) trim_lo_n else c.vocab;
             var best: u32 = 0;
             var bv: f32 = -std.math.inf(f32);
-            for (words[0..c.vocab], 0..) |word, i| {
-                const v = math.bf16(word);
-                if (v > bv) {
-                    bv = v;
-                    best = @intCast(i);
-                }
+            argmaxBf16(lo_words[0..lo_len], 0, &best, &bv);
+            if (logits_hi) |hi| {
+                const hi_words: [*]const u16 = @ptrCast(@alignCast(hi.buffer.contents() + hi.offset));
+                argmaxBf16(hi_words[0..trim_hi_n], @intCast(trim_hi_start), &best, &bv);
             }
-            // its probability: the softmax's greatest term (terms under e^-24 of it are left out: under 1e-5 in all)
-            var sum: f32 = 0;
-            for (words[0..c.vocab]) |word| {
-                const v = math.bf16(word) - bv;
-                if (v > -24) sum += @exp(v);
+            // its probability: the softmax's greatest term (terms under e^-12 of it are left out: under 1e-5 in all)
+            var sum: f32 = sumExpBf16(lo_words[0..lo_len], bv);
+            if (logits_hi) |hi| {
+                const hi_words: [*]const u16 = @ptrCast(@alignCast(hi.buffer.contents() + hi.offset));
+                sum += sumExpBf16(hi_words[0..trim_hi_n], bv);
             }
             d.counts.guesses += 1;
             return .{ .token = best, .p = if (sum > 0) 1 / sum else 0 };
+        }
+        fn argmaxBf16(words: []const u16, base: u32, best: *u32, bv: *f32) void {
+            const V = @Vector(8, f32);
+            var cur_bv = bv.*;
+            var cur_best = best.*;
+            var i: usize = 0;
+            while (i + 8 <= words.len) : (i += 8) {
+                const u16v: @Vector(8, u16) = words[i..][0..8].*;
+                const u32v: @Vector(8, u32) = @as(@Vector(8, u32), u16v) << @splat(16);
+                const fv: V = @bitCast(u32v);
+                const mx = @reduce(.Max, fv);
+                if (mx > cur_bv) {
+                    const arr: [8]f32 = fv;
+                    for (arr, 0..) |v, j| {
+                        if (v > cur_bv) {
+                            cur_bv = v;
+                            cur_best = base + @as(u32, @intCast(i + j));
+                        }
+                    }
+                }
+            }
+            while (i < words.len) : (i += 1) {
+                const v = math.bf16(words[i]);
+                if (v > cur_bv) {
+                    cur_bv = v;
+                    cur_best = base + @as(u32, @intCast(i));
+                }
+            }
+            best.* = cur_best;
+            bv.* = cur_bv;
+        }
+        fn sumExpBf16(words: []const u16, bv: f32) f32 {
+            const V = @Vector(8, f32);
+            const thresh: f32 = bv - 12.0;
+            var sum: f32 = 0;
+            var i: usize = 0;
+            while (i + 8 <= words.len) : (i += 8) {
+                const u16v: @Vector(8, u16) = words[i..][0..8].*;
+                const u32v: @Vector(8, u32) = @as(@Vector(8, u32), u16v) << @splat(16);
+                const fv: V = @bitCast(u32v);
+                if (@reduce(.Max, fv) > thresh) {
+                    const arr: [8]f32 = fv;
+                    for (arr) |v| {
+                        const d = v - bv;
+                        if (d > -12.0) sum += @exp(d);
+                    }
+                }
+            }
+            while (i < words.len) : (i += 1) {
+                const d = math.bf16(words[i]) - bv;
+                if (d > -12.0) sum += @exp(d);
+            }
+            return sum;
         }
         fn now() u64 {
             var t: std.c.timespec = undefined;

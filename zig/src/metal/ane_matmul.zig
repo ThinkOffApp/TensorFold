@@ -185,7 +185,11 @@ const ModelEntry = struct {
 var model_cache: [32]ModelEntry = @splat(.{});
 var model_count: usize = 0;
 
-var surface_cache: [8]SurfaceSlot = @splat(.{});
+/// Room for every surface a prefill uses (Qwen4: 7 weight shapes, and the x / y shapes of each row bucket, 40 at
+/// most), so none is evicted and created again: each surface the ANE has read stays charged to the process for a
+/// while after its release, and with 8 slots a 3601-token prefill churned them into a +1.3 to 1.6 GB footprint
+/// transient (macOS, measured). Kept surfaces hold ~190 MB after a 1024-row prefill (~100 MB more than 8 slots).
+var surface_cache: [48]SurfaceSlot = @splat(.{});
 var surface_count: usize = 0;
 
 fn getSurface(device: Device, rows: usize, cols: usize, exclude_a: ?usize, exclude_b: ?usize) ?usize {

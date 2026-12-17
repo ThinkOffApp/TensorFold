@@ -64,6 +64,8 @@ pub fn Kernels(comptime metal: type) type {
         mlx4_r2: metal.Pipeline,
         /// qwen4_mlx4_gemv_lanes32, _lanes8, _lanes4 (TF_QWEN4_GEMV4_LANES).
         mlx4_lanes: [3]metal.Pipeline,
+        /// Multi-row (2..8 rows) variants reading each weight once across verify rows.
+        mlx4_lanes_mr: [3]metal.Pipeline,
 
         pub fn load(a: std.mem.Allocator, device: metal.Device) !Self {
             const text = try source(a);
@@ -89,10 +91,19 @@ pub fn Kernels(comptime metal: type) type {
                 made += 1;
                 if (four_lanes[i].maxThreads() < 128 or four_lanes[i].simdWidth() != 32) return error.Qwen4Tg32Threads;
             }
-            return .{ .device = device, .mlx8 = mlx8, .mlx8_r2 = mlx8_r2, .mlx4 = mlx4, .mlx4_r2 = mlx4_r2, .mlx4_lanes = four_lanes };
+            var four_lanes_mr: [3]metal.Pipeline = undefined;
+            var made_mr: usize = 0;
+            errdefer for (four_lanes_mr[0..made_mr]) |q| q.deinit();
+            for ([_][:0]const u8{ "qwen4_mlx4_gemv_lanes32_mr", "qwen4_mlx4_gemv_lanes8_mr", "qwen4_mlx4_gemv_lanes4_mr" }, 0..) |name, i| {
+                four_lanes_mr[i] = try metal.Pipeline.init(device, lib, name, false);
+                made_mr += 1;
+                if (four_lanes_mr[i].maxThreads() < 128 or four_lanes_mr[i].simdWidth() != 32) return error.Qwen4Tg32Threads;
+            }
+            return .{ .device = device, .mlx8 = mlx8, .mlx8_r2 = mlx8_r2, .mlx4 = mlx4, .mlx4_r2 = mlx4_r2, .mlx4_lanes = four_lanes, .mlx4_lanes_mr = four_lanes_mr };
         }
 
         pub fn deinit(k: *Self) void {
+            for (k.mlx4_lanes_mr) |q| q.deinit();
             for (k.mlx4_lanes) |q| q.deinit();
             k.mlx4_r2.deinit();
             k.mlx4.deinit();
@@ -112,8 +123,10 @@ pub fn Kernels(comptime metal: type) type {
         /// checked as the maintained encoder checks them. `pair`: two rows are a decode token and its drafted
         /// successor, which qwen4_mlx8_gemv_tg32_r2 takes (else two rows are a prompt's, as any other count).
         pub fn project(k: *const Self, enc: metal.ComputeEncoder, p: wo.Params, x: View, w: View, s: View, b: View, out: View, pair: bool) !bool {
+            const four = p.format == .mlx4;
+            const mr = pair and four and p.rows >= 2 and p.rows <= 8 and lanes();
             const two = pair and p.rows == 2;
-            if (p.rows != 1 and !two and !allowMultiRow()) return false;
+            if (p.rows != 1 and !two and !mr and !allowMultiRow()) return false;
             if ((p.format != .mlx8 and p.format != .mlx4) or p.group != 64 or p.scale_kind != .bf16 or @rem(p.k, 64) != 0 or @rem(p.n, 4) != 0) return false;
             if (enc.deviceId() != k.device.id) return error.WeightOnlyContext;
             const views = [_]View{ x, w, s, b, out };
@@ -121,12 +134,12 @@ pub fn Kernels(comptime metal: type) type {
             for (views, &ranges) |v, *r| r.* = try k.range(v);
             try wo.buffers(p, ranges[0], ranges[1], ranges[2], ranges[3], ranges[4]);
             for ([_]usize{ 0, 2, 3, 4 }) |i| if (ranges[i].address % 2 != 0) return false;
-            const four = p.format == .mlx4;
-            if (four and p.rows == 1 and lanes()) {
+            if (four and (p.rows == 1 or mr) and lanes()) {
                 // lanes 32, 8, 4: the first that divides the 64-groups, with n a multiple of its columns a threadgroup
                 const groups: usize = @intCast(@divExact(p.k, 64));
                 const n: usize = @intCast(p.n);
-                for ([_]usize{ 32, 8, 4 }, k.mlx4_lanes) |l, pipe| {
+                const pipes = if (mr) k.mlx4_lanes_mr else k.mlx4_lanes;
+                for ([_]usize{ 32, 8, 4 }, pipes) |l, pipe| {
                     if (groups % l != 0 or n % (128 / l) != 0 or ranges[1].address % 16 != 0 or ranges[0].address % 16 != 0) continue;
                     enc.setPipeline(pipe);
                     for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
@@ -135,6 +148,7 @@ pub fn Kernels(comptime metal: type) type {
                     enc.barrier();
                     return true;
                 }
+                if (mr and !two and !allowMultiRow()) return false;
             }
             enc.setPipeline(if (two) (if (four) k.mlx4_r2 else k.mlx8_r2) else if (four) k.mlx4 else k.mlx8);
             for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);

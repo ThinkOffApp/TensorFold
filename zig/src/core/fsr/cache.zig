@@ -260,6 +260,16 @@ pub const Cache = struct {
         h.* = .{ .now = h.before };
     }
 
+    /// Experts read ahead that are still in their slot and were never demanded (`ahead_wasted` counts only those
+    /// displaced): with it, used / (used + late + wasted + this) covers every forecast read. A count, nothing changes.
+    pub fn aheadResidentUnused(c: *const Cache) usize {
+        var n: usize = 0;
+        for (c.slots, c.ahead) |s, h| {
+            if (s.key != null and h.now != 0) n += 1;
+        }
+        return n;
+    }
+
     /// Ready slabs held, the resident demand and every slot: occupancy, hits and evictions at a glance.
     pub fn occupancy(c: *const Cache) struct { held: usize, capacity: usize, hits: u64, evictions: u64 } {
         var n: usize = 0;

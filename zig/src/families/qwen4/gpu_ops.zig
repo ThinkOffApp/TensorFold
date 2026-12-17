@@ -585,10 +585,11 @@ pub fn Ops(comptime G: type) type {
                 @import("expert_lat.zig").attach(o.gpu.backend.commands);
                 const ev = try o.gpu.gateSignal(v);
                 const base: [*]const u8 = picks.buffer.contents();
+                const lbase: [*]const u8 = logits.buffer.contents();
                 const fc = @import("expert_forecast.zig");
                 const hostk = told and rows == 1 and fc.hostTopK();
                 const ap: ?Tensor = if (comptime @hasDecl(G, "aheadCut")) (if (told) try o.gpu.aheadPicks(layer, if (hostk) c.experts + 1 else slots, rows) else null) else null;
-                try ec.post(.{ .layer = layer, .picks = @ptrCast(@alignCast(base + picks.offset)), .rows = rows, .stride = slots, .topk = topk, .predicted = next != null, .reached = v, .gate = ExpertGate.of(@TypeOf(ev), ev), .told = if (ap) |to| .{ .gate = ExpertGate.of(@TypeOf(ev), o.gpu.ahead.?.told), .at = @ptrCast(@alignCast(to.buffer.contents() + to.offset)), .experts = if (hostk) c.experts else 0 } else null });
+                try ec.post(.{ .layer = layer, .picks = @ptrCast(@alignCast(base + picks.offset)), .rows = rows, .stride = slots, .topk = topk, .predicted = next != null, .reached = v, .gate = ExpertGate.of(@TypeOf(ev), ev), .told = if (ap) |to| .{ .gate = ExpertGate.of(@TypeOf(ev), o.gpu.ahead.?.told), .at = @ptrCast(@alignCast(to.buffer.contents() + to.offset)), .experts = if (hostk) c.experts else 0 } else null, .logits = if (rows == 1) @ptrCast(@alignCast(lbase + logits.offset)) else null, .logit_stride = c.experts + 1 });
                 // TF_QWEN4_EXPERT_AHEAD_JOIN: the prediction first, in the early pass's buffer; else after the shared
                 // expert (which needs no routed slot and runs while the host makes the demand), in a buffer of its own.
                 const split = ec.splitOffset(rows);

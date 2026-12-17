@@ -9,3 +9,5 @@ pub const reader = family.reader;
 test {
     _ = family;
 }
+
+pub const minicpm5_app = @import("src/families/minicpm5/app.zig");

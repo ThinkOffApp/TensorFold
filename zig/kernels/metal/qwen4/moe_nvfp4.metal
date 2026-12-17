@@ -697,11 +697,11 @@ struct Qwen4Nvfp4DownSgArgs {
     constant Qwen4Nvfp4GateUpSgArgs& p [[buffer(10)]],
     uint lid [[thread_index_in_threadgroup]],
     uint2 group [[threadgroup_position_in_grid]]) {
-    const int tile_idx = int(group.y);
-    const int col0 = int(group.x) * 64;
+    const int tile_idx = int(group.x);
+    const int col0 = int(group.y) * 64;
     if (tile_idx >= p.n_tiles || col0 >= p.n) return;
 
-    const Qwen4ExpertTile tile = tiles[tile_idx];
+    const device Qwen4ExpertTile& tile = tiles[tile_idx];
     const uint pslot = p.use_map ? slot_map[tile.eid] : tile.eid;
     const int K = p.k;
     const int N = p.n;
@@ -761,9 +761,17 @@ struct Qwen4Nvfp4DownSgArgs {
 
     for (int k0 = 0; k0 < K; k0 += 64) {
         if (a_valid) {
-            const device ushort* xp = x + x_base + ulong(k0 + a_col);
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) tg.ab.As[a_row][a_col + j] = half(tf_wo_bf(xp[j]));
+            const device ushort4* xp = reinterpret_cast<const device ushort4*>(x + x_base + ulong(k0 + a_col));
+            const ushort4 x0 = xp[0];
+            const ushort4 x1 = xp[1];
+            tg.ab.As[a_row][a_col + 0] = half(tf_wo_bf(x0.x));
+            tg.ab.As[a_row][a_col + 1] = half(tf_wo_bf(x0.y));
+            tg.ab.As[a_row][a_col + 2] = half(tf_wo_bf(x0.z));
+            tg.ab.As[a_row][a_col + 3] = half(tf_wo_bf(x0.w));
+            tg.ab.As[a_row][a_col + 4] = half(tf_wo_bf(x1.x));
+            tg.ab.As[a_row][a_col + 5] = half(tf_wo_bf(x1.y));
+            tg.ab.As[a_row][a_col + 6] = half(tf_wo_bf(x1.z));
+            tg.ab.As[a_row][a_col + 7] = half(tf_wo_bf(x1.w));
         } else {
             #pragma unroll
             for (int j = 0; j < 8; ++j) tg.ab.As[a_row][a_col + j] = half(0.0f);
@@ -774,20 +782,20 @@ struct Qwen4Nvfp4DownSgArgs {
             const float scg = tf_fast_fp8(es_g[s_col_off + ulong(kb >> 4)]) * g_scale;
             const float scu = tf_fast_fp8(es_u[s_col_off + ulong(kb >> 4)]) * u_scale;
             #ifdef TF_QWEN4_Q2
-            const device uchar* wpg = ew_g + w_col_off + ulong(kb >> 2);
-            const device uchar* wpu = ew_u + w_col_off + ulong(kb >> 2);
+            const half vg0 = half(1.0772f * scg);
+            const half vg1 = half(3.9342f * scg);
+            const half vu0 = half(1.0772f * scu);
+            const half vu1 = half(3.9342f * scu);
+            const uint pg = *reinterpret_cast<const device uint*>(ew_g + w_col_off + ulong(kb >> 2));
+            const uint pu = *reinterpret_cast<const device uint*>(ew_u + w_col_off + ulong(kb >> 2));
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const uchar bg = wpg[j];
-                tg.ab.Bg[b_n][b_k + j * 4 + 0] = half(TF_Q2_LUT[bg & 3u] * scg);
-                tg.ab.Bg[b_n][b_k + j * 4 + 1] = half(TF_Q2_LUT[(bg >> 2) & 3u] * scg);
-                tg.ab.Bg[b_n][b_k + j * 4 + 2] = half(TF_Q2_LUT[(bg >> 4) & 3u] * scg);
-                tg.ab.Bg[b_n][b_k + j * 4 + 3] = half(TF_Q2_LUT[(bg >> 6) & 3u] * scg);
-                const uchar bu = wpu[j];
-                tg.ab.Bu[b_n][b_k + j * 4 + 0] = half(TF_Q2_LUT[bu & 3u] * scu);
-                tg.ab.Bu[b_n][b_k + j * 4 + 1] = half(TF_Q2_LUT[(bu >> 2) & 3u] * scu);
-                tg.ab.Bu[b_n][b_k + j * 4 + 2] = half(TF_Q2_LUT[(bu >> 4) & 3u] * scu);
-                tg.ab.Bu[b_n][b_k + j * 4 + 3] = half(TF_Q2_LUT[(bu >> 6) & 3u] * scu);
+            for (int j = 0; j < 16; ++j) {
+                const uint cg = (pg >> (j * 2)) & 3u;
+                const half mg = (cg & 1u) ? vg1 : vg0;
+                tg.ab.Bg[b_n][b_k + j] = (cg & 2u) ? -mg : mg;
+                const uint cu = (pu >> (j * 2)) & 3u;
+                const half mu = (cu & 1u) ? vu1 : vu0;
+                tg.ab.Bu[b_n][b_k + j] = (cu & 2u) ? -mu : mu;
             }
             #else
             const device uchar* wpg = ew_g + w_col_off + ulong(kb >> 1);
@@ -880,11 +888,11 @@ struct Qwen4Nvfp4DownSgArgs {
     constant Qwen4Nvfp4DownSgArgs& p [[buffer(7)]],
     uint lid [[thread_index_in_threadgroup]],
     uint2 group [[threadgroup_position_in_grid]]) {
-    const int tile_idx = int(group.y);
-    const int col0 = int(group.x) * 64;
+    const int tile_idx = int(group.x);
+    const int col0 = int(group.y) * 64;
     if (tile_idx >= p.n_tiles || col0 >= p.n) return;
 
-    const Qwen4ExpertTile tile = tiles[tile_idx];
+    const device Qwen4ExpertTile& tile = tiles[tile_idx];
     const uint pslot = p.use_map ? slot_map[tile.eid] : tile.eid;
     const int K = p.k;
     const int N = p.n;
@@ -934,9 +942,17 @@ struct Qwen4Nvfp4DownSgArgs {
 
     for (int k0 = 0; k0 < K; k0 += 64) {
         if (a_valid) {
-            const device ushort* xp = act + x_base + ulong(k0 + a_col);
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) tg.ab.As[a_row][a_col + j] = half(tf_wo_bf(xp[j]));
+            const device ushort4* xp = reinterpret_cast<const device ushort4*>(act + x_base + ulong(k0 + a_col));
+            const ushort4 x0 = xp[0];
+            const ushort4 x1 = xp[1];
+            tg.ab.As[a_row][a_col + 0] = half(tf_wo_bf(x0.x));
+            tg.ab.As[a_row][a_col + 1] = half(tf_wo_bf(x0.y));
+            tg.ab.As[a_row][a_col + 2] = half(tf_wo_bf(x0.z));
+            tg.ab.As[a_row][a_col + 3] = half(tf_wo_bf(x0.w));
+            tg.ab.As[a_row][a_col + 4] = half(tf_wo_bf(x1.x));
+            tg.ab.As[a_row][a_col + 5] = half(tf_wo_bf(x1.y));
+            tg.ab.As[a_row][a_col + 6] = half(tf_wo_bf(x1.z));
+            tg.ab.As[a_row][a_col + 7] = half(tf_wo_bf(x1.w));
         } else {
             #pragma unroll
             for (int j = 0; j < 8; ++j) tg.ab.As[a_row][a_col + j] = half(0.0f);
@@ -946,14 +962,14 @@ struct Qwen4Nvfp4DownSgArgs {
             const int kb = k0 + b_k;
             const float sc = tf_fast_fp8(es[s_col_off + ulong(kb >> 4)]) * gs;
             #ifdef TF_QWEN4_Q2
-            const device uchar* wp = ew + w_col_off + ulong(kb >> 2);
+            const half v0 = half(1.0772f * sc);
+            const half v1 = half(3.9342f * sc);
+            const uint packed = *reinterpret_cast<const device uint*>(ew + w_col_off + ulong(kb >> 2));
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const uchar byte = wp[j];
-                tg.ab.Bs[b_n][b_k + j * 4 + 0] = half(TF_Q2_LUT[byte & 3u] * sc);
-                tg.ab.Bs[b_n][b_k + j * 4 + 1] = half(TF_Q2_LUT[(byte >> 2) & 3u] * sc);
-                tg.ab.Bs[b_n][b_k + j * 4 + 2] = half(TF_Q2_LUT[(byte >> 4) & 3u] * sc);
-                tg.ab.Bs[b_n][b_k + j * 4 + 3] = half(TF_Q2_LUT[(byte >> 6) & 3u] * sc);
+            for (int j = 0; j < 16; ++j) {
+                const uint c = (packed >> (j * 2)) & 3u;
+                const half m = (c & 1u) ? v1 : v0;
+                tg.ab.Bs[b_n][b_k + j] = (c & 2u) ? -m : m;
             }
             #else
             const device uchar* wp = ew + w_col_off + ulong(kb >> 1);

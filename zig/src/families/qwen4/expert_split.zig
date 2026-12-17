@@ -26,8 +26,8 @@ pub fn fromEnv() bool {
 }
 
 const absent: u32 = 0xffff_ffff;
-/// The most routed experts of one row this handles.
-pub const max = 32;
+/// The most routed experts of one decode/verify forward this handles.
+pub const max = 96;
 
 pub const Trust = struct {
     /// Per slot: the key whose global scales it holds (those are written at a key's demand), or none.

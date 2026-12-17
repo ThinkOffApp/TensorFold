@@ -17,6 +17,7 @@ fn engine(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin
     // the server's tokenizer and Jinja engine, for the chat session
     mod.addImport("tokenizer", b.createModule(.{ .root_source_file = b.path("zig/src/core/tokenizer/tokenizer.zig"), .target = target, .optimize = optimize, .link_libc = true }));
     mod.addImport("template", b.createModule(.{ .root_source_file = b.path("zig/src/core/template/template.zig"), .target = target, .optimize = optimize, .link_libc = true }));
+    mod.addImport("small_dense", b.createModule(.{ .root_source_file = b.path("zig/src/families/small_dense/metal_dense.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{.{ .name = "metal", .module = m.metal }} }));
     return mod;
 }
 
