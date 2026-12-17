@@ -1,0 +1,106 @@
+#version 450
+#include "common.glsl"
+
+// Inkling-2-Mini attention prep (batched via gl_WorkGroupID.y = token index):
+// Dispatch: (32, n_tok, 1) with 128 threads/group.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QRawBuf  { uint16_t Q_RAW[]; };
+layout(set = 0, binding = 1) readonly buffer QScBuf   { uint16_t Q_SCALE[]; };
+layout(set = 0, binding = 2) readonly buffer RRawBuf  { uint16_t REL_RAW[]; };
+layout(set = 0, binding = 3) readonly buffer RScBuf   { uint16_t REL_SCALE[]; };
+layout(set = 0, binding = 4) readonly buffer KConvBuf { uint16_t K_CONV[]; };
+layout(set = 0, binding = 5) readonly buffer VConvBuf { uint16_t V_CONV[]; };
+layout(set = 0, binding = 6) writeonly buffer QPrepBuf{ uint16_t Q_PREP[]; };
+layout(set = 0, binding = 7) writeonly buffer RPrepBuf{ uint16_t REL_PREP[]; };
+layout(set = 0, binding = 8) writeonly buffer KvKBuf  { uint16_t KV_K[]; };
+layout(set = 0, binding = 9) writeonly buffer KvVBuf  { uint16_t KV_V[]; };
+
+layout(push_constant) uniform PC {
+    uint pos0;
+    uint ring;
+    uint is_global;
+    uint kv_visit_off;
+} pc;
+
+shared float sh_sum[128];
+
+float clip_factor(float ss, float thr) {
+    return min(thr / (sqrt(ss) + 1e-6), 1.0);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint pos = pc.pos0 + t;
+    const float QK_CLIP = 22.627416997969522;
+    const float REL_CLIP = 8.0;
+
+    if (wg < 24u) {
+        uint h = wg;
+        float tau = (pc.is_global != 0u) ? (1.0 + 0.1 * log(max(float(pos + 1u) / 8192.0, 1.0))) : 1.0;
+
+        uint qsc_idx = h * 128u + tid;
+        uint qidx = t * 3072u + qsc_idx;
+        float qv = bf(Q_RAW[qidx]) * bf(Q_SCALE[qsc_idx]);
+        sh_sum[tid] = qv * qv;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (tid < s) sh_sum[tid] += sh_sum[tid + s];
+            barrier();
+        }
+        float qf = clip_factor(sh_sum[0], QK_CLIP);
+        uint16_t qonce = to_bf16(qv * qf);
+        Q_PREP[qidx] = (pc.is_global != 0u) ? to_bf16(bf(qonce) * tau) : qonce;
+
+        barrier();
+        float rv = 0.0;
+        if (tid < 16u) {
+            uint rsc_idx = h * 16u + tid;
+            uint ridx = t * 384u + rsc_idx;
+            rv = bf(REL_RAW[ridx]) * bf(REL_SCALE[rsc_idx]);
+            sh_sum[tid] = rv * rv;
+        }
+        barrier();
+        if (tid < 8u) sh_sum[tid] += sh_sum[tid + 8u];
+        barrier();
+        if (tid < 4u) sh_sum[tid] += sh_sum[tid + 4u];
+        barrier();
+        if (tid < 2u) sh_sum[tid] += sh_sum[tid + 2u];
+        barrier();
+        if (tid == 0u) sh_sum[0] += sh_sum[1];
+        barrier();
+        if (tid < 16u) {
+            float rf = clip_factor(sh_sum[0], REL_CLIP);
+            uint16_t ronce = to_bf16(rv * rf);
+            REL_PREP[t * 384u + h * 16u + tid] = (pc.is_global != 0u) ? to_bf16(bf(ronce) * tau) : ronce;
+        }
+    } else {
+        uint kvh = wg - 24u;
+        uint slot_pos = pos % pc.ring;
+        uint dst_base = pc.kv_visit_off + (kvh * pc.ring + slot_pos) * 128u;
+        uint src_idx = t * 1024u + kvh * 128u + tid;
+
+        float kv = bf(K_CONV[src_idx]);
+        sh_sum[tid] = kv * kv;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (tid < s) sh_sum[tid] += sh_sum[tid + s];
+            barrier();
+        }
+        float kf = clip_factor(sh_sum[0], QK_CLIP);
+        KV_K[dst_base + tid] = to_bf16(kv * kf);
+
+        barrier();
+        float vv = bf(V_CONV[src_idx]);
+        sh_sum[tid] = vv * vv;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (tid < s) sh_sum[tid] += sh_sum[tid + s];
+            barrier();
+        }
+        float vf = inversesqrt(sh_sum[0] / 128.0 + 1e-6);
+        KV_V[dst_base + tid] = to_bf16(vv * vf);
+    }
+}

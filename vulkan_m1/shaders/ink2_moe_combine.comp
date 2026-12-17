@@ -1,0 +1,24 @@
+#version 450
+#include "common.glsl"
+
+// Inkling-2-Mini MoE combine (batched via gl_WorkGroupID.y = token index):
+// Dispatch: ((2304 + 255) / 256, n_tok, 1) with 256 threads/group.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer ExpBuf { uint16_t EXPERT_OUTS[]; };
+layout(set = 0, binding = 1) readonly buffer WgtBuf { float WEIGHTS[]; };
+layout(set = 0, binding = 2) writeonly buffer OutBuf{ uint16_t OUT[]; };
+
+void main() {
+    uint d = gl_GlobalInvocationID.x;
+    uint t = gl_WorkGroupID.y;
+    const uint H = 2304u;
+    if (d >= H) return;
+    float acc = 0.0;
+    uint wbase = t * 8u;
+    uint ebase = t * 8u * H + d;
+    for (uint e = 0u; e < 8u; ++e) {
+        acc += WEIGHTS[wbase + e] * bf(EXPERT_OUTS[ebase + e * H]);
+    }
+    OUT[t * H + d] = to_bf16(acc);
+}

@@ -1,0 +1,140 @@
+#version 450
+#include "common.glsl"
+
+// Batched MiniCPM5-15B-A2.5B causal prefill attention (4 query tokens/WG, 4x KV reuse, HD=128) + sigmoid output gate.
+// Bit-exact reduction order with minicpm5_attn.comp.
+// Dispatch: (NQ, (n_tok + 3) / 4, 1) with 128 threads/group.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf { uint16_t Q[]; };      // [n_tok * NQ * HD]
+layout(set = 0, binding = 1) readonly buffer QkvBuf { uint16_t P[]; };    // [n_tok * pw] (gates at head*2*HD + HD + d)
+layout(set = 0, binding = 2) readonly buffer KcBuf { uint16_t KC[]; };    // [max_ctx * NKV * HD]
+layout(set = 0, binding = 3) readonly buffer VcBuf { uint16_t VC[]; };    // [max_ctx * NKV * HD]
+layout(set = 0, binding = 4) writeonly buffer OutBuf { uint16_t OUT[]; }; // [n_tok * NQ * HD]
+
+layout(push_constant) uniform PC {
+    uint nq;      // 32
+    uint nkv;     // 2
+    uint hd;      // 128
+    uint pos0;    // first token position in chunk
+    uint n_tok;   // tokens in chunk
+    uint pw;      // stride of P per token (8704)
+    float scale;  // 1 / sqrt(128)
+    uint tok_off; // starting token offset in Q, P, OUT
+} pc;
+
+shared vec4 sh_dot[128];
+shared vec4 sh_res;
+
+void main() {
+    uint d = gl_LocalInvocationID.x; // 0..127
+    uint head = gl_WorkGroupID.x;    // 0..31
+    uint t0 = gl_WorkGroupID.y * 4u;
+    if (t0 >= pc.n_tok) return;
+
+    uint kvh = head / (pc.nq / pc.nkv);
+    uint q_stride = pc.nq * pc.hd;
+    uint cnt = min(4u, pc.n_tok - t0);
+    uint t1 = (cnt > 1u) ? (t0 + 1u) : t0;
+    uint t2 = (cnt > 2u) ? (t0 + 2u) : t0;
+    uint t3 = (cnt > 3u) ? (t0 + 3u) : t0;
+
+    uint g0 = pc.tok_off + t0;
+    uint g1 = pc.tok_off + t1;
+    uint g2 = pc.tok_off + t2;
+    uint g3 = pc.tok_off + t3;
+
+    vec4 qv = vec4(
+        bf(Q[g0 * q_stride + head * pc.hd + d]),
+        (cnt > 1u) ? bf(Q[g1 * q_stride + head * pc.hd + d]) : 0.0,
+        (cnt > 2u) ? bf(Q[g2 * q_stride + head * pc.hd + d]) : 0.0,
+        (cnt > 3u) ? bf(Q[g3 * q_stride + head * pc.hd + d]) : 0.0
+    );
+
+    float m0 = -3.402823466e38, l0 = 0.0, acc0 = 0.0;
+    float m1 = -3.402823466e38, l1 = 0.0, acc1 = 0.0;
+    float m2 = -3.402823466e38, l2 = 0.0, acc2 = 0.0;
+    float m3 = -3.402823466e38, l3 = 0.0, acc3 = 0.0;
+
+    uint p0_lim = pc.pos0 + t0;
+    uint p1_lim = pc.pos0 + t1;
+    uint p2_lim = pc.pos0 + t2;
+    uint p3_lim = pc.pos0 + t3;
+    uint ntok_max = pc.pos0 + t0 + cnt;
+    bool fast_sg64 = (gl_SubgroupSize >= 64u);
+
+    for (uint t = 0u; t < ntok_max; ++t) {
+        uint kv_idx = (t * pc.nkv + kvh) * pc.hd + d;
+        float kv = bf(KC[kv_idx]);
+        sh_dot[d] = qv * kv;
+        barrier();
+
+        vec4 dots;
+        if (fast_sg64) {
+            if (d < 64u) {
+                vec4 v = sh_dot[d] + sh_dot[d + 64u];
+                v += subgroupShuffleXor(v, 32u);
+                v += subgroupShuffleXor(v, 16u);
+                v += subgroupShuffleXor(v, 8u);
+                v += subgroupShuffleXor(v, 4u);
+                v += subgroupShuffleXor(v, 2u);
+                v += subgroupShuffleXor(v, 1u);
+                if (d == 0u) sh_res = v;
+            }
+            barrier();
+            dots = sh_res;
+        } else {
+            for (uint s = 64u; s > 0u; s >>= 1u) {
+                if (d < s) sh_dot[d] += sh_dot[d + s];
+                barrier();
+            }
+            dots = sh_dot[0];
+        }
+        barrier();
+
+        float vv = bf(VC[kv_idx]);
+
+        if (t <= p0_lim) {
+            float sc = dots.x * pc.scale;
+            float mn = max(m0, sc);
+            float al = (l0 > 0.0) ? exp(m0 - mn) : 0.0;
+            float p = exp(sc - mn);
+            acc0 = fma(acc0, al, p * vv);
+            l0 = fma(l0, al, p);
+            m0 = mn;
+        }
+        if (cnt > 1u && t <= p1_lim) {
+            float sc = dots.y * pc.scale;
+            float mn = max(m1, sc);
+            float al = (l1 > 0.0) ? exp(m1 - mn) : 0.0;
+            float p = exp(sc - mn);
+            acc1 = fma(acc1, al, p * vv);
+            l1 = fma(l1, al, p);
+            m1 = mn;
+        }
+        if (cnt > 2u && t <= p2_lim) {
+            float sc = dots.z * pc.scale;
+            float mn = max(m2, sc);
+            float al = (l2 > 0.0) ? exp(m2 - mn) : 0.0;
+            float p = exp(sc - mn);
+            acc2 = fma(acc2, al, p * vv);
+            l2 = fma(l2, al, p);
+            m2 = mn;
+        }
+        if (cnt > 3u && t <= p3_lim) {
+            float sc = dots.w * pc.scale;
+            float mn = max(m3, sc);
+            float al = (l3 > 0.0) ? exp(m3 - mn) : 0.0;
+            float p = exp(sc - mn);
+            acc3 = fma(acc3, al, p * vv);
+            l3 = fma(l3, al, p);
+            m3 = mn;
+        }
+    }
+
+    uint gate_off = head * 2u * pc.hd + pc.hd + d;
+    OUT[g0 * q_stride + head * pc.hd + d] = to_bf16(cut(acc0 / l0) * cut(tf_sigmoid(bf(P[g0 * pc.pw + gate_off]))));
+    if (cnt > 1u) OUT[g1 * q_stride + head * pc.hd + d] = to_bf16(cut(acc1 / l1) * cut(tf_sigmoid(bf(P[g1 * pc.pw + gate_off]))));
+    if (cnt > 2u) OUT[g2 * q_stride + head * pc.hd + d] = to_bf16(cut(acc2 / l2) * cut(tf_sigmoid(bf(P[g2 * pc.pw + gate_off]))));
+    if (cnt > 3u) OUT[g3 * q_stride + head * pc.hd + d] = to_bf16(cut(acc3 / l3) * cut(tf_sigmoid(bf(P[g3 * pc.pw + gate_off]))));
+}

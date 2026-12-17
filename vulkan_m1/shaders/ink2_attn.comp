@@ -1,0 +1,97 @@
+#version 450
+#include "common.glsl"
+
+// Inkling-2-Mini relative-position GQA attention (batched via gl_WorkGroupID.y = token index):
+// Dispatch: (24, n_tok, 1) with 128 threads/group.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QPrepBuf { uint16_t Q_PREP[]; };
+layout(set = 0, binding = 1) readonly buffer RPrepBuf { uint16_t REL_PREP[]; };
+layout(set = 0, binding = 2) readonly buffer RelPrjBuf{ uint16_t REL_PROJ[]; };
+layout(set = 0, binding = 3) readonly buffer KvKBuf   { uint16_t KV_K[]; };
+layout(set = 0, binding = 4) readonly buffer KvVBuf   { uint16_t KV_V[]; };
+layout(set = 0, binding = 5) readonly buffer SinkBuf  { uint16_t SINK[]; };
+layout(set = 0, binding = 6) readonly buffer GateBuf  { uint16_t GATE[]; };
+layout(set = 0, binding = 7) writeonly buffer OutBuf  { uint16_t ATT_OUT[]; };
+
+layout(push_constant) uniform PC {
+    uint pos0;
+    uint ring;
+    uint window;
+    uint kv_visit_off;
+} pc;
+
+shared float sh_dot[128];
+shared float sh_rel[16];
+shared float sh_rf[16];
+shared float sh_a0;
+shared float sh_p;
+
+void main() {
+    uint d = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint pos = pc.pos0 + t;
+    uint kvh = h / 3u;
+    const float ATTN_SCALE = 0.08838834764831845;
+    const float LOG2E = 1.4426950408889634;
+
+    uint qidx = t * 3072u + h * 128u + d;
+    float qf = bf(Q_PREP[qidx]);
+    if (d < 16u) sh_rf[d] = bf(REL_PREP[t * 384u + h * 16u + d]);
+    barrier();
+
+    uint lo = (pc.window > 0u && pos + 1u > pc.window) ? (pos + 1u - pc.window) : 0u;
+    float acc = 0.0;
+    float top = -3.402823466e+38;
+    float total = 0.0;
+    uint kvh_base = pc.kv_visit_off + kvh * pc.ring * 128u;
+
+    for (uint kp = lo; kp <= pos; ++kp) {
+        uint at_off = kvh_base + (kp % pc.ring) * 128u;
+        sh_dot[d] = bf(KV_K[at_off + d]) * qf;
+        uint dist = pos - kp;
+        if (d < 16u) {
+            sh_rel[d] = (dist < 1024u) ? (sh_rf[d] * bf(REL_PROJ[d * 1024u + dist])) : 0.0;
+        }
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (d < s) sh_dot[d] += sh_dot[d + s];
+            if (s <= 8u && d < s) sh_rel[d] += sh_rel[d + s];
+            barrier();
+        }
+        if (d == 0u) {
+            float bias = (dist < 1024u) ? cut(sh_rel[0]) : 0.0;
+            float score = (sh_dot[0] * ATTN_SCALE + bias) * LOG2E;
+            if (kp == lo) {
+                top = score;
+                sh_a0 = 0.0;
+                sh_p = 1.0;
+                total = 1.0;
+            } else {
+                float nxt = max(top, score);
+                float a0 = exp2(top - nxt);
+                float p = cut(exp2(score - nxt));
+                total = total * a0 + p;
+                top = nxt;
+                sh_a0 = a0;
+                sh_p = p;
+            }
+        }
+        barrier();
+        acc = acc * sh_a0 + sh_p * bf(KV_V[at_off + d]);
+    }
+
+    if (d == 0u) {
+        float sk = bf(SINK[t * 24u + h]) * LOG2E;
+        float mf = max(top, sk);
+        float a0 = exp2(top - mf);
+        float denom = total * a0 + exp2(sk - mf);
+        sh_a0 = a0 / denom;
+    }
+    barrier();
+
+    float y = acc * sh_a0;
+    float gv = bf(GATE[qidx]);
+    ATT_OUT[qidx] = to_bf16(y * (1.0 / (1.0 + exp(-gv))));
+}

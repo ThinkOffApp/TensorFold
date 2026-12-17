@@ -18,6 +18,8 @@ shaders were written for that GPU; others are untested.
 | `shaders/*.comp` | The GLSL compute shaders (`*_m2` run two token positions in one pass, `*q4*` read 4-bit dense weights) |
 | `vk_engine.zig` | The model: loading, the expert cache and its reader threads, prefill, decode and the draft head |
 | `vk_android_chat.zig` | The exported C ABI: chat template, tokenizer, prefix reuse between turns, token callback |
+| `vk_dense.zig`, `vk_dense_chat.zig`, `chat_prompt.zig` | Small dense models (below): the engine, its chat turn, the prompt renderer both paths share |
+| `dense_main.zig`, `build_dense.sh`, `dense_reference.py` | The dense engine's command-line check and its numpy reference |
 | `tensor_bytes.zig` | Byte ranges of checkpoint tensors for the loaders |
 | `model40_main.zig`, `layer0_main.zig` | Command-line test binaries: the whole model, and layer 0 against a CPU reference |
 | `requant_mtp_nvfp4.py` | Makes the draft-head file (below) |
@@ -121,6 +123,36 @@ Read by the command-line binaries alone (`model40_main.zig`):
 | `TF_VK_PF_SHARED_ONLY` | `1` limits the two-position read-ahead to the experts predicted for both positions |
 | `TF_VK_GPU_ONLY`, `TF_VK_IO_ONLY`, `TF_VK_IO_ONLY_MISSES`, `TF_VK_CADENCE_MS` | Run the GPU work or the flash reads alone at a fixed pace (`power_ablation.sh`) |
 | `TF_VK_SIGTEST` | `1` installs an empty SIGUSR1 handler and reports the signals and retried reads at the end |
+
+## Small dense models
+
+The same library also runs small dense checkpoints with every weight resident on the GPU (`vk_dense.zig`): the
+Llama architecture (`LlamaForCausalLM`, which is how MiniCPM5-2B ships) and LFM3 (`Lfm3ForCausalLM`, LFM3-1.7B: short
+convolution, full- and sliding-window attention layers, sandwich norms, a sigmoid output gate per head, a head tied to
+the embedding). `vk_android_chat.zig` sends a model folder there when its `config.json` names one of the two; the C ABI
+is unchanged, and only one engine holds GPU memory at a time.
+
+* **Weights.** The checkpoint's BF16 matrices are quantized to 4 bits while loading (64 weights a group, a bf16 scale
+  and bias per group, the packing of `q4_gemv_sn.comp`); q, k, v (and LFM3's gate) are fused into one matrix, gate and
+  up into another. Norm weights stay f32. The embedding stays in the checkpoint and one row is read per token. No
+  converted copy is written; loading reads and quantizes the whole checkpoint each time the engine opens.
+* **Forward.** f32 residual; RMSNorm, RoPE (cos and sin built on the CPU the way Hugging Face builds them), attention
+  over a bf16 KV cache (softmax over every key in shared memory, so at most 4096 positions), SwiGLU and LFM3's
+  convolution in `shaders/dn_*.comp`. The prompt goes through in chunks of 64 tokens with the batched 4-bit kernel
+  (`q4_gemv_sn_mb.comp`), each written token alone with `q4_gemv_sn.comp`. Greedy decoding; the previous turn's tokens
+  are reused when the new prompt starts with them.
+* **Shaders.** `toolchain.sh` compiles `dn_*.comp` without `glslc -O`: with `-O`, MoltenVK ran the value loop of
+  `dn_attn.comp` zero times (valid SPIR-V, wrong output on an M5 Max).
+
+`build_dense.sh mac|android` builds `dense-vk`, a command-line check over the same code: `ids` (prompt and token ids,
+no GPU), `chat` (turns as the app runs them) and `logits` (teacher-forced logits to a file). `dense_reference.py` is
+its numpy reference: `make` writes a synthetic checkpoint with a real model's shapes and tokenizer, `check` compares
+the engine's logits row by row with a CPU forward over the same 4-bit weights (or the BF16 weights with
+`--bf16-weights`).
+
+Debugging switches read by `vk_dense.zig`: `TF_VK_DENSE_LAYERS` (run only the first n layers),
+`TF_VK_DENSE_DUMP=<folder>` (write the scratch buffers after each forward), `TF_VK_DENSE_SYNC=1` (one submit a
+dispatch).
 
 ## Chunked prefill
 

@@ -1,0 +1,54 @@
+#version 450
+#include "common.glsl"
+
+// Inkling-2-Mini convStaticStep (batched sequentially over n_tok tokens in registers!):
+// Dispatch: ((ch + 255) / 256, 1, 1) with 256 threads/group.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer HistBuf        { uint16_t HIST[]; };
+layout(set = 0, binding = 1) readonly buffer RawBuf{ uint16_t RAW[]; };
+layout(set = 0, binding = 2) readonly buffer WBuf  { uint16_t W[]; };
+layout(set = 0, binding = 3) writeonly buffer OutBuf{ uint16_t OUT[]; };
+
+layout(push_constant) uniform PC {
+    uint ch;
+    uint hist_off;
+    uint n_tok;
+} pc;
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= pc.ch) return;
+    uint h0 = pc.hist_off + c;
+    uint h1 = pc.hist_off + pc.ch + c;
+    uint h2 = pc.hist_off + 2u * pc.ch + c;
+
+    uint16_t r0 = HIST[h0];
+    uint16_t r1 = HIST[h1];
+    uint16_t r2 = HIST[h2];
+
+    uint wb = c * 4u;
+    float w0 = bf(W[wb + 0u]);
+    float w1 = bf(W[wb + 1u]);
+    float w2 = bf(W[wb + 2u]);
+    float w3 = bf(W[wb + 3u]);
+    const float inv_sqrt5 = 0.4472135954999579;
+
+    for (uint t = 0u; t < pc.n_tok; ++t) {
+        uint idx = t * pc.ch + c;
+        uint16_t r3 = RAW[idx];
+        float t0 = bf(r0);
+        float t1 = bf(r1);
+        float t2 = bf(r2);
+        float t3 = bf(r3);
+        float sum = t3 + w0 * t0 + w1 * t1 + w2 * t2 + w3 * t3;
+        OUT[idx] = to_bf16(sum * inv_sqrt5);
+        r0 = r1;
+        r1 = r2;
+        r2 = r3;
+    }
+
+    HIST[h0] = r0;
+    HIST[h1] = r1;
+    HIST[h2] = r2;
+}

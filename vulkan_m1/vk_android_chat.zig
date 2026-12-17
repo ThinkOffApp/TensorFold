@@ -2,6 +2,10 @@ const std = @import("std");
 const tok = @import("tokenizer");
 const template = @import("template");
 const engine_mod = @import("vk_engine.zig");
+const chat_prompt = @import("chat_prompt.zig");
+const dense_chat = @import("vk_dense_chat.zig");
+const minicpm5_chat = @import("vk_minicpm5_chat.zig");
+const inkling2_chat = @import("vk_inkling2_chat.zig");
 
 threadlocal var tls_anchor: u8 align(64) = 0;
 var stopped = std.atomic.Value(bool).init(false);
@@ -15,41 +19,8 @@ fn nowNs() u64 {
     return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
 }
 
-const RenderedPrompt = struct {
-    s: []u8,
-    spans: []template.Span,
-    fn deinit(p: *RenderedPrompt, a: std.mem.Allocator) void {
-        a.free(p.s);
-        a.free(p.spans);
-    }
-};
-
-fn renderMessages(a: std.mem.Allocator, io: std.Io, dir: []const u8, json: []const u8) !RenderedPrompt {
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    const temp = arena.allocator();
-    const messages = try std.json.parseFromSlice(std.json.Value, temp, json, .{ .allocate = .alloc_always });
-    if (messages.value != .array) return error.InvalidChatMessages;
-    const text = blk: {
-        for ([_][]const u8{ "chat_template.jinja", "tokenizer-compat/chat_template.jinja" }) |name| {
-            const path = try std.fs.path.join(temp, &.{ dir, name });
-            if (std.Io.Dir.cwd().readFileAlloc(io, path, temp, .limited(16 << 20))) |v| break :blk v else |_| {}
-        }
-        return error.NoChatTemplate;
-    };
-    const config_path = try std.fs.path.join(temp, &.{ dir, "tokenizer_config.json" });
-    const config = try std.Io.Dir.cwd().readFileAlloc(io, config_path, temp, .limited(16 << 20));
-    const specials = try std.json.parseFromSlice(std.json.Value, temp, config, .{ .allocate = .alloc_always });
-    var compiled = try template.compile(temp, text, null);
-    defer compiled.deinit();
-    var context: std.json.ObjectMap = .empty;
-    defer context.deinit(temp);
-    try context.put(temp, "enable_thinking", .{ .bool = false });
-    const result = try template.renderMarked(temp, &compiled, messages.value, .null, .{ .object = context }, specials.value, true, null, null);
-    const own = try a.dupe(u8, result.s);
-    errdefer a.free(own);
-    return .{ .s = own, .spans = try a.dupe(template.Span, result.spans) };
-}
+const RenderedPrompt = chat_prompt.RenderedPrompt;
+const renderMessages = chat_prompt.renderMessages;
 
 export fn tf_chat_stop() void {
     stopped.store(true, .release);
@@ -101,6 +72,9 @@ fn generateEntry(model: [*:0]const u8, prompt: []const u8, spans: []const templa
                 existing.reset();
             }
         }
+        dense_chat.drop();
+        minicpm5_chat.drop();
+        inkling2_chat.drop();
         if (silent_on_vk_fail and (err == error.VkOpenFailed or err == error.VkAllocFailed)) return -2;
         callback(ctx, name.ptr, name.len);
         return 1;
@@ -113,6 +87,38 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
     const io = threaded.io();
+
+    // Small dense checkpoints (Llama architecture such as MiniCPM5-2B, LFM3) run on their own engine; only one
+    // engine holds GPU memory at a time.
+    if (dense_chat.isDenseModel(a, io, model)) {
+        if (cached_engine) |existing| {
+            existing.deinit();
+            cached_engine = null;
+        }
+        minicpm5_chat.drop();
+        inkling2_chat.drop();
+        return dense_chat.run(a, io, model, prompt, spans, callback, ctx, &stopped);
+    }
+    dense_chat.drop();
+
+    if (minicpm5_chat.isMiniCpm5Model(a, io, model)) {
+        if (cached_engine) |existing| {
+            existing.deinit();
+            cached_engine = null;
+        }
+        inkling2_chat.drop();
+        return minicpm5_chat.run(a, io, model, prompt, spans, callback, ctx, &stopped);
+    }
+    minicpm5_chat.drop();
+
+    if (inkling2_chat.isInkling2Model(a, io, model)) {
+        if (cached_engine) |existing| {
+            existing.deinit();
+            cached_engine = null;
+        }
+        return inkling2_chat.run(a, io, model, prompt, spans, callback, ctx, &stopped);
+    }
+    inkling2_chat.drop();
 
     var tokenizer = try tok.loadTokenizer(io, a, model);
     defer tokenizer.deinit();

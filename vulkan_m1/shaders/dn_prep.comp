@@ -1,0 +1,71 @@
+#version 450
+#include "common.glsl"
+
+// Dense engine attention prep for one head of one token: optional per-head RMSNorm (LFM3 q_norm / k_norm), RoPE in
+// the rotate_half layout from a host-built cos/sin table (pairs i and i + D/2; zero-frequency pairs pass through),
+// then q to Q (f32 holding bf16 values, as the bf16 model rounds it), k and v to this layer's bf16 KV cache at position pos0 + t.
+// QKV row: [q heads (nh*D) | k heads (nkv*D) | v heads (nkv*D) | optional gate].
+// Dispatch: (nh + nkv, n_tok, 1) with 64 threads/group; D = 128.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QKVBuf { uint16_t QKV[]; };
+layout(set = 0, binding = 1) writeonly buffer QBuf { float Q[]; };
+layout(set = 0, binding = 2) writeonly buffer KBuf { uint16_t KC[]; };
+layout(set = 0, binding = 3) writeonly buffer VBuf { uint16_t VC[]; };
+layout(set = 0, binding = 4) readonly buffer RopeBuf { float CS[]; };
+layout(set = 0, binding = 5) readonly buffer NormBuf { float NW[]; }; // [q_norm D | k_norm D]
+
+layout(push_constant) uniform PC {
+    uint nh;
+    uint nkv;
+    uint qkv_stride;
+    uint pos0;
+    uint qk_norm;
+    float eps;
+} pc;
+
+const uint D = 128u;
+const uint H2 = 64u;
+shared float sh[64];
+
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    uint head = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint pos = pc.pos0 + t;
+    uint row = t * pc.qkv_stride;
+    bool is_q = head < pc.nh;
+    uint kvh = head - pc.nh;
+    uint src = is_q ? row + head * D : row + pc.nh * D + kvh * D;
+    float a = bf(QKV[src + i]);
+    float b = bf(QKV[src + i + H2]);
+    if (pc.qk_norm != 0u) {
+        sh[i] = a * a + b * b;
+        barrier();
+        for (uint w = 32u; w > 0u; w >>= 1u) {
+            if (i < w) sh[i] += sh[i + w];
+            barrier();
+        }
+        float inv = inversesqrt(sh[0] / float(D) + pc.eps);
+        uint nb = is_q ? 0u : D;
+        a = cut(NW[nb + i] * cut(a * inv));
+        b = cut(NW[nb + i + H2] * cut(b * inv));
+    }
+    float cs = CS[(pos * H2 + i) * 2u];
+    float sn = CS[(pos * H2 + i) * 2u + 1u];
+    float ra = a * cs - b * sn;
+    float rb = b * cs + a * sn;
+    if (is_q) {
+        uint qb = (t * pc.nh + head) * D;
+        Q[qb + i] = cut(ra);
+        Q[qb + i + H2] = cut(rb);
+    } else {
+        uint kvd = pc.nkv * D;
+        uint cb = pos * kvd + kvh * D;
+        KC[cb + i] = to_bf16(ra);
+        KC[cb + i + H2] = to_bf16(rb);
+        uint vs = row + pc.nh * D + kvd + kvh * D;
+        VC[cb + i] = QKV[vs + i];
+        VC[cb + i + H2] = QKV[vs + i + H2];
+    }
+}

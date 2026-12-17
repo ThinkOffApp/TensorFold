@@ -1,0 +1,19 @@
+#version 450
+#include "common.glsl"
+
+// Dense engine SwiGLU over a fused gate|up row: A[t][i] = bf16(bf16(silu(G[t][i])) * U[t][i]), GU row = [gate | up].
+// Dispatch: ((inter + 255) / 256, n_tok, 1) with 256 threads/group.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer GUBuf { uint16_t GU[]; };
+layout(set = 0, binding = 1) writeonly buffer ABuf { uint16_t A[]; };
+
+layout(push_constant) uniform PC { uint inter; } pc;
+
+void main() {
+    uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (i >= pc.inter) return;
+    uint t = gl_WorkGroupID.y;
+    uint g = t * 2u * pc.inter + i;
+    A[t * pc.inter + i] = to_bf16(cut(tf_silu(bf(GU[g]))) * bf(GU[g + pc.inter]));
+}

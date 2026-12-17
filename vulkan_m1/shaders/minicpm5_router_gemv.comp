@@ -1,0 +1,37 @@
+#version 450
+#include "common.glsl"
+
+// MiniCPM5-15B-A2.5B router GEMV (1 or n_tok tokens): fp32 W[experts, hidden] @ bf16 X[tok, hidden] -> fp32 LOGS[tok, experts].
+// Dispatch: (experts, n_tok, 1) with 64 threads/group.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uint16_t X[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf { float W[]; };
+layout(set = 0, binding = 2) writeonly buffer OutBuf { float LOGS[]; };
+
+layout(push_constant) uniform PC {
+    uint experts;
+    uint hidden;
+} pc;
+
+shared float sh[64];
+
+void main() {
+    uint e = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (e >= pc.experts) return;
+    uint wbase = e * pc.hidden;
+    uint xbase = tok * pc.hidden;
+    float s = 0.0;
+    for (uint i = tid; i < pc.hidden; i += 64u) {
+        s = fma(W[wbase + i], bf(X[xbase + i]), s);
+    }
+    sh[tid] = s;
+    barrier();
+    for (uint w = 32u; w > 0u; w >>= 1u) {
+        if (tid < w) sh[tid] += sh[tid + w];
+        barrier();
+    }
+    if (tid == 0u) LOGS[tok * pc.experts + e] = sh[0];
+}

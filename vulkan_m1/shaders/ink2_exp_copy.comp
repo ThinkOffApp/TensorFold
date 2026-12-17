@@ -1,0 +1,38 @@
+#version 450
+#include "common.glsl"
+
+// Gather or scatter H=2304 bf16 rows for batched routed experts:
+// mode=0 (gather): DST[k * H + d] = SRC[tok_of(k) * H + d]
+// mode=1 (scatter): DST[dst_slot_of(k) * H + d] = SRC[k * H + d]
+// Packed byte array idx[0..15] in 4 uint32 push constants.
+// Dispatch: ((2304 + 255) / 256, count, 1) with 256 threads/group.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer SrcBuf  { uint16_t SRC[]; };
+layout(set = 0, binding = 1) writeonly buffer DstBuf { uint16_t DST[]; };
+
+layout(push_constant) uniform PC {
+    uint mode; // 0 = gather, 1 = scatter
+    uint p0;   // bytes 0..3
+    uint p1;   // bytes 4..7
+    uint p2;   // bytes 8..11
+    uint p3;   // bytes 12..15
+} pc;
+
+uint get_idx(uint k) {
+    uint w = (k < 4u) ? pc.p0 : (k < 8u) ? pc.p1 : (k < 12u) ? pc.p2 : pc.p3;
+    return (w >> ((k & 3u) * 8u)) & 0xFFu;
+}
+
+void main() {
+    uint d = gl_GlobalInvocationID.x;
+    uint k = gl_WorkGroupID.y;
+    const uint H = 2304u;
+    if (d >= H) return;
+    uint idx = get_idx(k);
+    if (pc.mode == 0u) {
+        DST[k * H + d] = SRC[idx * H + d];
+    } else {
+        DST[idx * H + d] = SRC[k * H + d];
+    }
+}

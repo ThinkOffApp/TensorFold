@@ -1,0 +1,109 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+
+// Batched EXL3 matmul over stored 16x16 trellis tiles (up to 8 tokens per weight decode!).
+// Dispatch: (n / 16, (n_tok + 7) / 8, 1) with 128 threads/group.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf   { float16_t X[]; };
+layout(set = 0, binding = 1) readonly buffer TrBuf  { uint TR[]; };
+layout(set = 0, binding = 2) writeonly buffer SumBuf { float SUMS[]; };
+
+layout(push_constant) uniform PC {
+    uint k;
+    uint n;
+    uint halves;         // 2 * K (6 for 3-bit, 10 for 5-bit, 14 for 7-bit)
+    uint tile_k_words;
+    uint tile_n_words;
+    uint base_word;
+    uint n_tok;
+} pc;
+
+float exl3_mul1_val(uint state16) {
+    uint x = state16 * 0x83DCD12Du;
+    uint h = 1024u + (x & 255u) + ((x >> 8u) & 255u) + ((x >> 16u) & 255u) + (x >> 24u);
+    float S = unpackHalf2x16(0x1EEEu).x;
+    float B = unpackHalf2x16(0xC931u).x;
+    return float(float16_t(fma(float(h), S, B)));
+}
+
+uint exl3_state_u32(uint tile_base, uint halves, uint p) {
+    uint ring = 128u * halves;
+    uint end_bit = ((p + 1u) * halves - (((halves & 1u) != 0u) ? ((p + 1u) & 1u) : 0u)) >> 1u;
+    uint start_bit = (end_bit + ring - 16u) % ring;
+    uint wi = start_bit >> 5u;
+    uint off = start_bit & 31u;
+    uint nwords = 4u * halves;
+    uint wi_next = (wi + 1u == nwords) ? 0u : (wi + 1u);
+    uint lo = TR[tile_base + wi];
+    uint hi = TR[tile_base + wi_next];
+    uint carry = (off != 0u) ? (hi >> (32u - off)) : 0u;
+    return ((lo << off) | carry) >> 16u;
+}
+
+shared float sh_part[4][8][16];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint nb = gl_WorkGroupID.x * 16u;
+    uint t0 = gl_WorkGroupID.y * 8u;
+    if (nb >= pc.n || t0 >= pc.n_tok) return;
+    uint nt = min(8u, pc.n_tok - t0);
+
+    uint col_lo = lane >> 2u;
+    uint r_mid = lane & 3u;
+    uint col_base = pc.base_word + gl_WorkGroupID.x * pc.tile_n_words;
+    uint p0 = lane * 8u;
+
+    float acc0[8];
+    float acc1[8];
+    for (uint ti = 0u; ti < 8u; ++ti) {
+        acc0[ti] = 0.0;
+        acc1[ti] = 0.0;
+    }
+
+    for (uint kb = sg * 16u; kb < pc.k; kb += 64u) {
+        uint tile_base = col_base + (kb >> 4u) * pc.tile_k_words;
+        float w0 = exl3_mul1_val(exl3_state_u32(tile_base, pc.halves, p0 + 0u));
+        float w1 = exl3_mul1_val(exl3_state_u32(tile_base, pc.halves, p0 + 1u));
+        float w2 = exl3_mul1_val(exl3_state_u32(tile_base, pc.halves, p0 + 2u));
+        float w3 = exl3_mul1_val(exl3_state_u32(tile_base, pc.halves, p0 + 3u));
+        float w4 = exl3_mul1_val(exl3_state_u32(tile_base, pc.halves, p0 + 4u));
+        float w5 = exl3_mul1_val(exl3_state_u32(tile_base, pc.halves, p0 + 5u));
+        float w6 = exl3_mul1_val(exl3_state_u32(tile_base, pc.halves, p0 + 6u));
+        float w7 = exl3_mul1_val(exl3_state_u32(tile_base, pc.halves, p0 + 7u));
+
+        uint x_off = kb + (r_mid << 1u);
+        for (uint ti = 0u; ti < nt; ++ti) {
+            uint xb = (t0 + ti) * pc.k + x_off;
+            float x0 = float(X[xb + 0u]);
+            float x1 = float(X[xb + 1u]);
+            float x2 = float(X[xb + 8u]);
+            float x3 = float(X[xb + 9u]);
+            acc0[ti] = fma(x0, w0, fma(x1, w1, fma(x2, w2, fma(x3, w3, acc0[ti]))));
+            acc1[ti] = fma(x0, w4, fma(x1, w5, fma(x2, w6, fma(x3, w7, acc1[ti]))));
+        }
+    }
+
+    for (uint ti = 0u; ti < nt; ++ti) {
+        acc0[ti] += subgroupShuffleXor(acc0[ti], 1u);
+        acc0[ti] += subgroupShuffleXor(acc0[ti], 2u);
+        acc1[ti] += subgroupShuffleXor(acc1[ti], 1u);
+        acc1[ti] += subgroupShuffleXor(acc1[ti], 2u);
+        if (r_mid == 0u) {
+            sh_part[sg][ti][col_lo] = acc0[ti];
+            sh_part[sg][ti][col_lo + 8u] = acc1[ti];
+        }
+    }
+    barrier();
+
+    uint col = tid & 15u;
+    uint ti = tid >> 4u; // 0..7
+    if (ti < nt) {
+        SUMS[(t0 + ti) * pc.n + nb + col] = (sh_part[0][ti][col] + sh_part[1][ti][col]) + (sh_part[2][ti][col] + sh_part[3][ti][col]);
+    }
+}

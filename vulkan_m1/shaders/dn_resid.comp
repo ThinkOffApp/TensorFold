@@ -1,0 +1,42 @@
+#version 450
+#include "common.glsl"
+
+// Dense engine residual add: R[t] += Y[t] (mode 0), or R[t] += bf16(w * norm(Y[t])) (mode 1, LFM3 sandwich norm).
+// Dispatch: (n_tok, 1, 1) with 256 threads/group.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer YBuf { uint16_t Y[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf { float W[]; };
+layout(set = 0, binding = 2) buffer RBuf { float R[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    float eps;
+    uint mode;
+} pc;
+
+shared float sh[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint b = gl_WorkGroupID.x * pc.n;
+    if (pc.mode == 0u) {
+        for (uint i = tid; i < pc.n; i += 256u) R[b + i] += bf(Y[b + i]);
+        return;
+    }
+    float s = 0.0;
+    for (uint i = tid; i < pc.n; i += 256u) {
+        float v = bf(Y[b + i]);
+        s = fma(v, v, s);
+    }
+    sh[tid] = s;
+    barrier();
+    for (uint w = 128u; w > 0u; w >>= 1u) {
+        if (tid < w) sh[tid] += sh[tid + w];
+        barrier();
+    }
+    float inv = inversesqrt(sh[0] / float(pc.n) + pc.eps);
+    for (uint i = tid; i < pc.n; i += 256u) {
+        R[b + i] += cut(W[i] * cut(bf(Y[b + i]) * inv));
+    }
+}

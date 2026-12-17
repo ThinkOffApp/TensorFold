@@ -1,0 +1,76 @@
+#version 450
+#include "common.glsl"
+
+// Inkling-2-Mini convDynamicStep (batched sequentially over n_tok tokens):
+// Dispatch: (1, 1, 1) with 256 threads/group.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer HistBuf        { uint16_t HIST[]; };
+layout(set = 0, binding = 1) readonly buffer RawBuf{ uint16_t RAW[]; };
+layout(set = 0, binding = 2) readonly buffer InpBuf{ float INP[]; };
+layout(set = 0, binding = 3) readonly buffer PrjBuf{ uint16_t PROJ[]; };
+layout(set = 0, binding = 4) readonly buffer SwBuf { uint16_t STATIC_W[]; };
+layout(set = 0, binding = 5) writeonly buffer OutBuf{ uint16_t OUT[]; };
+
+layout(push_constant) uniform PC {
+    uint hist_off;
+    uint n_tok;
+} pc;
+
+shared float sh_red[256];
+shared float sh_proj[32];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    const uint H = 2304u;
+    const uint CH = 1024u;
+    uint row = tid >> 3u;  // 0..31
+    uint lane = tid & 7u;  // 0..7
+    uint rbase = row * H;
+
+    for (uint t = 0u; t < pc.n_tok; ++t) {
+        uint ibase = t * H;
+        float acc = 0.0;
+        for (uint d = lane; d < H; d += 8u) {
+            acc += bf(PROJ[rbase + d]) * INP[ibase + d];
+        }
+        sh_red[tid] = acc;
+        barrier();
+        if (lane == 0u) {
+            float s = 0.0;
+            for (uint k = 0u; k < 8u; ++k) s += sh_red[tid + k];
+            sh_proj[row] = cut(s);
+        }
+        barrier();
+
+        for (uint c = tid; c < CH; c += 256u) {
+            uint h0 = pc.hist_off + c;
+            uint h1 = pc.hist_off + CH + c;
+            uint h2 = pc.hist_off + 2u * CH + c;
+
+            uint16_t r0 = HIST[h0];
+            uint16_t r1 = HIST[h1];
+            uint16_t r2 = HIST[h2];
+            uint16_t r3 = RAW[t * CH + c];
+
+            float taps[4];
+            taps[0] = bf(r3);
+            taps[1] = bf(r2);
+            taps[2] = bf(r1);
+            taps[3] = bf(r0);
+
+            float sum = taps[0];
+            uint pbase = 4u * (c >> 7u);
+            for (uint lag = 0u; lag < 4u; ++lag) {
+                float w = bf(STATIC_W[lag * CH + c]) + sh_proj[pbase + lag];
+                sum += w * taps[lag];
+            }
+            OUT[t * CH + c] = to_bf16(sum / 3.0);
+
+            HIST[h0] = r1;
+            HIST[h1] = r2;
+            HIST[h2] = r3;
+        }
+        barrier();
+    }
+}

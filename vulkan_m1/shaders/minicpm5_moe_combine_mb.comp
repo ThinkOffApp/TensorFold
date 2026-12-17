@@ -1,0 +1,30 @@
+#version 450
+#include "common.glsl"
+
+// Batched multi-token MoE combine: weighted sum of topk routed experts + shared expert in OUT[tok, d].
+// Dispatch: (hidden / 128, n_tok, 1) with 128 threads/group.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer YsBuf { uint16_t YS[]; }; // [n_tok * topk * hidden]
+layout(set = 0, binding = 1) readonly buffer WtBuf { float WTS[]; };   // [n_tok * pick_stride]
+layout(set = 0, binding = 2) buffer OutBuf { uint16_t OUT[]; };        // [n_tok * hidden]
+
+layout(push_constant) uniform PC {
+    uint hidden;
+    uint topk;
+    uint pick_stride;
+} pc;
+
+void main() {
+    uint d = gl_WorkGroupID.x * 128u + gl_LocalInvocationID.x;
+    uint tok = gl_WorkGroupID.y;
+    if (d >= pc.hidden) return;
+    uint ybase = tok * pc.topk * pc.hidden + d;
+    uint wbase = tok * pc.pick_stride;
+    float acc = 0.0;
+    for (uint s = 0u; s < pc.topk; ++s) {
+        acc = fma(bf(YS[ybase + s * pc.hidden]), WTS[wbase + s], acc);
+    }
+    acc = fma(bf(OUT[tok * pc.hidden + d]), WTS[wbase + pc.topk], acc);
+    OUT[tok * pc.hidden + d] = to_bf16(acc);
+}

@@ -1,0 +1,68 @@
+#version 450
+#include "common.glsl"
+
+// Inkling-2-Mini partial / residual / prelude state updates (batched via gl_WorkGroupID.y = token index):
+// Dispatch: (1, n_tok, 1) with 256 threads/group.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer PBuf            { uint16_t P[]; };
+layout(set = 0, binding = 1) buffer PrelBuf         { uint16_t PRELUDE[]; };
+layout(set = 0, binding = 2) buffer PartBuf         { float PARTIAL[]; };
+layout(set = 0, binding = 3) buffer BlocksBuf       { uint16_t BLOCKS[]; };
+layout(set = 0, binding = 4) buffer BInvBuf         { float BLOCK_INV[]; };
+layout(set = 0, binding = 5) readonly buffer ConvBuf{ uint16_t CONV[]; };
+
+layout(push_constant) uniform PC {
+    uint mode;
+    uint slot;
+    uint save_prelude;
+} pc;
+
+shared float sh_sum[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint t = gl_WorkGroupID.y;
+    const uint H = 2304u;
+    uint base = t * H;
+
+    if (pc.mode == 0u) {
+        for (uint d = tid; d < H; d += 256u) {
+            PARTIAL[base + d] = bf(P[base + d]) + bf(CONV[base + d]);
+        }
+    } else if (pc.mode == 1u) {
+        float ss = 0.0;
+        uint boff = (t * 4u + pc.slot) * H;
+        for (uint d = tid; d < H; d += 256u) {
+            uint16_t pv = P[base + d];
+            BLOCKS[boff + d] = pv;
+            float fv = bf(pv);
+            ss += fv * fv;
+            PARTIAL[base + d] = bf(CONV[base + d]);
+        }
+        sh_sum[tid] = ss;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) sh_sum[tid] += sh_sum[tid + s];
+            barrier();
+        }
+        if (tid == 0u) {
+            BLOCK_INV[t * 4u + pc.slot] = inversesqrt(sh_sum[0] / float(H) + 1e-6);
+        }
+    } else if (pc.mode == 2u) {
+        for (uint d = tid; d < H; d += 256u) {
+            uint16_t np = to_bf16(PARTIAL[base + d] + bf(CONV[base + d]));
+            P[base + d] = np;
+            PARTIAL[base + d] = bf(np);
+            if (pc.save_prelude != 0u) PRELUDE[base + d] = np;
+        }
+    } else if (pc.mode == 3u) {
+        for (uint d = tid; d < H; d += 256u) {
+            P[base + d] = PRELUDE[base + d];
+        }
+    } else if (pc.mode == 4u) {
+        for (uint d = tid; d < H; d += 256u) {
+            PARTIAL[base + d] = bf(P[base + d]);
+        }
+    }
+}

@@ -1,0 +1,55 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+
+// EXL3 input rotation: X[k] (bf16) * suh -> 128-pt Sylvester Hadamard * (1/sqrt(128)) -> ROT[k] (fp16).
+// Dispatch: (k / 128, 1, 1) with 32 threads/group (works on both subgroup=32 MoltenVK and subgroup=64 Adreno 840).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf   { uint16_t X[]; };
+layout(set = 0, binding = 1) readonly buffer SuBuf  { uint16_t SU[]; };
+layout(set = 0, binding = 2) writeonly buffer RotBuf { float16_t ROT[]; };
+
+layout(push_constant) uniform PC {
+    uint k;
+    uint su_signs; // 1 = packed sign bits, 0 = fp16 scales
+} pc;
+
+float exl3_scale(uint i, uint signs) {
+    if (signs != 0u) {
+        return (((SU[i >> 4u] >> (i & 15u)) & 1u) != 0u) ? -1.0 : 1.0;
+    }
+    return unpackHalf2x16(uint(SU[i])).x;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x; // 0..31
+    uint base = gl_WorkGroupID.x * 128u;
+    float v0 = bf(X[base + lane +  0u]) * exl3_scale(base + lane +  0u, pc.su_signs);
+    float v1 = bf(X[base + lane + 32u]) * exl3_scale(base + lane + 32u, pc.su_signs);
+    float v2 = bf(X[base + lane + 64u]) * exl3_scale(base + lane + 64u, pc.su_signs);
+    float v3 = bf(X[base + lane + 96u]) * exl3_scale(base + lane + 96u, pc.su_signs);
+
+    for (uint d = 1u; d < 32u; d <<= 1u) {
+        float p0 = subgroupShuffleXor(v0, d);
+        float p1 = subgroupShuffleXor(v1, d);
+        float p2 = subgroupShuffleXor(v2, d);
+        float p3 = subgroupShuffleXor(v3, d);
+        bool hi = (lane & d) != 0u;
+        v0 = hi ? (p0 - v0) : (v0 + p0);
+        v1 = hi ? (p1 - v1) : (v1 + p1);
+        v2 = hi ? (p2 - v2) : (v2 + p2);
+        v3 = hi ? (p3 - v3) : (v3 + p3);
+    }
+    float a = v0, b = v1, c = v2, d = v3;
+    v0 = a + b; v1 = a - b; v2 = c + d; v3 = c - d;
+    float e = v0, f = v1, g = v2, h = v3;
+    v0 = e + g; v1 = f + h; v2 = e - g; v3 = f - h;
+
+    const float inv_s = 0.08838834764831845;
+    ROT[base + lane +  0u] = float16_t(v0 * inv_s);
+    ROT[base + lane + 32u] = float16_t(v1 * inv_s);
+    ROT[base + lane + 64u] = float16_t(v2 * inv_s);
+    ROT[base + lane + 96u] = float16_t(v3 * inv_s);
+}

@@ -1,0 +1,99 @@
+#version 450
+#include "common.glsl"
+
+// 8-bit group-64 affine GEMV: 2 rows per 16-lane sub-group (8 rows/WG, reusing X loads & BF16 unpacks across 2 rows).
+// Dispatch: ((N + 7) / 8, 1, 1) with 64 threads/group.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uint X2[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf { uint W8[]; };
+layout(set = 0, binding = 2) readonly buffer SBuf { uint16_t SC[]; };
+layout(set = 0, binding = 3) readonly buffer BBuf { uint16_t BI[]; };
+layout(set = 0, binding = 4) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint out_offset;
+    uint act_mode;
+    uint streams;
+} pc;
+
+float xor_reduce16(float v) {
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+float dot8_q8(uvec2 w, float sc, float bi, float asum,
+              float a0, float a1, float a2, float a3,
+              float a4, float a5, float a6, float a7) {
+    float s = float(w.x & 255u) * a0;
+    s = fma(float((w.x >> 8u) & 255u), a1, s);
+    s = fma(float((w.x >> 16u) & 255u), a2, s);
+    s = fma(float(w.x >> 24u), a3, s);
+    s = fma(float(w.y & 255u), a4, s);
+    s = fma(float((w.y >> 8u) & 255u), a5, s);
+    s = fma(float((w.y >> 16u) & 255u), a6, s);
+    s = fma(float(w.y >> 24u), a7, s);
+    return fma(s, sc, bi * asum);
+}
+
+uvec2 word2(uint i) { return uvec2(W8[i], W8[i + 1u]); }
+
+void main() {
+    uint sub = gl_LocalInvocationID.x >> 4u;
+    uint lane = gl_LocalInvocationID.x & 15u;
+    uint c0 = gl_WorkGroupID.x * 8u + sub * 2u;
+    if (c0 >= pc.n) return;
+    bool has1 = (c0 + 1u) < pc.n;
+    uint c1 = has1 ? (c0 + 1u) : c0;
+
+    uint K4 = pc.k >> 2u;
+    uint G = pc.k >> 6u;
+    uint G2 = pc.k >> 7u;
+    uint half_g = lane >> 3u;
+
+    float t0 = 0.0;
+    float t1 = 0.0;
+    uint w_row0 = c0 * K4;
+    uint w_row1 = c1 * K4;
+    uint g_row0 = c0 * G;
+    uint g_row1 = c1 * G;
+
+    for (uint g2 = 0u; g2 < G2; ++g2) {
+        uint x_idx = (g2 << 6u) + (lane << 2u);
+        uint x01 = X2[x_idx];     uint x23 = X2[x_idx + 1u];
+        uint x45 = X2[x_idx + 2u]; uint x67 = X2[x_idx + 3u];
+        float a0 = uintBitsToFloat((x01 & 0xffffu) << 16u); float a1 = uintBitsToFloat(x01 & 0xffff0000u);
+        float a2 = uintBitsToFloat((x23 & 0xffffu) << 16u); float a3 = uintBitsToFloat(x23 & 0xffff0000u);
+        float a4 = uintBitsToFloat((x45 & 0xffffu) << 16u); float a5 = uintBitsToFloat(x45 & 0xffff0000u);
+        float a6 = uintBitsToFloat((x67 & 0xffffu) << 16u); float a7 = uintBitsToFloat(x67 & 0xffff0000u);
+        float asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+
+        uint woff = (g2 << 5u) + (lane << 1u);
+        uint goff = (g2 << 1u) + half_g;
+        uint gi0 = g_row0 + goff;
+        t0 += dot8_q8(word2(w_row0 + woff), bf(SC[gi0]), bf(BI[gi0]), asum, a0, a1, a2, a3, a4, a5, a6, a7);
+        if (has1) {
+            uint gi1 = g_row1 + goff;
+            t1 += dot8_q8(word2(w_row1 + woff), bf(SC[gi1]), bf(BI[gi1]), asum, a0, a1, a2, a3, a4, a5, a6, a7);
+        }
+    }
+
+    t0 = xor_reduce16(t0);
+    if (has1) t1 = xor_reduce16(t1);
+
+    if (lane == 0u) {
+        uint16_t r0 = to_bf16(t0);
+        if (pc.act_mode == 1u) r0 = to_bf16(tf_silu(cut(bf(r0) / float(pc.streams))));
+        Y[pc.out_offset + c0] = r0;
+        if (has1) {
+            uint16_t r1 = to_bf16(t1);
+            if (pc.act_mode == 1u) r1 = to_bf16(tf_silu(cut(bf(r1) / float(pc.streams))));
+            Y[pc.out_offset + c1] = r1;
+        }
+    }
+}

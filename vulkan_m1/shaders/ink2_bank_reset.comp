@@ -1,0 +1,90 @@
+#version 450
+#include "common.glsl"
+
+// Inkling-2-Mini bankAndReset (batched via gl_WorkGroupID.y = token index):
+// Dispatch: (48, n_tok, 1) with 256 threads/group.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BlocksBuf { uint16_t BLOCKS[]; };
+layout(set = 0, binding = 1) readonly buffer PBuf      { uint16_t P[]; };
+layout(set = 0, binding = 2) readonly buffer PrelBuf   { uint16_t PRELUDE[]; };
+layout(set = 0, binding = 3) readonly buffer CqBuf     { float CQ[]; };
+layout(set = 0, binding = 4) readonly buffer CkvBuf    { float CKVQ[]; };
+layout(set = 0, binding = 5) writeonly buffer MsgBuf   { float MESSAGES[]; };
+
+shared float sh_red0[256];
+shared float sh_red1[256];
+shared float sh_w0;
+shared float sh_w1;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint entry = gl_WorkGroupID.x; // 0..47
+    uint t = gl_WorkGroupID.y;
+    const uint H = 2304u;
+    const float AR_SCALE = uintBitsToFloat(0x3caaaaabu);
+
+    uint b2base = t * 4u * H + 2u * H;
+    uint pbase = t * H;
+
+    float ss0 = 0.0, ss1 = 0.0;
+    for (uint d = tid; d < H; d += 256u) {
+        float v0 = bf(BLOCKS[b2base + d]);
+        float v1 = bf(P[pbase + d]);
+        ss0 += v0 * v0;
+        ss1 += v1 * v1;
+    }
+    sh_red0[tid] = ss0;
+    sh_red1[tid] = ss1;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            sh_red0[tid] += sh_red0[tid + s];
+            sh_red1[tid] += sh_red1[tid + s];
+        }
+        barrier();
+    }
+    float inv0 = inversesqrt(sh_red0[0] / float(H) + 1e-6);
+    float inv1 = inversesqrt(sh_red1[0] / float(H) + 1e-6);
+    barrier();
+
+    uint layer = entry >> 2u;
+    uint role = entry & 3u;
+    bool use_q = (role == 0u || role == 3u);
+    uint qrow = (2u * layer + ((role >= 2u) ? 1u : 0u)) * H;
+
+    float d0 = 0.0, d1 = 0.0;
+    for (uint d = tid; d < H; d += 256u) {
+        float qv = use_q ? CQ[qrow + d] : CKVQ[qrow + d];
+        d0 += qv * (bf(BLOCKS[b2base + d]) * inv0);
+        d1 += qv * (bf(P[pbase + d]) * inv1);
+    }
+    sh_red0[tid] = d0;
+    sh_red1[tid] = d1;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            sh_red0[tid] += sh_red0[tid + s];
+            sh_red1[tid] += sh_red1[tid + s];
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        float l0 = sh_red0[0] * AR_SCALE;
+        float l1 = sh_red1[0] * AR_SCALE;
+        float peak = max(l0, l1);
+        float e0 = exp(l0 - peak);
+        float e1 = exp(l1 - peak);
+        sh_w0 = e0 / (e0 + e1);
+        sh_w1 = e1 / (e0 + e1);
+    }
+    barrier();
+
+    float w0 = sh_w0, w1 = sh_w1;
+    uint moff = (t * 48u + entry) * H;
+    for (uint d = tid; d < H; d += 256u) {
+        float b0 = bf(BLOCKS[b2base + d]) * inv0;
+        float b1 = bf(P[pbase + d]) * inv1;
+        MESSAGES[moff + d] = w0 * b0 + w1 * b1;
+    }
+}

@@ -1,0 +1,37 @@
+#version 450
+#include "common.glsl"
+
+// Small BF16 matvec for Inkling-2-Mini (batched via gl_WorkGroupID.y = token index):
+// Dispatch: (n, n_tok, 1) with 256 threads/group.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf   { float X[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf   { uint16_t W[]; };
+layout(set = 0, binding = 2) writeonly buffer OutBuf{ uint16_t OUT[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+} pc;
+
+shared float sh_sum[256];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (row >= pc.n) return;
+    uint rbase = row * pc.k;
+    uint xbase = t * pc.k;
+    float acc = 0.0;
+    for (uint d = tid; d < pc.k; d += 256u) {
+        acc += bf(W[rbase + d]) * X[xbase + d];
+    }
+    sh_sum[tid] = acc;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) sh_sum[tid] += sh_sum[tid + s];
+        barrier();
+    }
+    if (tid == 0u) OUT[t * pc.n + row] = to_bf16(sh_sum[0]);
+}

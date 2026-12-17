@@ -1,0 +1,95 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+
+// EXL3 1-row matvec over stored 16x16 trellis tiles (mul1 codebook, any K=halves/2: K=3, 5, 7, ...).
+// 128 threads/group = 4 warps of 32 lanes splitting K by 4; each TG computes 16 output columns.
+// Dispatch: (n / 16, 1, 1) with 128 threads/group.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf  { float16_t X[]; };
+layout(set = 0, binding = 1) readonly buffer TrBuf { uint TR[]; }; // 4B-aligned trellis tiles
+layout(set = 0, binding = 2) writeonly buffer SumBuf { float SUMS[]; };
+
+layout(push_constant) uniform PC {
+    uint k;
+    uint n;
+    uint halves;         // 2 * K (6 for 3-bit, 10 for 5-bit, 14 for 7-bit)
+    uint tile_k_words;   // stride in uint32 words per K-tile
+    uint tile_n_words;   // stride in uint32 words per N-tile
+} pc;
+
+// Exact mul1 codebook value (rounded to fp16, matching exl3_projection.metal:66-71).
+float exl3_mul1_val(uint state16) {
+    uint x = state16 * 0x83DCD12Du;
+    uint h = 1024u + (x & 255u) + ((x >> 8u) & 255u) + ((x >> 16u) & 255u) + (x >> 24u);
+    float S = unpackHalf2x16(0x1EEEu).x;
+    float B = unpackHalf2x16(0xC931u).x;
+    return float(float16_t(fma(float(h), S, B)));
+}
+
+uint exl3_state_u32(uint tile_base, uint halves, uint p) {
+    uint ring = 128u * halves;
+    uint end_bit = ((p + 1u) * halves - (((halves & 1u) != 0u) ? ((p + 1u) & 1u) : 0u)) >> 1u;
+    uint start_bit = (end_bit + ring - 16u) % ring;
+    uint wi = start_bit >> 5u;
+    uint off = start_bit & 31u;
+    uint nwords = 4u * halves;
+    uint wi_next = (wi + 1u == nwords) ? 0u : (wi + 1u);
+    uint lo = TR[tile_base + wi];
+    uint hi = TR[tile_base + wi_next];
+    uint carry = (off != 0u) ? (hi >> (32u - off)) : 0u;
+    return ((lo << off) | carry) >> 16u;
+}
+
+shared float sh_part[4][16];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;   // 0..3
+    uint lane = tid & 31u; // 0..31
+    uint nb = gl_WorkGroupID.x * 16u;
+    if (nb >= pc.n) return;
+
+    uint col_lo = lane >> 2u; // 0..7
+    uint r_mid = lane & 3u;   // 0..3 -> rows {2*r_mid, 2*r_mid+1, 2*r_mid+8, 2*r_mid+9}
+    uint col_base = gl_WorkGroupID.x * pc.tile_n_words;
+    uint p0 = lane * 8u;
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    for (uint kb = sg * 16u; kb < pc.k; kb += 64u) {
+        uint tile_base = col_base + (kb >> 4u) * pc.tile_k_words;
+        float x0 = float(X[kb + (r_mid << 1u) + 0u]);
+        float x1 = float(X[kb + (r_mid << 1u) + 1u]);
+        float x2 = float(X[kb + (r_mid << 1u) + 8u]);
+        float x3 = float(X[kb + (r_mid << 1u) + 9u]);
+
+        acc0 = fma(x0, exl3_mul1_val(exl3_state_u32(tile_base, pc.halves, p0 + 0u)), acc0);
+        acc0 = fma(x1, exl3_mul1_val(exl3_state_u32(tile_base, pc.halves, p0 + 1u)), acc0);
+        acc0 = fma(x2, exl3_mul1_val(exl3_state_u32(tile_base, pc.halves, p0 + 2u)), acc0);
+        acc0 = fma(x3, exl3_mul1_val(exl3_state_u32(tile_base, pc.halves, p0 + 3u)), acc0);
+
+        acc1 = fma(x0, exl3_mul1_val(exl3_state_u32(tile_base, pc.halves, p0 + 4u)), acc1);
+        acc1 = fma(x1, exl3_mul1_val(exl3_state_u32(tile_base, pc.halves, p0 + 5u)), acc1);
+        acc1 = fma(x2, exl3_mul1_val(exl3_state_u32(tile_base, pc.halves, p0 + 6u)), acc1);
+        acc1 = fma(x3, exl3_mul1_val(exl3_state_u32(tile_base, pc.halves, p0 + 7u)), acc1);
+    }
+
+    // Reduce the 4 r_mid lanes sharing each column (lane ^ 1, lane ^ 2)
+    acc0 += subgroupShuffleXor(acc0, 1u);
+    acc0 += subgroupShuffleXor(acc0, 2u);
+    acc1 += subgroupShuffleXor(acc1, 1u);
+    acc1 += subgroupShuffleXor(acc1, 2u);
+
+    if (r_mid == 0u) {
+        sh_part[sg][col_lo] = acc0;
+        sh_part[sg][col_lo + 8u] = acc1;
+    }
+    barrier();
+
+    if (tid < 16u) {
+        SUMS[nb + tid] = (sh_part[0][tid] + sh_part[1][tid]) + (sh_part[2][tid] + sh_part[3][tid]);
+    }
+}

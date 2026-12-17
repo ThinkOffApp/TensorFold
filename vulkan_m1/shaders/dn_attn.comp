@@ -1,0 +1,92 @@
+#version 450
+#include "common.glsl"
+
+// Dense engine causal GQA attention for one query head of one token over this layer's bf16 KV cache, keys
+// [lo, pos] with pos = pos0 + t and lo = pos - window + 1 when a sliding window is set. Softmax in f32 over the
+// whole key range held in shared memory (at most 4096 keys). Optional per-head output gate sigmoid(gate) read from
+// the QKV row (LFM3). Output bf16.
+// Dispatch: (nh, n_tok, 1) with 128 threads/group; D = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf { float Q[]; };
+layout(set = 0, binding = 1) readonly buffer KBuf { uint16_t KC[]; };
+layout(set = 0, binding = 2) readonly buffer VBuf { uint16_t VC[]; };
+layout(set = 0, binding = 3) readonly buffer QKVBuf { uint16_t QKV[]; };
+layout(set = 0, binding = 4) writeonly buffer OBuf { uint16_t O[]; };
+
+layout(push_constant) uniform PC {
+    uint nh;
+    uint nkv;
+    uint pos0;
+    uint window;
+    float scale;
+    uint qkv_stride;
+    uint gate_off;
+} pc;
+
+const uint D = 128u;
+const uint MAXK = 4096u;
+shared float s_p[MAXK];
+shared float s_q[D];
+shared float s_red[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint head = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint pos = pc.pos0 + t;
+    uint lo = (pc.window > 0u && pos + 1u > pc.window) ? pos + 1u - pc.window : 0u;
+    uint nk = pos + 1u - lo;
+    uint kvh = head / (pc.nh / pc.nkv);
+    uint kvd = pc.nkv * D;
+
+    s_q[tid] = Q[(t * pc.nh + head) * D + tid];
+    barrier();
+
+    float mx = -3.0e38; // finite: MoltenVK compiles with fast math, where -inf is not reliable
+    for (uint j = tid; j < nk; j += 128u) {
+        uint kb = (lo + j) * kvd + kvh * D;
+        float s = 0.0;
+        for (uint d = 0u; d < D; d += 2u) {
+            s = fma(s_q[d], bf(KC[kb + d]), s);
+            s = fma(s_q[d + 1u], bf(KC[kb + d + 1u]), s);
+        }
+        s *= pc.scale;
+        s_p[j] = s;
+        mx = max(mx, s);
+    }
+    s_red[tid] = mx;
+    barrier();
+    for (uint w = 64u; w > 0u; w >>= 1u) {
+        if (tid < w) s_red[tid] = max(s_red[tid], s_red[tid + w]);
+        barrier();
+    }
+    mx = s_red[0];
+    barrier();
+
+    float sum = 0.0;
+    for (uint j = tid; j < nk; j += 128u) {
+        float p = exp(s_p[j] - mx);
+        s_p[j] = p;
+        sum += p;
+    }
+    s_red[tid] = sum;
+    barrier();
+    for (uint w = 64u; w > 0u; w >>= 1u) {
+        if (tid < w) s_red[tid] += s_red[tid + w];
+        barrier();
+    }
+    sum = s_red[0];
+
+    float acc = 0.0;
+    uint vb = lo * kvd + kvh * D + tid;
+    for (uint j = 0u; j < nk; ++j) {
+        acc = fma(s_p[j], bf(VC[vb]), acc);
+        vb += kvd;
+    }
+    float o = cut(acc / sum);
+    if (pc.gate_off != 0xffffffffu) {
+        o = o * cut(tf_sigmoid(bf(QKV[t * pc.qkv_stride + pc.gate_off + head])));
+    }
+    O[(t * pc.nh + head) * D + tid] = to_bf16(o);
+}

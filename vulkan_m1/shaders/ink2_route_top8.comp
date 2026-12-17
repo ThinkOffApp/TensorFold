@@ -1,0 +1,75 @@
+#version 450
+#include "common.glsl"
+
+// Inkling-2-Mini top-8 router (batched via gl_WorkGroupID.y = token index):
+// Dispatch: (1, n_tok, 1) with 256 threads/group.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf    { float X[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf    { uint16_t W[]; };
+layout(set = 0, binding = 2) readonly buffer BiasBuf { float BIAS[]; };
+layout(set = 0, binding = 3) writeonly buffer IdBuf  { uint IDS[]; };
+layout(set = 0, binding = 4) writeonly buffer WgtBuf { float WEIGHTS[]; };
+
+shared float sh_part[256];
+shared float sh_scores[128];
+shared float sh_keys[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint t = gl_WorkGroupID.y;
+    const uint H = 2304u;
+    uint e = tid >> 1u;
+    uint half_i = tid & 1u;
+    uint rbase = e * H;
+    uint xbase = t * H;
+    float acc = 0.0;
+    for (uint d = half_i; d < H; d += 2u) {
+        acc += bf(W[rbase + d]) * X[xbase + d];
+    }
+    sh_part[tid] = acc;
+    barrier();
+    if (half_i == 0u) {
+        float dot = sh_part[tid] + sh_part[tid + 1u];
+        float sc = tf_sigmoid(dot);
+        sh_scores[e] = sc;
+        sh_keys[e] = sc + BIAS[e];
+    }
+    barrier();
+
+    if (tid == 0u) {
+        bool used[128];
+        for (uint i = 0u; i < 128u; ++i) used[i] = false;
+        uint picked[8];
+        float chosen[8];
+        for (uint j = 0u; j < 8u; ++j) {
+            uint best = 128u;
+            for (uint i = 0u; i < 128u; ++i) {
+                if (used[i]) continue;
+                if (best == 128u || sh_keys[i] > sh_keys[best]) best = i;
+            }
+            used[best] = true;
+            picked[j] = best;
+            chosen[j] = sh_scores[best];
+        }
+        for (uint j = 1u; j < 8u; ++j) {
+            uint id = picked[j];
+            float sc = chosen[j];
+            uint k = j;
+            while (k > 0u && picked[k - 1u] > id) {
+                picked[k] = picked[k - 1u];
+                chosen[k] = chosen[k - 1u];
+                k -= 1u;
+            }
+            picked[k] = id;
+            chosen[k] = sc;
+        }
+        float den = 1e-20;
+        for (uint j = 0u; j < 8u; ++j) den += chosen[j];
+        uint obase = t * 8u;
+        for (uint j = 0u; j < 8u; ++j) {
+            IDS[obase + j] = picked[j];
+            WEIGHTS[obase + j] = (chosen[j] / den) * 8.0;
+        }
+    }
+}

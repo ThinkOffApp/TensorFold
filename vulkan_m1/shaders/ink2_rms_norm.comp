@@ -1,0 +1,51 @@
+#version 450
+#include "common.glsl"
+
+// Inkling-2-Mini RMSNorm (batched via gl_WorkGroupID.y = token index): H=2304, eps=1e-6.
+// mode=0: X_F32[t * f32_stride + in_off .. +H] -> OUT_BF16[t * H], OUT_F32[t * H]
+// mode=1: X_BF16[t * H .. +H] -> OUT_BF16[t * H], OUT_F32[t * H]
+// Dispatch: (1, n_tok, 1) with 256 threads/group.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XF32Buf   { float X_F32[]; };
+layout(set = 0, binding = 1) readonly buffer XBf16Buf  { uint16_t X_BF16[]; };
+layout(set = 0, binding = 2) readonly buffer WBuf      { uint16_t W[]; };
+layout(set = 0, binding = 3) writeonly buffer OutBfBuf { uint16_t OUT_BF16[]; };
+layout(set = 0, binding = 4) writeonly buffer OutF32Buf{ float OUT_F32[]; };
+
+layout(push_constant) uniform PC {
+    uint mode;       // 0 = f32 input, 1 = bf16 input
+    uint in_off;     // role offset inside token's f32 slice (0, H, 2*H)
+    uint f32_stride; // per-token f32 stride (H or 3*H)
+    uint in_tok_off; // optional starting token offset (for final norm on last token)
+} pc;
+
+shared float sh_sum[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint t = gl_WorkGroupID.y;
+    const uint H = 2304u;
+    uint fbase = (pc.in_tok_off + t) * pc.f32_stride + pc.in_off;
+    uint bbase = (pc.in_tok_off + t) * H;
+    uint obase = t * H;
+
+    float ss = 0.0;
+    for (uint d = tid; d < H; d += 256u) {
+        float v = (pc.mode == 0u) ? X_F32[fbase + d] : bf(X_BF16[bbase + d]);
+        ss += v * v;
+    }
+    sh_sum[tid] = ss;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) sh_sum[tid] += sh_sum[tid + s];
+        barrier();
+    }
+    float inv = inversesqrt(sh_sum[0] / float(H) + 1e-6);
+    for (uint d = tid; d < H; d += 256u) {
+        float v = (pc.mode == 0u) ? X_F32[fbase + d] : bf(X_BF16[bbase + d]);
+        uint16_t r = to_bf16(bf(W[d]) * (v * inv));
+        OUT_BF16[obase + d] = r;
+        OUT_F32[obase + d] = bf(r);
+    }
+}

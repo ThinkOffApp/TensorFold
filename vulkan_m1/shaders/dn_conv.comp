@@ -1,0 +1,42 @@
+#version 450
+#include "common.glsl"
+
+// Dense engine LFM2/LFM3 gated short convolution for one channel over n_tok tokens in order:
+// bx = bf16(B * x); y = sum_k w[k] * window[k] (window = the last L-1 bx values from the state, then bx, the last tap
+// on the current row); out = bf16(C * bf16(y)). BCx row = [B (h) | C (h) | x (h)]. The state keeps the last L-1 bx
+// values per channel (f32 holding bf16 values), oldest first.
+// Dispatch: ((h + 63) / 64, 1, 1) with 64 threads/group; L <= 8.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BCxBuf { uint16_t BCX[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf { float W[]; };   // [h][L]
+layout(set = 0, binding = 2) buffer SBuf { float ST[]; };           // [h][L - 1]
+layout(set = 0, binding = 3) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint h;
+    uint n_tok;
+    uint L;
+} pc;
+
+void main() {
+    uint ch = gl_GlobalInvocationID.x;
+    if (ch >= pc.h) return;
+    uint L = pc.L;
+    float win[8];
+    float w[8];
+    for (uint k = 0u; k < 8u; ++k) { win[k] = 0.0; w[k] = 0.0; }
+    for (uint k = 0u; k < L; ++k) w[k] = W[ch * L + k];
+    for (uint k = 0u; k + 1u < L; ++k) win[k] = ST[ch * (L - 1u) + k];
+    uint stride = 3u * pc.h;
+    for (uint t = 0u; t < pc.n_tok; ++t) {
+        uint rb = t * stride;
+        float bx = cut(bf(BCX[rb + ch]) * bf(BCX[rb + 2u * pc.h + ch]));
+        win[L - 1u] = bx;
+        float y = 0.0;
+        for (uint k = 0u; k < L; ++k) y = fma(w[k], win[k], y);
+        Y[t * pc.h + ch] = to_bf16(bf(BCX[rb + pc.h + ch]) * cut(y));
+        for (uint k = 0u; k + 1u < L; ++k) win[k] = win[k + 1u];
+    }
+    for (uint k = 0u; k + 1u < L; ++k) ST[ch * (L - 1u) + k] = win[k];
+}

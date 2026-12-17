@@ -1,0 +1,119 @@
+#version 450
+#include "common.glsl"
+
+// Batched MiniCPM5-15B-A2.5B top-16 sigmoid + bias router for prefill.
+// 100% bit-exact with minicpm5_route_topk.comp.
+// Dispatch: (n_tok, 1, 1) with 64 threads/group.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer LogBuf { float LOGS[]; };
+layout(set = 0, binding = 1) readonly buffer BiasBuf { float BIAS[]; };
+layout(set = 0, binding = 2) writeonly buffer PickBuf { uint PICKS[]; };
+layout(set = 0, binding = 3) writeonly buffer WtBuf { float WTS[]; };
+
+layout(push_constant) uniform PC {
+    uint experts;         // 160
+    uint topk;            // 16
+    uint log_stride;      // floats per token
+    uint pick_stride;     // uints/floats per token (>= topk + 1)
+    uint n_tok;
+    uint tok_off;
+    float routed_scaling; // 3.66
+    float eps;            // 1e-20
+    uint round_bf16;      // 1: bf16 round, 0: fp32
+} pc;
+
+shared float sh_k[64];
+shared float sh_s[64];
+shared uint sh_i[64];
+
+void main() {
+    uint loc = gl_WorkGroupID.x;
+    if (loc >= pc.n_tok) return;
+    uint tok = pc.tok_off + loc;
+    uint tid = gl_LocalInvocationID.x; // 0..63
+    uint lb = tok * pc.log_stride;
+    uint pb = tok * pc.pick_stride;
+    bool fast_sg64 = (gl_SubgroupSize >= 64u);
+
+    uint idx0 = tid;
+    uint idx1 = tid + 64u;
+    uint idx2 = tid + 128u;
+    uint idx3 = tid + 192u;
+
+    float s0 = idx0 < pc.experts ? tf_sigmoid(LOGS[lb + idx0]) : 0.0;
+    float s1 = idx1 < pc.experts ? tf_sigmoid(LOGS[lb + idx1]) : 0.0;
+    float s2 = idx2 < pc.experts ? tf_sigmoid(LOGS[lb + idx2]) : 0.0;
+    float s3 = idx3 < pc.experts ? tf_sigmoid(LOGS[lb + idx3]) : 0.0;
+
+    float k0 = idx0 < pc.experts ? (s0 + BIAS[idx0]) : -3.402823466e38;
+    float k1 = idx1 < pc.experts ? (s1 + BIAS[idx1]) : -3.402823466e38;
+    float k2 = idx2 < pc.experts ? (s2 + BIAS[idx2]) : -3.402823466e38;
+    float k3 = idx3 < pc.experts ? (s3 + BIAS[idx3]) : -3.402823466e38;
+
+    float sel_s[16];
+    float total = 0.0;
+    for (uint t = 0u; t < pc.topk; ++t) {
+        float bk = k0;
+        float bs = s0;
+        uint bi = idx0;
+        if (k1 > bk || (k1 == bk && idx1 < bi)) { bk = k1; bs = s1; bi = idx1; }
+        if (k2 > bk || (k2 == bk && idx2 < bi)) { bk = k2; bs = s2; bi = idx2; }
+        if (k3 > bk || (k3 == bk && idx3 < bi)) { bk = k3; bs = s3; bi = idx3; }
+
+        if (fast_sg64) {
+            for (uint mask = 32u; mask > 0u; mask >>= 1u) {
+                float ok = subgroupShuffleXor(bk, mask);
+                float os = subgroupShuffleXor(bs, mask);
+                uint oi = subgroupShuffleXor(bi, mask);
+                if (ok > bk || (ok == bk && oi < bi)) {
+                    bk = ok;
+                    bs = os;
+                    bi = oi;
+                }
+            }
+        } else {
+            sh_k[tid] = bk;
+            sh_s[tid] = bs;
+            sh_i[tid] = bi;
+            barrier();
+            for (uint s = 32u; s > 0u; s >>= 1u) {
+                if (tid < s) {
+                    float ok = sh_k[tid + s];
+                    float os = sh_s[tid + s];
+                    uint oi = sh_i[tid + s];
+                    if (ok > sh_k[tid] || (ok == sh_k[tid] && oi < sh_i[tid])) {
+                        sh_k[tid] = ok;
+                        sh_s[tid] = os;
+                        sh_i[tid] = oi;
+                    }
+                }
+                barrier();
+            }
+            bs = sh_s[0];
+            bi = sh_i[0];
+            barrier();
+        }
+
+        if (bi == idx0) k0 = -3.402823466e38;
+        else if (bi == idx1) k1 = -3.402823466e38;
+        else if (bi == idx2) k2 = -3.402823466e38;
+        else if (bi == idx3) k3 = -3.402823466e38;
+
+        if (tid == 0u) {
+            PICKS[pb + t] = bi;
+            sel_s[t] = bs;
+            total += bs;
+        }
+    }
+
+    if (tid == 0u) {
+        float denom = total + pc.eps;
+        for (uint t = 0u; t < pc.topk; ++t) {
+            float w = (sel_s[t] / denom) * pc.routed_scaling;
+            WTS[pb + t] = (pc.round_bf16 != 0u) ? cut(w) : w;
+        }
+        PICKS[pb + pc.topk] = pc.experts;
+        WTS[pb + pc.topk] = 1.0;
+    }
+}

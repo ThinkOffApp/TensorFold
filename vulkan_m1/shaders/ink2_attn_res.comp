@@ -1,0 +1,96 @@
+#version 450
+#include "common.glsl"
+
+// Inkling-2-Mini AttnRes (batched via gl_WorkGroupID.y = token index):
+// Dispatch: (n_q, n_tok, 1) with 256 threads/group.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BlocksBuf { uint16_t BLOCKS[]; };
+layout(set = 0, binding = 1) readonly buffer BInvBuf   { float BLOCK_INV[]; };
+layout(set = 0, binding = 2) readonly buffer PartBuf   { float PARTIAL[]; };
+layout(set = 0, binding = 3) readonly buffer QBuf      { float QUERIES[]; };
+layout(set = 0, binding = 4) writeonly buffer OutBuf   { float OUT[]; };
+
+layout(push_constant) uniform PC {
+    uint sources;    // 2..5
+    uint q_base_off; // element offset in QUERIES[]
+    uint out_stride; // per-token f32 stride in OUT[] (3*H or H)
+    uint in_tok_off; // optional starting token offset (for final AR on last token)
+} pc;
+
+shared float sh_red[256];
+shared float sh_means[5];
+shared float sh_weights[5];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint q = gl_WorkGroupID.x;
+    uint t_out = gl_WorkGroupID.y;
+    uint t = pc.in_tok_off + t_out;
+    const uint H = 2304u;
+    const float AR_SCALE = uintBitsToFloat(0x3caaaaabu);
+
+    uint pbase = t * H;
+    uint bbase = t * 4u * H;
+    uint ibase = t * 4u;
+
+    float ss = 0.0;
+    for (uint d = tid; d < H; d += 256u) {
+        float v = PARTIAL[pbase + d];
+        ss += v * v;
+    }
+    sh_red[tid] = ss;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) sh_red[tid] += sh_red[tid + s];
+        barrier();
+    }
+    if (tid == 0u) {
+        for (uint s = 0u; s + 1u < pc.sources; ++s) sh_means[s] = BLOCK_INV[ibase + s];
+        sh_means[pc.sources - 1u] = inversesqrt(sh_red[0] / float(H) + 1e-6);
+    }
+    barrier();
+
+    uint qoff = pc.q_base_off + q * H;
+    float logits[5];
+    for (uint s = 0u; s < pc.sources; ++s) {
+        float dot = 0.0;
+        float m = sh_means[s];
+        if (s + 1u == pc.sources) {
+            for (uint d = tid; d < H; d += 256u) dot += QUERIES[qoff + d] * (PARTIAL[pbase + d] * m);
+        } else {
+            uint boff = bbase + s * H;
+            for (uint d = tid; d < H; d += 256u) dot += QUERIES[qoff + d] * (bf(BLOCKS[boff + d]) * m);
+        }
+        sh_red[tid] = dot;
+        barrier();
+        for (uint st = 128u; st > 0u; st >>= 1u) {
+            if (tid < st) sh_red[tid] += sh_red[tid + st];
+            barrier();
+        }
+        logits[s] = sh_red[0] * AR_SCALE;
+        barrier();
+    }
+
+    if (tid == 0u) {
+        float peak = logits[0];
+        for (uint s = 1u; s < pc.sources; ++s) peak = max(peak, logits[s]);
+        float den = 0.0;
+        for (uint s = 0u; s < pc.sources; ++s) {
+            sh_weights[s] = exp(logits[s] - peak);
+            den += sh_weights[s];
+        }
+        for (uint s = 0u; s < pc.sources; ++s) sh_weights[s] /= den;
+    }
+    barrier();
+
+    uint ooff = t_out * pc.out_stride + q * H;
+    for (uint d = tid; d < H; d += 256u) {
+        float acc = 0.0;
+        for (uint s = 0u; s + 1u < pc.sources; ++s) {
+            acc += sh_weights[s] * (bf(BLOCKS[bbase + s * H + d]) * sh_means[s]);
+        }
+        acc += sh_weights[pc.sources - 1u] * (PARTIAL[pbase + d] * sh_means[pc.sources - 1u]);
+        OUT[ooff + d] = acc;
+    }
+}

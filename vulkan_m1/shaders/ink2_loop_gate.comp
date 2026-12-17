@@ -1,0 +1,91 @@
+#version 450
+#include "common.glsl"
+
+// Inkling-2-Mini applyLoopGate (batched via gl_WorkGroupID.y = token index):
+// Dispatch: (1, n_tok, 1) with 256 threads/group.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer HBuf    { float H_IN[]; };
+layout(set = 0, binding = 1) readonly buffer MsgBuf  { float MSG[]; };
+layout(set = 0, binding = 2) readonly buffer DownBuf { uint16_t DOWN[]; };
+layout(set = 0, binding = 3) readonly buffer FgBuf   { uint16_t FORGET[]; };
+layout(set = 0, binding = 4) readonly buffer GnBuf   { uint16_t GAIN[]; };
+layout(set = 0, binding = 5) writeonly buffer OutBuf { float OUT[]; };
+
+layout(push_constant) uniform PC {
+    uint h_off;
+    uint msg_off;
+    uint out_off;
+    uint h_stride;   // 3*H or H
+    uint out_stride; // 3*H or H
+} pc;
+
+shared float sh_red0[256];
+shared float sh_red1[256];
+shared float sh_norm_h[2304];
+shared float sh_norm_m[2304];
+shared float sh_zeta[64];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint t = gl_WorkGroupID.y;
+    const uint H = 2304u;
+
+    uint hb = t * pc.h_stride + pc.h_off;
+    uint mb = t * 48u * H + pc.msg_off;
+    uint ob = t * pc.out_stride + pc.out_off;
+
+    float ssh = 0.0, ssm = 0.0;
+    for (uint d = tid; d < H; d += 256u) {
+        float vh = H_IN[hb + d];
+        float vm = MSG[mb + d];
+        ssh += vh * vh;
+        ssm += vm * vm;
+    }
+    sh_red0[tid] = ssh;
+    sh_red1[tid] = ssm;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            sh_red0[tid] += sh_red0[tid + s];
+            sh_red1[tid] += sh_red1[tid + s];
+        }
+        barrier();
+    }
+    float inv_h = inversesqrt(sh_red0[0] / float(H) + 1e-6);
+    float inv_m = inversesqrt(sh_red1[0] / float(H) + 1e-6);
+    for (uint d = tid; d < H; d += 256u) {
+        sh_norm_h[d] = cut(H_IN[hb + d] * inv_h);
+        sh_norm_m[d] = cut(MSG[mb + d] * inv_m);
+    }
+    barrier();
+
+    uint r = tid >> 2u;
+    uint lane = tid & 3u;
+    uint row_base = r * (2u * H);
+    float acc = 0.0;
+    for (uint d = lane; d < H; d += 4u) {
+        acc += bf(DOWN[row_base + d]) * sh_norm_h[d];
+        acc += bf(DOWN[row_base + H + d]) * sh_norm_m[d];
+    }
+    sh_red0[tid] = acc;
+    barrier();
+    if (lane == 0u) {
+        float sum = sh_red0[tid] + sh_red0[tid + 1u] + sh_red0[tid + 2u] + sh_red0[tid + 3u];
+        sh_zeta[r] = cut(sum);
+    }
+    barrier();
+
+    for (uint d = tid; d < H; d += 256u) {
+        uint base = d * 64u;
+        float fdot = 0.0, gdot = 0.0;
+        for (uint k = 0u; k < 64u; ++k) {
+            float z = sh_zeta[k];
+            fdot += bf(FORGET[base + k]) * z;
+            gdot += bf(GAIN[base + k]) * z;
+        }
+        float fv = tanh(fdot);
+        float gv = tanh(gdot);
+        OUT[ob + d] = (1.0 - fv) * H_IN[hb + d] + gv * MSG[mb + d];
+    }
+}

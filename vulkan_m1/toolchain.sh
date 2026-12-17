@@ -14,7 +14,10 @@ compile_shaders() {
   mkdir -p "$ROOT/vulkan_m1/shaders/spv"
   for f in "$ROOT/vulkan_m1/shaders"/*.comp; do
     base=$(basename "$f" .comp)
-    "$GLSLC" --target-env=vulkan1.2 -O "$f" -o "$ROOT/vulkan_m1/shaders/spv/$base.spv"
+    # The dense engine's shaders (dn_*) go to the driver unoptimized: with glslc -O, MoltenVK ran dn_attn.comp's
+    # value loop zero times (valid SPIR-V, wrong result on an M5 Max), and the drivers optimize the SPIR-V themselves.
+    case "$base" in dn_*) opt= ;; *) opt=-O ;; esac
+    "$GLSLC" --target-env=vulkan1.2 $opt "$f" -o "$ROOT/vulkan_m1/shaders/spv/$base.spv"
   done
 }
 

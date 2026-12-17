@@ -1,0 +1,78 @@
+#version 450
+#include "common.glsl"
+
+// MiniCPM5-15B-A2.5B single-token GQA decode attention (NQ=32, NKV=2, HD=128) + fused sigmoid output gate.
+// Dispatch: (NQ, 1, 1) = (32, 1, 1) with 128 threads/group.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf { uint16_t Q[]; };       // [NQ * HD]
+layout(set = 0, binding = 1) readonly buffer QkvBuf { uint16_t P[]; };     // [NQ * 2 * HD] (gates at head*2*HD + HD + d)
+layout(set = 0, binding = 2) readonly buffer KcBuf { uint16_t KC[]; };     // [max_ctx * NKV * HD]
+layout(set = 0, binding = 3) readonly buffer VcBuf { uint16_t VC[]; };     // [max_ctx * NKV * HD]
+layout(set = 0, binding = 4) writeonly buffer OutBuf { uint16_t OUT[]; };  // [NQ * HD]
+
+layout(push_constant) uniform PC {
+    uint nq;    // 32
+    uint nkv;   // 2
+    uint hd;    // 128
+    uint ntok;  // pos + 1
+    float scale;// 1 / sqrt(128)
+} pc;
+
+shared float sh_dot[128];
+shared float sh_res;
+
+void main() {
+    uint d = gl_LocalInvocationID.x; // 0..127
+    uint head = gl_WorkGroupID.x;    // 0..31
+    uint kvh = head / (pc.nq / pc.nkv);
+    bool fast_sg64 = (gl_SubgroupSize >= 64u);
+
+    float qv = bf(Q[head * pc.hd + d]);
+    float m = -3.402823466e38;
+    float l = 0.0;
+    float acc = 0.0;
+
+    for (uint t = 0u; t < pc.ntok; ++t) {
+        uint kv_idx = (t * pc.nkv + kvh) * pc.hd + d;
+        float kv = bf(KC[kv_idx]);
+        sh_dot[d] = qv * kv;
+        barrier();
+
+        float dot;
+        if (fast_sg64) {
+            if (d < 64u) {
+                float v = sh_dot[d] + sh_dot[d + 64u];
+                v += subgroupShuffleXor(v, 32u);
+                v += subgroupShuffleXor(v, 16u);
+                v += subgroupShuffleXor(v, 8u);
+                v += subgroupShuffleXor(v, 4u);
+                v += subgroupShuffleXor(v, 2u);
+                v += subgroupShuffleXor(v, 1u);
+                if (d == 0u) sh_res = v;
+            }
+            barrier();
+            dot = sh_res;
+        } else {
+            for (uint s = 64u; s > 0u; s >>= 1u) {
+                if (d < s) sh_dot[d] += sh_dot[d + s];
+                barrier();
+            }
+            dot = sh_dot[0];
+        }
+        barrier();
+
+        float score = dot * pc.scale;
+        float m_new = max(m, score);
+        float alpha = (l > 0.0) ? exp(m - m_new) : 0.0;
+        float p = exp(score - m_new);
+        float vv = bf(VC[kv_idx]);
+        acc = fma(acc, alpha, p * vv);
+        l = fma(l, alpha, p);
+        m = m_new;
+    }
+
+    float out_v = cut(acc / l);
+    float g = bf(P[head * 2u * pc.hd + pc.hd + d]);
+    OUT[head * pc.hd + d] = to_bf16(out_v * cut(tf_sigmoid(g)));
+}

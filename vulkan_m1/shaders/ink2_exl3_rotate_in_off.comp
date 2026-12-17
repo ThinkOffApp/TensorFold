@@ -1,0 +1,53 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+
+// EXL3 input rotation with su_off, x_off, rot_off, and batched gl_WorkGroupID.y = token index.
+// Dispatch: (k / 128, n_tok, 1) with 32 threads/group.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf   { uint16_t X[]; };
+layout(set = 0, binding = 1) readonly buffer SuBuf  { uint16_t SU[]; };
+layout(set = 0, binding = 2) writeonly buffer RotBuf { float16_t ROT[]; };
+
+layout(push_constant) uniform PC {
+    uint k;
+    uint su_off;
+    uint x_off;
+    uint rot_off;
+} pc;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint t = gl_WorkGroupID.y;
+    uint base = gl_WorkGroupID.x * 128u;
+    uint xbase = pc.x_off + t * pc.k + base;
+    uint rbase = pc.rot_off + t * pc.k + base;
+    float v0 = bf(X[xbase + lane +  0u]) * unpackHalf2x16(uint(SU[pc.su_off + base + lane +  0u])).x;
+    float v1 = bf(X[xbase + lane + 32u]) * unpackHalf2x16(uint(SU[pc.su_off + base + lane + 32u])).x;
+    float v2 = bf(X[xbase + lane + 64u]) * unpackHalf2x16(uint(SU[pc.su_off + base + lane + 64u])).x;
+    float v3 = bf(X[xbase + lane + 96u]) * unpackHalf2x16(uint(SU[pc.su_off + base + lane + 96u])).x;
+
+    for (uint d = 1u; d < 32u; d <<= 1u) {
+        float p0 = subgroupShuffleXor(v0, d);
+        float p1 = subgroupShuffleXor(v1, d);
+        float p2 = subgroupShuffleXor(v2, d);
+        float p3 = subgroupShuffleXor(v3, d);
+        bool hi = (lane & d) != 0u;
+        v0 = hi ? (p0 - v0) : (v0 + p0);
+        v1 = hi ? (p1 - v1) : (v1 + p1);
+        v2 = hi ? (p2 - v2) : (v2 + p2);
+        v3 = hi ? (p3 - v3) : (v3 + p3);
+    }
+    float a = v0, b = v1, c = v2, d = v3;
+    v0 = a + b; v1 = a - b; v2 = c + d; v3 = c - d;
+    float e = v0, f = v1, g = v2, h = v3;
+    v0 = e + g; v1 = f + h; v2 = e - g; v3 = f - h;
+
+    const float inv_s = 0.08838834764831845;
+    ROT[rbase + lane +  0u] = float16_t(v0 * inv_s);
+    ROT[rbase + lane + 32u] = float16_t(v1 * inv_s);
+    ROT[rbase + lane + 64u] = float16_t(v2 * inv_s);
+    ROT[rbase + lane + 96u] = float16_t(v3 * inv_s);
+}
