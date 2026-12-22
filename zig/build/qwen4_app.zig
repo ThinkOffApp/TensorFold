@@ -42,6 +42,8 @@ pub fn steps(b: *std.Build, draft_ids: *std.Build.Module) void {
     sim_step.dependOn(&b.addInstallArtifact(sim_lib, .{ .dest_dir = .{ .override = .{ .custom = "ios-sim" } } }).step);
     sim_step.dependOn(&b.addInstallFileWithDir(b.path("tools/ios/tfqwen4.h"), .{ .custom = "ios-sim" }, "tfqwen4.h").step);
     const app = engine(b, b.graph.host, .fast, draft_ids, "zig/qwen4_app_lib.zig", false);
+    const app_tests = b.addTest(.{ .root_module = app });
+    b.step("test-qwen4-app", "Host unit tests for qwen4_app_lib session state and reset behavior").dependOn(&b.addRunArtifact(app_tests).step);
     const check_root = b.createModule(.{ .root_source_file = b.path("zig/qwen4_app_check.zig"), .target = b.graph.host, .optimize = .fast, .link_libc = true, .imports = &.{.{ .name = "app", .module = app }} });
     const exe = b.addExecutable(.{ .name = "qwen4-app-check", .root_module = check_root });
     b.step("qwen4-app-check", "macOS twin of the iOS test app's entries (tf_qwen4_greedy, the chat session) into zig-out/bin").dependOn(&b.addInstallArtifact(exe, .{}).step);
