@@ -1669,3 +1669,112 @@ test "prefixBudgetFromEnv and clearPrefixSnap manage budget and prefix_said with
     try std.testing.expectEqual(@as(usize, 0), s.prefix_open);
     try std.testing.expect(s.prefix_snap == null);
 }
+
+test "prefix snapshot save and restore preserves exact Metal state and frees cleanly" {
+    const a = std.testing.allocator;
+    const pool = M.objc.Pool.push();
+    defer pool.pop();
+    var device = M.Device.init() catch return error.SkipZigTest;
+    defer device.deinit();
+    var queue = try device.queue();
+    defer queue.deinit();
+    var commands = M.CommandSession.init(a, queue);
+    defer commands.deinit() catch {};
+    var b: B = .{ .device = device, .queue = queue, .commands = &commands };
+
+    var p: F.Problem = .{};
+    var c = try F.config.parse(a, @embedFile("src/families/qwen4/fixtures/tiny-dense.json"), &p);
+    defer c.deinit();
+
+    var cold = try F.state.State(B).open(a, &b, &c, 32, 4, std.math.maxInt(u64));
+    defer cold.close() catch unreachable;
+    var restored = try F.state.State(B).open(a, &b, &c, 32, 4, std.math.maxInt(u64));
+    defer restored.close() catch unreachable;
+
+    try cold.reset();
+    try restored.reset();
+    try b.drain();
+
+    // Advance stream history to prefix_tokens.len, then fill active state and KV prefix with non-zero patterns.
+    const prefix_tokens = [_]u32{ 11, 22, 27 };
+    try cold.begin(prefix_tokens.len);
+    for (cold.layout.layers[0..cold.layout.count], 0..) |layer, li| {
+        if (layer.conv.bytes != 0 or layer.ple.bytes != 0) try cold.captured(li);
+    }
+    try cold.advanced(&prefix_tokens);
+    try cold.keep(prefix_tokens.len);
+    try b.drain();
+
+    const cold_bytes = cold.buffer.contents()[0..cold.bytes];
+    for (cold_bytes[cold.layout.kv_bytes..][0..cold.layout.state_bytes], 0..) |*byte, i| {
+        byte.* = @truncate(i *% 31 +% 7);
+    }
+    for (cold.layout.layers[0..cold.layout.count], 0..) |layer, li| {
+        if (layer.key.bytes == 0) continue;
+        const kv_len = prefix_tokens.len * c.kv_heads * c.head_dim * 2;
+        const idx_len = prefix_tokens.len * c.index_dim * 2;
+        const pool_len = prefix_tokens.len / c.index_ratio * c.index_dim * 2;
+        @memset(cold_bytes[layer.key.offset..][0..kv_len], @intCast(41 + li));
+        @memset(cold_bytes[layer.value.offset..][0..kv_len], @intCast(53 + li));
+        @memset(cold_bytes[layer.index.offset..][0..idx_len], @intCast(67 + li));
+        @memset(cold_bytes[layer.pooled.offset..][0..pool_len], @intCast(79 + li));
+    }
+    try std.testing.expect(cold_bytes[cold.layout.kv_bytes] != 0);
+
+    var key: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("<|im_start|>system\nhello<|im_end|>\n<|im_start|>user\n", &key, .{});
+    const budget = try Snap.charge(&cold);
+    var snap = try Snap.open(a, &cold, key, budget);
+    try snap.capture(&cold, key);
+    try b.drain();
+
+    try snap.restore(&restored, key);
+    try b.drain();
+
+    try std.testing.expectEqual(cold.pos, restored.pos);
+    try std.testing.expectEqualSlices(u32, cold.history(), restored.history());
+    const rest_bytes = restored.buffer.contents()[0..restored.bytes];
+    try std.testing.expectEqualSlices(
+        u8,
+        cold_bytes[cold.layout.kv_bytes..][0..cold.layout.state_bytes],
+        rest_bytes[restored.layout.kv_bytes..][0..restored.layout.state_bytes],
+    );
+    for (cold.layout.layers[0..cold.layout.count], restored.layout.layers[0..restored.layout.count]) |cl, rl| {
+        if (cl.key.bytes == 0) continue;
+        const kv_len = prefix_tokens.len * c.kv_heads * c.head_dim * 2;
+        const idx_len = prefix_tokens.len * c.index_dim * 2;
+        const pool_len = prefix_tokens.len / c.index_ratio * c.index_dim * 2;
+        try std.testing.expectEqualSlices(u8, cold_bytes[cl.key.offset..][0..kv_len], rest_bytes[rl.key.offset..][0..kv_len]);
+        try std.testing.expectEqualSlices(u8, cold_bytes[cl.value.offset..][0..kv_len], rest_bytes[rl.value.offset..][0..kv_len]);
+        try std.testing.expectEqualSlices(u8, cold_bytes[cl.index.offset..][0..idx_len], rest_bytes[rl.index.offset..][0..idx_len]);
+        try std.testing.expectEqualSlices(u8, cold_bytes[cl.pooled.offset..][0..pool_len], rest_bytes[rl.pooled.offset..][0..pool_len]);
+    }
+
+    // Verify clearPrefixSnap releases a live Metal snapshot and metadata without leaking.
+    var s: Session = .{
+        .a = a,
+        .threaded = .init_single_threaded,
+        .device = device,
+        .queue = queue,
+        .commands = commands,
+        .b = b,
+        .e = undefined,
+        .slot = undefined,
+        .tok = undefined,
+        .compiled = undefined,
+        .arena = .init(a),
+        .specials = .{ .object = .empty },
+        .eos = &.{},
+        .im_end = 0,
+        .context = 32,
+        .rng = 1,
+        .prefix_snap = snap,
+        .prefix_said = try a.dupe(u8, "<|im_start|>system\nhello<|im_end|>\n<|im_start|>user\n"),
+        .prefix_open = 12,
+    };
+    defer s.arena.deinit();
+    clearPrefixSnap(&s);
+    try std.testing.expect(s.prefix_snap == null);
+    try std.testing.expectEqual(@as(usize, 0), s.prefix_said.len);
+    try std.testing.expectEqual(@as(usize, 0), s.prefix_open);
+}
