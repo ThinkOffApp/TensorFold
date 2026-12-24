@@ -30,7 +30,9 @@ void main() {
     uint blk = gl_WorkGroupID.x;       // 0..(ch/128 - 1)
     uint ch = pc.keys * 256u + pc.values * 128u;
     uint i = blk * 128u + tid;
-    uint cur_off = pc.cur_bank * (3u * ch);
+    bool use_bf16 = (pc.conv_bf16 & 1u) != 0u;
+    bool mode_4bank = (pc.conv_bf16 & 2u) != 0u;
+    uint cur_off = (mode_4bank ? (pc.cur_bank & 3u) : pc.cur_bank) * (3u * ch);
 
     uint16_t c0 = CONV[cur_off + i];
     uint16_t c1 = CONV[cur_off + ch + i];
@@ -51,7 +53,7 @@ void main() {
     for (uint t = 0u; t < pc.n_tok; ++t) {
         uint16_t xt = X[(pc.tok_off + t) * pc.x_stride + i];
         float sum = w0 * bf(c0) + w1 * bf(c1) + w2 * bf(c2) + w3 * bf(xt);
-        float val = cut(tf_silu(pc.conv_bf16 != 0u ? cut(sum) : sum));
+        float val = cut(tf_silu(use_bf16 ? cut(sum) : sum));
 
         if (do_norm) {
             sh_sq[tid] = val * val;
@@ -72,7 +74,16 @@ void main() {
         c0 = c1;
         c1 = c2;
         c2 = xt;
+
+        if (mode_4bank) {
+            uint b_off = ((pc.cur_bank + t + 1u) & 3u) * (3u * ch);
+            CONV[b_off + i] = c0;
+            CONV[b_off + ch + i] = c1;
+            CONV[b_off + 2u * ch + i] = c2;
+        }
     }
+
+    if (mode_4bank) return;
 
     // After n_units = n_tok / 2 steps, last_bank holds S_{n_tok-1} and alt_bank holds S_{n_tok}.
     uint n_units = pc.n_tok >> 1u;

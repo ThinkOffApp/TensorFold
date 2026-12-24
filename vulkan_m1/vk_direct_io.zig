@@ -17,8 +17,57 @@ pub fn openDirect(path: [*:0]const u8) std.c.fd_t {
     if (comptime @hasField(std.c.O, "DIRECT")) {
         var flags: std.c.O = .{ .ACCMODE = .RDONLY };
         @field(flags, "DIRECT") = true;
-        return std.c.open(path, flags, @as(std.c.mode_t, 0));
+        const fd = std.c.open(path, flags, @as(std.c.mode_t, 0));
+        if (fd < 0) return fd;
+        if (directMatchesCached(path, fd)) return fd;
+        _ = std.c.close(fd);
+        std.debug.print("VK_ODIRECT off: direct reads differ from ordinary reads, using ordinary reads for {s}\n", .{std.fs.path.basename(std.mem.span(path))});
+        return -1;
     } else return -1;
+}
+
+const PROBE_BYTES: usize = 64 * 1024;
+
+/// Some phones return success and all zeros for O_DIRECT reads from shared storage (seen on a RedMagic
+/// NX819J, SM8975, on /storage/emulated through FUSE), which fills the weights with zeros and ends in
+/// NonfiniteLogit. Reads blocks at the start, middle and end both ways; false if any differs.
+/// The direct read comes first, so that pages cached by the ordinary read cannot answer it.
+fn directMatchesCached(path: [*:0]const u8, direct_fd: std.c.fd_t) bool {
+    const cfd = std.c.open(path, .{ .ACCMODE = .RDONLY });
+    if (cfd < 0) return false;
+    defer _ = std.c.close(cfd);
+    const end = std.c.lseek(cfd, 0, std.c.SEEK.END);
+    if (end <= 0) return false;
+    const size: u64 = @intCast(end);
+    const S = struct {
+        threadlocal var direct: [PROBE_BYTES]u8 align(4096) = undefined;
+        threadlocal var cached: [PROBE_BYTES]u8 = undefined;
+    };
+    const page_mask = ~@as(u64, 4095);
+    const last: u64 = if (size > PROBE_BYTES) (size - PROBE_BYTES + 4095) & page_mask else 0;
+    for ([_]u64{ 0, (size / 2) & page_mask, last }) |off| {
+        if (off >= size) continue;
+        const want: usize = @intCast(@min(@as(u64, PROBE_BYTES), size - off));
+        // A direct read asks for whole pages; at the end of the file it returns fewer bytes.
+        if (!readFull(direct_fd, S.direct[0..std.mem.alignForward(usize, want, 4096)], want, off)) return false;
+        if (!readFull(cfd, S.cached[0..want], want, off)) return false;
+        if (!std.mem.eql(u8, S.direct[0..want], S.cached[0..want])) return false;
+    }
+    return true;
+}
+
+fn readFull(fd: std.c.fd_t, buf: []u8, need: usize, off: u64) bool {
+    var done: usize = 0;
+    while (done < need) {
+        const n = std.c.pread(fd, buf.ptr + done, buf.len - done, @intCast(off + done));
+        if (n < 0) {
+            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        done += @intCast(n);
+    }
+    return true;
 }
 
 fn futexWait(ptr: *const std.atomic.Value(u32), expected: u32) void {

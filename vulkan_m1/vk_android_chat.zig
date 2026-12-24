@@ -64,13 +64,8 @@ fn generateEntry(model: [*:0]const u8, prompt: []const u8, spans: []const templa
         const name = @errorName(err);
         std.debug.print("VK_CHAT_ERROR {s}\n", .{name});
         if (cached_engine) |existing| {
-            if (err == error.HmxGemmFailed or err == error.VkSubmitFailed or err == error.VkBeginFailed) {
-                existing.deinit();
-                cached_engine = null;
-            } else {
-                existing.stepped_len = 0;
-                existing.reset();
-            }
+            existing.deinit();
+            cached_engine = null;
         }
         dense_chat.drop();
         minicpm5_chat.drop();
@@ -140,7 +135,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         try std.fmt.parseInt(usize, std.mem.span(v), 10)
     else
         256;
-    if (max_tokens_req == 0 or max_tokens_req > 2048) return error.InvalidSteps;
+    if (max_tokens_req == 0 or max_tokens_req > want_max_ctx) return error.InvalidSteps;
     const ctx_room: usize = if (@as(usize, want_max_ctx) > ids.len + 2) @as(usize, want_max_ctx) - ids.len - 2 else 1;
     const max_tokens: usize = @min(max_tokens_req, ctx_room);
 
@@ -240,9 +235,17 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     var last_stream_idx: u32 = 0;
     var draft_tok: u32 = 0;
     var has_draft = false;
+    var drafts: [3]u32 = .{ 0, 0, 0 };
+    var n_drafts: usize = 0;
     var sha = std.crypto.hash.sha2.Sha256.init(.{});
     const do_sha: bool = blk: {
         if (std.c.getenv("TF_VK_LOGITS_SHA")) |ep| break :blk std.mem.span(ep).len > 0 and std.mem.span(ep)[0] == '1';
+        break :blk false;
+    };
+    // TF_VK_PAIR_TRACE=1: one line per emitted token with where its logits came from (s0/s1 of the pair pass, or
+    // the single step) and the gap between the top two logits, to tell near-ties from real differences.
+    const do_trace: bool = blk: {
+        if (std.c.getenv("TF_VK_PAIR_TRACE")) |ep| break :blk std.mem.span(ep).len > 0 and std.mem.span(ep)[0] == '1';
         break :blk false;
     };
 
@@ -290,8 +293,19 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             }
         }
         if (!isEos(next_tok, eos_im_end, eos_eot) and max_tokens > 1) {
-            draft_tok = try eng.mtpDraft(last_stream_idx, next_tok);
-            has_draft = true;
+            if (eng.mtp_depth > 1) {
+                const base_mp = eng.mtp_pos;
+                drafts[0] = try eng.mtpDraft(last_stream_idx, next_tok);
+                n_drafts = 1;
+                while (n_drafts < eng.mtp_depth and n_drafts + 1 < max_tokens and !isEos(drafts[n_drafts - 1], eos_im_end, eos_eot)) : (n_drafts += 1) {
+                    if (eng.mtp_pos >= eng.MAX_CTX) break;
+                    drafts[n_drafts] = try eng.mtpDraftSelf(drafts[n_drafts - 1]);
+                }
+                eng.mtp_pos = base_mp + 1;
+            } else {
+                draft_tok = try eng.mtpDraft(last_stream_idx, next_tok);
+                has_draft = true;
+            }
         } else {
             eng.mtpSaveLastStreams(last_stream_idx);
         }
@@ -328,7 +342,89 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     const acc0 = eng.mtp_accepted;
     const rej0 = eng.mtp_rejected;
 
-    if (eng.has_mtp) {
+    if (eng.has_mtp and eng.mtp_depth > 1) {
+        while (generated.items.len < max_tokens) {
+            if (stopped.load(.acquire)) break;
+            if (isEos(next_tok, eos_im_end, eos_eot)) break;
+
+            try generated.append(a, next_tok);
+            const text0 = try tokenizer.decode(a, generated.items, true);
+            defer a.free(text0);
+            callback(ctx, text0.ptr, text0.len);
+            t_last = nowNs();
+            if (t_first == 0) t_first = t_last;
+            if (n_tok_ns < tok_ns.len) {
+                tok_ns[n_tok_ns] = t_last;
+                n_tok_ns += 1;
+            }
+            if (generated.items.len >= max_tokens) break;
+            if (eng.pos + 2 >= eng.MAX_CTX) break;
+
+            var batch: [4]u32 = undefined;
+            batch[0] = next_tok;
+            var m: usize = 1;
+            for (0..n_drafts) |k| {
+                if (isEos(drafts[k], eos_im_end, eos_eot)) break;
+                if (generated.items.len + m >= max_tokens) break;
+                if (eng.pos + m + 1 > eng.MAX_CTX) break;
+                batch[m] = drafts[k];
+                m += 1;
+            }
+
+            if (m >= 2) {
+                const pr = try eng.stepMulti(batch[0..m], true);
+                const logits_all = eng.b_logits.asU16();
+                if (do_sha) sha.update(std.mem.sliceAsBytes(logits_all[0..eng.VOCAB]));
+
+                for (0..pr.n_acc) |k| {
+                    try generated.append(a, pr.ids[k]);
+                    const text_k = try tokenizer.decode(a, generated.items, true);
+                    defer a.free(text_k);
+                    callback(ctx, text_k.ptr, text_k.len);
+                    t_last = nowNs();
+                    if (n_tok_ns < tok_ns.len) {
+                        tok_ns[n_tok_ns] = t_last;
+                        n_tok_ns += 1;
+                    }
+                    if (do_sha) sha.update(std.mem.sliceAsBytes(logits_all[(k + 1) * eng.VOCAB .. (k + 2) * eng.VOCAB]));
+                    try eng.mtpAbsorb(@intCast(k), pr.ids[k]);
+                }
+
+                next_tok = pr.ids[pr.n_acc];
+                if (!isEos(next_tok, eos_im_end, eos_eot) and generated.items.len + 1 < max_tokens) {
+                    const base_mp = eng.mtp_pos;
+                    drafts[0] = try eng.mtpDraft(pr.n_acc, next_tok);
+                    n_drafts = 1;
+                    while (n_drafts < eng.mtp_depth and generated.items.len + 1 + n_drafts < max_tokens and !isEos(drafts[n_drafts - 1], eos_im_end, eos_eot)) : (n_drafts += 1) {
+                        if (eng.mtp_pos >= eng.MAX_CTX) break;
+                        drafts[n_drafts] = try eng.mtpDraftSelf(drafts[n_drafts - 1]);
+                    }
+                    eng.mtp_pos = base_mp + 1;
+                } else {
+                    eng.mtpSaveLastStreams(pr.n_acc);
+                    n_drafts = 0;
+                }
+            } else {
+                const pr = try eng.stepPair(next_tok, next_tok, false, true);
+                const logits_all = eng.b_logits.asU16();
+                if (do_sha) sha.update(std.mem.sliceAsBytes(logits_all[0..eng.VOCAB]));
+                next_tok = pr.id0;
+                if (!isEos(next_tok, eos_im_end, eos_eot) and generated.items.len + 1 < max_tokens) {
+                    const base_mp = eng.mtp_pos;
+                    drafts[0] = try eng.mtpDraft(0, next_tok);
+                    n_drafts = 1;
+                    while (n_drafts < eng.mtp_depth and generated.items.len + 1 + n_drafts < max_tokens and !isEos(drafts[n_drafts - 1], eos_im_end, eos_eot)) : (n_drafts += 1) {
+                        if (eng.mtp_pos >= eng.MAX_CTX) break;
+                        drafts[n_drafts] = try eng.mtpDraftSelf(drafts[n_drafts - 1]);
+                    }
+                    eng.mtp_pos = base_mp + 1;
+                } else {
+                    eng.mtpSaveLastStreams(0);
+                    n_drafts = 0;
+                }
+            }
+        }
+    } else if (eng.has_mtp) {
         while (generated.items.len < max_tokens) {
             if (stopped.load(.acquire)) break;
             if (isEos(next_tok, eos_im_end, eos_eot)) break;
@@ -354,6 +450,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
 
             const logits_all = eng.b_logits.asU16();
             if (do_sha) sha.update(std.mem.sliceAsBytes(logits_all[0..eng.VOCAB]));
+            if (do_trace) pairTrace(generated.items.len, "s0", logits_all[0..eng.VOCAB]);
 
             if (pr.accepted) {
                 // draft_tok == pr.id0 (already verified non-EOS and within max_tokens!)
@@ -367,6 +464,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
                     n_tok_ns += 1;
                 }
                 if (do_sha) sha.update(std.mem.sliceAsBytes(logits_all[eng.VOCAB .. 2 * eng.VOCAB]));
+                if (do_trace) pairTrace(generated.items.len, "s1", logits_all[eng.VOCAB .. 2 * eng.VOCAB]);
                 next_tok = pr.id1;
                 try eng.mtpAbsorb(0, pr.id0);
                 if (!isEos(next_tok, eos_im_end, eos_eot) and generated.items.len + 1 < max_tokens) {
@@ -406,10 +504,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             if (eng.pos + 1 >= eng.MAX_CTX) break;
             next_tok = try eng.step(next_tok, true);
             if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
+            if (do_trace) pairTrace(step_idx + 1, "single", eng.b_logits.asU16()[0..eng.VOCAB]);
         }
     }
-    var digest: [32]u8 = undefined;
-    sha.final(&digest);
     if (std.c.getenv("TF_VK_PRINT_IDS")) |ep| {
         if (std.mem.span(ep).len > 0 and std.mem.span(ep)[0] == '1') std.debug.print("VK_CHAT_IDS {any}\n", .{generated.items});
     }
@@ -425,7 +522,35 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         const l256_tps = if (dt_last > 0) 255.0 / dt_last else 0.0;
         std.debug.print("VK_CHAT_WINDOW first256_tps={d:.2} last256_tps={d:.2} n={d}\n", .{ f256_tps, l256_tps, n_tok_ns });
     }
-    std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha={x}\n", .{
-        gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, eng.ec.hits, eng.ec.misses, digest[0..8],
-    });
+    if (do_sha) {
+        var digest: [32]u8 = undefined;
+        sha.final(&digest);
+        std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha={x}\n", .{
+            gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, eng.ec.hits, eng.ec.misses, digest[0..8],
+        });
+    } else {
+        std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha=off\n", .{
+            gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, eng.ec.hits, eng.ec.misses,
+        });
+    }
+}
+
+fn pairTrace(idx: usize, src: []const u8, logits: []const u16) void {
+    var b1: f32 = -std.math.inf(f32);
+    var b2: f32 = -std.math.inf(f32);
+    var top_i: usize = 0;
+    var sec_i: usize = 0;
+    for (logits, 0..) |h, i| {
+        const v: f32 = @bitCast(@as(u32, h) << 16);
+        if (v > b1) {
+            b2 = b1;
+            sec_i = top_i;
+            b1 = v;
+            top_i = i;
+        } else if (v > b2) {
+            b2 = v;
+            sec_i = i;
+        }
+    }
+    std.debug.print("VK_PAIR_TRACE n={d} src={s} top={d} {d:.4} second={d} {d:.4} gap={d:.4}\n", .{ idx, src, top_i, b1, sec_i, b2, b1 - b2 });
 }

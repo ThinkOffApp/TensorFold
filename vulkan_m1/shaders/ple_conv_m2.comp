@@ -26,6 +26,37 @@ void main() {
     if (c >= pc.wide) return;
     uint tail_rows = (pc.taps - 1u) * pc.dil; // 9
     uint bank_elems = tail_rows * pc.wide;
+    uint n_tok = pc.cur_bank >> 4u;
+    uint cb = pc.cur_bank & 3u;
+    if (n_tok > 0u) {
+        uint16_t st[9];
+        uint cb_off = cb * bank_elems;
+        for (uint r = 0u; r < tail_rows; ++r) {
+            st[r] = TAIL[cb_off + r * pc.wide + c];
+        }
+        for (uint t = 0u; t < n_tok; ++t) {
+            uint16_t nt = NORMED[t * pc.wide + c];
+            float yt = 0.0;
+            for (uint j = 0u; j < pc.taps; ++j) {
+                uint row = pc.dil * j;
+                float xv = (row < tail_rows) ? bf(st[row]) : bf(nt);
+                yt = fma(CW[c * pc.taps + j], xv, yt);
+            }
+            float silut = cut(tf_silu(cut(yt)));
+            uint idx = t * pc.wide + c;
+            H[idx] = to_bf16(bf(H[idx]) + cut(bf(GATED[idx]) + silut));
+            for (uint r = 0u; r + 1u < tail_rows; ++r) {
+                st[r] = st[r + 1u];
+            }
+            st[tail_rows - 1u] = nt;
+            uint dst_off = ((cb + t + 1u) & 3u) * bank_elems;
+            for (uint r = 0u; r < tail_rows; ++r) {
+                TAIL[dst_off + r * pc.wide + c] = st[r];
+            }
+        }
+        return;
+    }
+
     uint cur_off = pc.cur_bank * bank_elems;
     uint alt_off = (1u - pc.cur_bank) * bank_elems;
 

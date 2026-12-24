@@ -53,7 +53,9 @@ void main() {
     float norm_d = NORM[d];
 
     uint bank_elems = pc.values * 128u * 128u;
-    uint work_base = pc.cur_bank * bank_elems + head * 128u * 128u;
+    bool mode_4bank = (pc.gate_sigmoid & 4u) != 0u;
+    uint cb = mode_4bank ? (pc.cur_bank & 3u) : pc.cur_bank;
+    uint work_base = cb * bank_elems + head * 128u * 128u;
 
     uint n_units = pc.n_tok >> 1u;
     uint last_bank = pc.cur_bank ^ ((n_units - 1u) & 1u);
@@ -63,6 +65,57 @@ void main() {
 
     uint u = 0u;
     bool use_sig = (pc.gate_sigmoid & 1u) != 0u;
+    // 4-bank speculative verify mode (n_tok in {2, 3, 4}): exact sequential 1-token recurrence
+    // (100% bit-exact across D=1, D=2, D=3 regardless of where draft rejections split the batch).
+    // Writes S_1 -> (cb+1)&3, S_2 -> (cb+2)&3, S_3 -> (cb+3)&3, S_4 -> cb.
+    if (mode_4bank) {
+        for (uint step = 0u; step < pc.n_tok; ++step) {
+            uint t = pc.tok_off + step;
+            uint ft = t * ch;
+            uint xt = t * pc.x_stride;
+            uint src_base = ((cb + step) & 3u) * bank_elems + head * 128u * 128u;
+            uint dst_base = ((cb + step + 1u) & 3u) * bank_elems + head * 128u * 128u;
+
+            sh_q0[d] = FRONT[ft + kh * 128u + d];
+            sh_k0[d] = FRONT[ft + pc.keys * 128u + kh * 128u + d];
+            barrier();
+
+            float ap = bf(X[xt + ch + pc.values * 129u + head]) + dt;
+            float sp = ap > 20.0 ? ap : log(1.0 + exp(ap));
+            float decay = exp(-alog * sp);
+            float beta = cut(tf_sigmoid(bf(X[xt + ch + pc.values * 128u + head])));
+            float vd = cut(FRONT[ft + 2u * pc.keys * 128u + head * 128u + d]);
+
+            float p_raw = 0.0;
+            for (uint j = 0u; j < 128u; ++j) {
+                p_raw = fma(STATE[src_base + j * 128u + d], sh_k0[j], p_raw);
+            }
+            float correction = (vd - p_raw * decay) * beta;
+
+            float y = 0.0;
+            for (uint j = 0u; j < 128u; ++j) {
+                uint off = j * 128u + d;
+                float s_next = fma(STATE[src_base + off], decay, sh_k0[j] * correction);
+                STATE[dst_base + off] = s_next;
+                y = fma(s_next, sh_q0[j], y);
+            }
+
+            float yf = bf(to_bf16(y));
+            sh_ys0[d] = yf * yf;
+            barrier();
+
+            float ss = 0.0;
+            for (uint j = 0u; j < 128u; ++j) ss += sh_ys0[j];
+            float inv = 1.0 / sqrt(ss / 128.0 + pc.eps);
+            float w = cut(yf * inv) * norm_d;
+            if (pc.norm_mid_bf16 != 0u) w = cut(w);
+            float z = bf(X[xt + ch + head * 128u + d]);
+            float g = use_sig ? tf_sigmoid(z) : tf_silu(z);
+            OUT[t * out_stride + head * 128u + d] = to_bf16(w * g);
+            barrier();
+        }
+        return;
+    }
     // Opt-in 4-token-at-a-time fast path (TF_VK_GDN_4TOK=1): halves STATE L2/VRAM passes.
     if ((pc.gate_sigmoid & 2u) != 0u) {
     for (; u + 1u < n_units; u += 2u) {
