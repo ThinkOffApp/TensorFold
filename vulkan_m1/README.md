@@ -103,6 +103,8 @@ Read by the library (`vk_engine.zig`, `vk_android_chat.zig`):
 | `TF_VK_SPEC_MARGIN` | One-position passes: the read-ahead's score margin (default 0.10) |
 | `TF_VK_CHAT_MAX_TOKENS` | Longest reply in tokens, 1 to 1024 (default 256); `TF_CPU_CHAT_MAX_TOKENS` is read when it is unset |
 | `TF_VK_DISABLE_PREFIX_REUSE` | `1` computes the whole conversation again each turn |
+| `TF_VK_MAX_CTX` | Maximum context window in tokens, default `4096`, up to `16384`. Note: beyond ~`2,052` tokens Qwen4 is meant to use sparse attention, while `vulkan_m1` currently attends over all tokens; compare long-prompt quality against the Metal engine before enabling 16K |
+| `TF_VK_PREFIX_CACHE_MB` | Opt-in host-RAM budget in MB for a single-slot KV/GDN prefix snapshot (off when unset or `0`; setting it back to `0` frees any held snapshot on the next request). Requires `TF_VK_PREFILL_CHUNK` > 0; logs `prefix_snap=needs_chunk` when chunked prefill is disabled |
 | `TF_VK_LOGITS_SHA` | `1` prints a hash of each turn's logits (`verify_gpu_refs.sh`) |
 | `TF_VK_PREFILL_CHUNK` | Prompt tokens per layer-major prefill chunk, 2 to 512 (off when unset or 0); see below |
 | `TF_VK_PRINT_IDS` | `1` prints each turn's generated token ids |
