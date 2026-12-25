@@ -24,7 +24,7 @@ void main() {
     uint out_idx = tok * pc.hidden + d;
     float acc = 0.0;
     for (uint s = 0u; s < pc.topk; ++s) {
-        acc = fma(bf(YS[ys_base + s * pc.hidden + d]), WTS[wt_base + s], acc);
+        if (WTS[wt_base + s] != 0.0) acc = fma(bf(YS[ys_base + s * pc.hidden + d]), WTS[wt_base + s], acc);
     }
     acc = fma(bf(OUT[out_idx]), WTS[wt_base + pc.topk], acc);
     OUT[out_idx] = to_bf16(acc);

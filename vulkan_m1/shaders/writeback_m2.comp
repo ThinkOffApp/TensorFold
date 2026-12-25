@@ -23,9 +23,11 @@ void main() {
     if (j >= pc.hidden || s >= pc.streams) return;
     uint W = pc.streams * pc.hidden;
     uint h_idx = tok * W + s * pc.hidden + j;
-    float hv = bf(H[h_idx]);
+    uint16_t previous = H[h_idx];
+    float hv = bf(previous);
     float bv = bf(BR[tok * pc.hidden + j]);
     float iv = bf(INJ[tok * pc.inj_stride + s]);
     float res = pc.round_hf != 0u ? (hv + cut(bv * iv)) : fma(bv, iv, hv);
-    H[h_idx] = to_bf16(res);
+    uint16_t result = to_bf16(res);
+    if (pc.round_hf != 3u || uint(previous) != uint(result)) H[h_idx] = result;
 }

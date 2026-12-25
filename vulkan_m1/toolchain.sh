@@ -1,12 +1,15 @@
 # Sourced by the build scripts: toolchain and output locations from the environment.
 : "${ANDROID_NDK_HOME:?Set ANDROID_NDK_HOME to the Android NDK directory (27.2 is the tested one)}"
-: "${ZIG:?Set ZIG to a Zig 0.17.0 executable}"
+: "${ZIG:?Set ZIG to a Zig 0.17.1 executable for the Android fork build}"
 : "${VK_OUT_DIR:?Set VK_OUT_DIR to the directory that receives the built files}"
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 HOST=${NDK_HOST_TAG:-darwin-x86_64}
 TOOL="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$HOST"
 SYSROOT="$TOOL/sysroot"
-GLSLC="$ANDROID_NDK_HOME/shader-tools/$HOST/glslc"
+GLSLC="${ANDROID_GLSLC:-$ANDROID_NDK_HOME/shader-tools/$HOST/glslc}"
+CLANG28="${ANDROID_CC:-$TOOL/bin/aarch64-linux-android28-clang}"
+LLVM_NM="${ANDROID_NM:-$TOOL/bin/llvm-nm}"
+LLVM_OBJCOPY="${ANDROID_OBJCOPY:-$TOOL/bin/llvm-objcopy}"
 mkdir -p "$VK_OUT_DIR"
 
 # The Zig sources embed shaders/spv/*.spv, so the compiled shaders stay beside the sources (ignored by Git).
@@ -17,7 +20,12 @@ compile_shaders() {
     # The dense engine's shaders (dn_*) go to the driver unoptimized: with glslc -O, MoltenVK ran dn_attn.comp's
     # value loop zero times (valid SPIR-V, wrong result on an M5 Max), and the drivers optimize the SPIR-V themselves.
     case "$base" in dn_*) opt= ;; *) opt=-O ;; esac
-    "$GLSLC" --target-env=vulkan1.2 $opt "$f" -o "$ROOT/vulkan_m1/shaders/spv/$base.spv"
+    if [ -n "${ANDROID_GLSLC:-}" ]; then
+      "$GLSLC" --target-env=vulkan1.2 $opt "$f" -o "$ROOT/vulkan_m1/shaders/spv/$base.spv"
+    else
+      LD_LIBRARY_PATH="$TOOL/lib/x86_64-unknown-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        "$GLSLC" --target-env=vulkan1.2 $opt "$f" -o "$ROOT/vulkan_m1/shaders/spv/$base.spv"
+    fi
   done
 }
 
@@ -39,7 +47,7 @@ LIBC
 build_harness() {
   compile_shaders
   write_libc 35 "$VK_OUT_DIR/libc35.txt"
-  "$TOOL/bin/aarch64-linux-android35-clang" -O3 -c "$ROOT/vulkan_m1/vk_layer0.c" -o "$VK_OUT_DIR/vk_layer0.o"
+  "$CLANG28" --target=aarch64-linux-android28 --sysroot="$SYSROOT" -O3 -c "$ROOT/vulkan_m1/vk_layer0.c" -o "$VK_OUT_DIR/vk_layer0.o"
   "$ZIG" build-exe -O ReleaseFast \
     -target aarch64-linux-android \
     -mcpu baseline \

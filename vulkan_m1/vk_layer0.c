@@ -1,3 +1,12 @@
+#include <stdint.h>
+#include <time.h>
+static uint64_t lab_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec*1000000000ull+ts.tv_nsec;
+}
+static _Thread_local uint64_t elapsed;
+uint64_t lab_gpu_ns(void) { return elapsed; }
 #include "vk_layer0.h"
 #include <vulkan/vulkan.h>
 #include <stdio.h>
@@ -25,6 +34,8 @@ typedef struct {
     VkDeviceMemory memory; // non-null only for dedicated (> SLAB_BYTES) allocations
     void *mapped;
     VkDeviceSize size;
+    VkDeviceSize allocated;
+    uint32_t refs;
 } VkBuf;
 
 typedef struct {
@@ -56,7 +67,10 @@ typedef struct {
     uint32_t slab_count;
     VkBuf bufs[MAX_BUFS];
     uint32_t buf_count;
+    uint64_t lab_allocated;
     VkDescriptorSet sets[MAX_SETS];
+    int32_t final_buf[MAX_SETS];
+    uint32_t final_binding[MAX_SETS];
     uint32_t set_count;
 } VkCtx;
 
@@ -346,6 +360,7 @@ int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
             }
             sidx = (int32_t)c->slab_count++;
             c->slabs[sidx] = sl;
+            c->lab_allocated += sl.size;
         }
         VkSlab *sl = &c->slabs[sidx];
         VkDeviceSize off = (sl->used + align - 1) & ~(align - 1);
@@ -363,6 +378,8 @@ int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
         if (vkBindBufferMemory(c->device, b.buffer, b.memory, 0) != VK_SUCCESS) { drop_buf(c, &b); return -1; }
         if (vkMapMemory(c->device, b.memory, 0, bytes, 0, &b.mapped) != VK_SUCCESS) { drop_buf(c, &b); return -1; }
     }
+    b.allocated = mr.size;
+    if (b.memory) c->lab_allocated += mr.size;
     b.size = bytes;
     int32_t id = (int32_t)c->buf_count++;
     c->bufs[id] = b;
@@ -389,6 +406,7 @@ int32_t tf_vk_l0_make_set_ranged(void *opaque, uint32_t pipe_id, const int32_t *
         if (bid < 0 || (uint32_t)bid >= c->buf_count) return -1;
         uint64_t off = offsets ? offsets[i] : 0;
         uint64_t rng = (ranges && ranges[i] > 0) ? ranges[i] : (c->bufs[bid].size - off);
+        c->bufs[bid].refs++;
         infos[i] = (VkDescriptorBufferInfo){ c->bufs[bid].buffer, off, rng };
         writes[i] = (VkWriteDescriptorSet){
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -402,6 +420,8 @@ int32_t tf_vk_l0_make_set_ranged(void *opaque, uint32_t pipe_id, const int32_t *
     vkUpdateDescriptorSets(c->device, count, writes, 0, NULL);
     int32_t sid = (int32_t)c->set_count++;
     c->sets[sid] = ds;
+    c->final_buf[sid] = buf_ids[count-1];
+    c->final_binding[sid] = count-1;
     return sid;
 }
 
@@ -474,7 +494,10 @@ int tf_vk_l0_submit_static_wait(void *opaque, uint32_t slot) {
         .pCommandBuffers = &c->static_cmds[slot],
     };
     if (vkQueueSubmit(c->queue, 1, &si, c->fence) != VK_SUCCESS) return -1;
-    if (vkWaitForFences(c->device, 1, &c->fence, VK_TRUE, 10000000000ull) != VK_SUCCESS) return -1;
+    uint64_t start_ns = lab_now();
+    VkResult status = vkWaitForFences(c->device, 1, &c->fence, VK_TRUE, 10000000000ull);
+    elapsed += lab_now()-start_ns;
+    if (status != VK_SUCCESS) return -1;
     return 0;
 }
 
@@ -533,7 +556,10 @@ int tf_vk_l0_submit_async(void *opaque) {
 int tf_vk_l0_wait(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c) return -1;
-    if (vkWaitForFences(c->device, 1, &c->fence, VK_TRUE, 10000000000ull) != VK_SUCCESS) return -1;
+    uint64_t start_ns = lab_now();
+    VkResult status = vkWaitForFences(c->device, 1, &c->fence, VK_TRUE, 10000000000ull);
+    elapsed += lab_now()-start_ns;
+    if (status != VK_SUCCESS) return -1;
     return 0;
 }
 
@@ -601,4 +627,43 @@ void tf_vk_install_sigusr1_noop(void) {
 
 uint32_t tf_vk_sigusr1_count(void) {
     return (uint32_t)g_sigusr1_cnt;
+}
+
+uint64_t tf_lab_vk_bytes(void *ctx) { return ((VkCtx*)ctx)->lab_allocated; }
+
+// Upper Q2 weights are always the last read-only binding in Qwen4 MoE
+// descriptor sets. Require complete coverage and a quiescent queue before
+// changing any binding. Qwen4 re-records its command buffer for each submit.
+__attribute__((no_profile_instrument_function))
+int64_t tf_lab_drop_upper(void *opaque, int32_t lo, int32_t hi) {
+    VkCtx *c = opaque;
+    if (!c || lo < 0 || hi < 0 || lo == hi ||
+        (uint32_t)lo >= c->buf_count || (uint32_t)hi >= c->buf_count) return -3;
+    VkBuf *keep = &c->bufs[lo], *drop = &c->bufs[hi];
+    if (!keep->buffer || !drop->buffer || !drop->memory || !drop->mapped ||
+        !drop->allocated || keep->size != drop->size || !drop->refs ||
+        drop->allocated > c->lab_allocated) return -4;
+    VkDescriptorBufferInfo info = {keep->buffer, 0, keep->size};
+    VkWriteDescriptorSet writes[16];
+    uint32_t n = 0;
+    for (uint32_t i=0; i<c->set_count; ++i) {
+        if (c->final_buf[i] != hi) continue;
+        if (n == 16) return -5;
+        writes[n++] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = c->sets[i], .dstBinding = c->final_binding[i],
+            .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .pBufferInfo = &info,
+        };
+    }
+    if (n != drop->refs) return -6;
+    if (vkDeviceWaitIdle(c->device) != VK_SUCCESS) return -7;
+    vkUpdateDescriptorSets(c->device, n, writes, 0, NULL);
+    for (uint32_t i=0; i<c->set_count; ++i)
+        if (c->final_buf[i] == hi) c->final_buf[i] = lo;
+    keep->refs += n;
+    const int64_t freed = drop->allocated;
+    c->lab_allocated -= freed;
+    drop_buf(c, drop);
+    return freed;
 }

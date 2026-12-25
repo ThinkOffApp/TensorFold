@@ -33,13 +33,13 @@ its chat template and tokenizer modules (`zig/src/core/template`, `zig/src/core/
 
 ## Build
 
-Zig 0.17.0 and an Android NDK with `glslc` (27.2 is the tested one). Every script takes its locations from the
+Zig 0.17.1 and an Android NDK with `glslc` (27.2 is the tested one). Every script takes its locations from the
 environment and stops with a message when one is missing:
 
 | Variable | Meaning |
 |---|---|
 | `ANDROID_NDK_HOME` | The NDK directory |
-| `ZIG` | The Zig 0.17.0 executable |
+| `ZIG` | The Zig 0.17.1 executable pinned by the Android fork |
 | `VK_OUT_DIR` | Where the built files go |
 | `NDK_HOST_TAG` | The NDK's host folder name, `darwin-x86_64` unless set (`linux-x86_64` on Linux) |
 

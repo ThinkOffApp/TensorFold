@@ -31,7 +31,7 @@ pub const Reader = struct {
     pub fn openMaps(a: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const cfg.Config, shared_expert: weights.SharedExpert, lazy: bool, p: *cfg.Problem) !Reader {
         const release = @import("exlr8_release.zig");
         if (lazy and (release.is(io, dir) or c.quant.mode == .exl3)) return p.reject("TF_QWEN4_LAZY_MAPS=1: EXLR8 release folders and EXL3 checkpoints are mapped whole");
-        var ck = if (release.is(io, dir)) try release.open(a, io, dir, c, p) else if (lazy) try checkpoint.Checkpoint.openModelLazy(a, io, dir) else try checkpoint.Checkpoint.openModel(a, io, dir);
+        var ck = if (release.is(io, dir)) try release.open(a, io, dir, c, p) else try checkpoint.Checkpoint.openModelMapped(a, io, dir, lazy);
         var transferred = false;
         errdefer if (!transferred) ck.close();
         if (c.quant.mode == .exl3 and c.ple_count > 0 and exl3.hasSidecar(a, io, dir)) {
@@ -136,6 +136,10 @@ pub const Reader = struct {
         };
     }
 };
+
+pub fn resolveModelFile(a: std.mem.Allocator, io: std.Io, dir: []const u8, name: []const u8) ![:0]u8 {
+    return checkpoint.resolveModelFile(a, io, dir, name);
+}
 pub fn normPolicy(ns: weights.Namespace, c: *const cfg.Config, p: *cfg.Problem) !void {
     // The supplied HF model defines gamma. A converted MLX namespace does not establish its exporter's norm rule.
     if (ns == .mlx and !c.norm_explicit) return p.reject("norm_weight_mode");

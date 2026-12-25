@@ -550,10 +550,46 @@ fn preadAlignedIntoScratch(fd: std.c.fd_t, len: usize, off: u64, scratch: []alig
 }
 
 const ExpertCache = struct {
+    fn trace(ec:*ExpertCache,layer:usize,ids:[]const u32)void{
+        if (ec.decode_stats) |stats| {
+            for (ids) |id| stats.retire(layer*256+id, true);
+        }
+        if (!ec.lab_record) return;
+        const t = ec.lab_trace orelse return;
+        const start = t.refs;
+        t.visit(layer,ids);
+        for (ids,0..) |id,i| {
+            const key = layer*256+id;
+            if (ec.key_to_slot[key] < 0 and start+i < t.keys.len) t.keys[start+i] |= 0x8000;
+        }
+        for (t.pending[0..t.queued]) |key| {
+            if (key/256==layer and ec.key_to_slot[key]>=0 and std.mem.indexOfScalar(u32,ids,@intCast(key%256))!=null) t.used+=1;
+        }
+        t.queued = 0;
+    }
     const max_bg_workers: usize = 15;
     const max_shards: usize = 64;
     const max_stage_slots: usize = 4;
     const scratch_bytes: usize = 540 * 1024;
+
+    lab_trace: ?*@import("labcache.zig").Trace = null,
+    lab_record: bool = false,
+    decode_stats: ?*@import("labdecode.zig").Stats = null,
+    gate: u8 = 0,
+    lab_agree: bool = false,
+    lab_decay: u64 = 90,
+    lab_unique: bool = false,
+    io_mode: u8 = 0,
+    io_limit: std.atomic.Value(usize) = std.atomic.Value(usize).init(16),
+    vectored: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    retried: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    lab_hot: usize = 0,
+    lab_count: usize = 0,
+    lab_keep: [4096]bool = @splat(false),
+    lab_ahead: usize = 0,
+    lab_prior: [41][256]u16 = @splat(@splat(0)),
+    lab_pending: [8]usize = undefined,
+    lab_n: usize = 0,
 
     slots: u32,
     half_slots: u32,
@@ -681,7 +717,7 @@ const ExpertCache = struct {
         }
         // Optional layer 40: mtp_experts_nvfp4.safetensors sidecar
         if (ec.n_shards < max_shards) {
-            const sc_path = std.fmt.allocPrintSentinel(a, "{s}/mtp_experts_nvfp4.safetensors", .{dir}, 0) catch null;
+            const sc_path = reader_mod.resolveModelFile(a, r.checkpoint.io, dir, "mtp_experts_nvfp4.safetensors") catch null;
             defer if (sc_path) |p| a.free(p);
             if (sc_path) |p| {
                 const bfd = std.c.open(p.ptr, .{ .ACCMODE = .RDONLY });
@@ -1051,21 +1087,12 @@ const ExpertCache = struct {
         }
     }
 
+    extern fn lf_read_q2(fd: c_int, off: u64, w: [*]u8, nw: usize, s: [*]u8, ns: usize, tail: [*]u8, nt: usize) c_int;
     fn loadOneProj(ec: *ExpertCache, r: *reader_mod.Reader, m: MissProj, tid: usize) void {
         const sl = m.pslot;
         if (m.chunk_idx == 254) {
             const pbuf = ec.pack_scratch[tid].?;
             const off: u64 = Q2_PACK_HEADER_BYTES + (@as(u64, m.layer) * 256 + m.eid) * @as(u64, ec.q2_pack_rec_stride);
-            var ok = false;
-            if (ec.q2_pack_odirect) {
-                ok = preadAll(ec.q2_pack_dir_fd, pbuf, off);
-            }
-            if (!ok) ok = preadAll(ec.q2_pack_buf_fd, pbuf, off);
-            if (!ok) {
-                std.debug.print("FATAL: packed q2 expert pread failed layer={d} eid={d}\n", .{ m.layer, m.eid });
-                ec.io_err.store(1, .release);
-                return;
-            }
             const wdst: []u8 = if (m.is_stage)
                 ec.stage_w[sl * ec.w_stride ..][0..ec.w_stride]
             else blk: {
@@ -1077,8 +1104,26 @@ const ExpertCache = struct {
                 ec.stage_s[sl * ec.s_stride ..][0..ec.s_stride]
             else
                 ec.b_s.ptr[sl * ec.s_stride ..][0..ec.s_stride];
-            @memcpy(wdst, pbuf[0..ec.w_stride]);
-            @memcpy(sdst, pbuf[ec.w_stride..][0..ec.s_stride]);
+            const tail = pbuf[ec.w_stride + ec.s_stride ..];
+            const attempt = ec.io_mode & 1 != 0 and !m.is_stage;
+            const fd = if (ec.q2_pack_odirect) ec.q2_pack_dir_fd else ec.q2_pack_buf_fd;
+            if (attempt and lf_read_q2(fd, off, wdst.ptr, wdst.len, sdst.ptr, sdst.len, tail.ptr, tail.len) != 0) {
+                _ = ec.vectored.fetchAdd(1, .monotonic);
+            } else {
+                if (attempt) _ = ec.retried.fetchAdd(1, .monotonic);
+                var ok = false;
+                if (ec.q2_pack_odirect) {
+                    ok = preadAll(ec.q2_pack_dir_fd, pbuf, off);
+                }
+                if (!ok) ok = preadAll(ec.q2_pack_buf_fd, pbuf, off);
+                if (!ok) {
+                    std.debug.print("FATAL: packed q2 expert pread failed layer={d} eid={d}\n", .{ m.layer, m.eid });
+                    ec.io_err.store(1, .release);
+                    return;
+                }
+                @memcpy(wdst, pbuf[0..ec.w_stride]);
+                @memcpy(sdst, pbuf[ec.w_stride..][0..ec.s_stride]);
+            }
             const gs_bytes = pbuf[ec.w_stride + ec.s_stride ..][0..12];
             const g0: f32 = @bitCast(std.mem.readInt(u32, gs_bytes[0..4], .little));
             const g1: f32 = @bitCast(std.mem.readInt(u32, gs_bytes[4..8], .little));
@@ -1216,6 +1261,7 @@ const ExpertCache = struct {
             }
             if (ec.stop.load(.acquire)) return;
             last_gen = cur;
+            if (tid >= ec.io_limit.load(.acquire)) continue;
             const r = ec.r_ptr.?;
             while (true) {
                 const s = ec.job_state.load(.acquire);
@@ -1332,11 +1378,86 @@ const ExpertCache = struct {
         return 0;
     }
 
+    pub fn protectHot(ec: *ExpertCache) void {
+        ec.lab_n = 0;
+        ec.lab_count = 0;
+        if (ec.lab_hot == 0 or ec.slots > 4096 or ec.slots < 768) return;
+        @memset(&ec.lab_keep,false);
+        const Score = struct {
+            heat: u32, slot: u32,
+            fn higher(_: void, a: @This(), b: @This()) bool {
+                return a.heat > b.heat or (a.heat == b.heat and a.slot < b.slot);
+            }
+        };
+        var ranked: [4096]Score = undefined;
+        var n: usize = 0;
+        for (0..ec.slots) |i| {
+            const key = ec.slot_key[i];
+            if (key < 0) continue;
+            ranked[n] = .{.heat=ec.heat[@intCast(key)],.slot=@intCast(i)};
+            n += 1;
+        }
+        std.mem.sort(Score,ranked[0..n],{},Score.higher);
+        ec.lab_count = @min(n,ec.slots*ec.lab_hot/100);
+        for (ranked[0..ec.lab_count]) |item| ec.lab_keep[item.slot] = true;
+    }
+
+    // Load predictions only while the current layer's entire expert set is pinned.
+    fn finishLayer(ec: *ExpertCache, vk: *anyopaque, r: *reader_mod.Reader, layer: usize, layers: usize) !void {
+        if (!ec.lab_record or ec.lab_ahead==0 or layer+1>=layers or ec.pinned.len==0) {
+            if (c.tf_vk_l0_submit_wait(vk)!=0) return error.VkSubmitFailed;
+            return;
+        }
+        if (c.tf_vk_l0_submit_async(vk)!=0) return error.VkSubmitFailed;
+        const t = ec.lab_trace.?;
+        const start=nowNs();
+        const next=layer+1;
+        var jobs: usize=0;
+        var selected: [8]i32=undefined;
+        ec.lab_n=0;
+        while (ec.lab_n < ec.lab_ahead) {
+            var best: u16=0;
+            var eid: usize=0;
+            for (ec.lab_prior[next],0..) |score,i| {
+                if(score>best and ec.key_to_slot[next*256+i]<0) {
+                    best=score;
+                    eid=i;
+                }
+            }
+            if(best==0) break;
+            const key=next*256+eid;
+            const slot=ec.evictVictim(selected[0..ec.lab_n]);
+            const i:usize=@intCast(slot);
+            if(ec.pinned[i]) break;
+            if(ec.slot_key[i]>=0) ec.key_to_slot[@intCast(ec.slot_key[i])]=-1;
+            ec.slot_key[i]=@intCast(key);
+            ec.key_to_slot[key]=slot;
+            ec.touchLru(slot);
+            selected[ec.lab_n]=slot;
+            ec.lab_pending[ec.lab_n]=key;
+            ec.lab_n+=1;
+            ec.enqueueExpert(next,@intCast(eid),i,false,&jobs);
+            ec.loads+=1;
+            t.chunk_sent+=1;
+        }
+        const result=ec.runJobs(r,jobs);
+        t.chunk_ns+=nowNs()-start;
+        const status=c.tf_vk_l0_wait(vk);
+        result catch |err| {
+            for(0..ec.lab_n) |j| {
+                ec.key_to_slot[ec.lab_pending[j]]=-1;
+                ec.slot_key[@intCast(selected[j])]=-1;
+            }
+            return err;
+        };
+        if(status!=0) return error.VkSubmitFailed;
+    }
+
     fn ageHeat(ec: *ExpertCache, layer: usize) void {
-        if (!ec.evict_lfu) return;
+        // Maintain both histories during the live eviction crossover.
         if (layer < ec.heat_here) {
             for (&ec.heat) |*x| {
-                if (x.* != 0) x.* = @intCast((@as(u64, x.*) * 9) / 10);
+                if (x.* != 0) x.* = @intCast((@as(u64, x.*) * ec.lab_decay) / 100);
             }
         }
         ec.heat_here = layer;
@@ -1358,6 +1479,7 @@ const ExpertCache = struct {
                 break;
             };
             if (is_prot) continue;
+            if (ec.lab_count>0 and ec.lab_keep[i]) continue;
             const k = ec.slot_key[i];
             if (k < 0) return si;
             const ku: usize = @intCast(k);
@@ -1390,6 +1512,7 @@ const ExpertCache = struct {
     }
 
     fn demand8(ec: *ExpertCache, r: *reader_mod.Reader, layer: usize, picks: []const u32) !void {
+        ec.trace(layer, picks);
         ec.ageHeat(layer);
         var protected: [8]i32 = @splat(-1);
         for (picks, 0..) |eid, i| {
@@ -1417,7 +1540,8 @@ const ExpertCache = struct {
                 pslot = ec.evictVictim(&protected);
                 const psu: usize = @intCast(pslot);
                 if (ec.slot_key[psu] >= 0) {
-                    ec.key_to_slot[@intCast(ec.slot_key[psu])] = -1;
+                    if (ec.decode_stats) |stats| stats.retire(@intCast(ec.slot_key[psu]), false);
+                ec.key_to_slot[@intCast(ec.slot_key[psu])] = -1;
                 }
                 ec.slot_key[psu] = @intCast(key);
                 ec.key_to_slot[key] = pslot;
@@ -1439,7 +1563,7 @@ const ExpertCache = struct {
                 }
             }
             smap[eid] = @intCast(pslot);
-            if (ec.evict_lfu) ec.heat[key] +|= (1 << 16);
+            ec.heat[key] +|= (1 << 16);
         }
         ec.stage_count = 0;
         try ec.runJobs(r, n_jobs);
@@ -1471,6 +1595,7 @@ const ExpertCache = struct {
                 n_uniq += 1;
             }
         }
+        ec.trace(layer, uniq_eids[0..n_uniq]);
         var protected: [16]i32 = @splat(-1);
         for (uniq_eids[0..n_uniq], 0..) |eid, i| {
             const key: usize = layer * 256 + eid;
@@ -1491,7 +1616,8 @@ const ExpertCache = struct {
                 pslot = ec.evictVictim(protected[0..n_uniq]);
                 const psu: usize = @intCast(pslot);
                 if (ec.slot_key[psu] >= 0) {
-                    ec.key_to_slot[@intCast(ec.slot_key[psu])] = -1;
+                    if (ec.decode_stats) |stats| stats.retire(@intCast(ec.slot_key[psu]), false);
+                ec.key_to_slot[@intCast(ec.slot_key[psu])] = -1;
                 }
                 ec.slot_key[psu] = @intCast(key);
                 ec.key_to_slot[key] = pslot;
@@ -1505,7 +1631,7 @@ const ExpertCache = struct {
             umap[i * 4 + 1] = uniq_s0[i];
             umap[i * 4 + 2] = uniq_s1[i];
             umap[i * 4 + 3] = 0;
-            if (ec.evict_lfu) ec.heat[key] +|= (1 << 16);
+            ec.heat[key] +|= (1 << 16);
         }
         for (0..n_uniq) |i| ec.last_protected_m2[i] = protected[i];
         ec.last_protected_m2_cnt = n_uniq;
@@ -1518,6 +1644,7 @@ const ExpertCache = struct {
     // pins its slot until unpin(). `counts[eid]` is how many tokens of the chunk picked it (heat only).
     // Reads go out in batches that fit miss_jobs, so one call can load the whole layer union.
     fn demandChunk(ec: *ExpertCache, r: *reader_mod.Reader, layer: usize, eids: []const u32, counts: []const u16, pin_list: []i32) !usize {
+        ec.trace(layer, eids);
         ec.ageHeat(layer);
         ec.stage_count = 0;
         var n_pin: usize = 0;
@@ -1539,12 +1666,16 @@ const ExpertCache = struct {
         var in_batch: usize = 0;
         for (eids) |eid| {
             const key: usize = layer * 256 + eid;
-            if (ec.evict_lfu) ec.heat[key] +|= @as(u32, counts[eid]) << 16;
+            // One load services all tokens in a chunk. Estimate demand
+            // per chunk instead of letting long prompts dominate eviction.
+            const credit: u32 = if (ec.lab_unique) 1 else counts[eid];
+            ec.heat[key] +|= credit << 16;
             if (ec.key_to_slot[key] >= 0) continue;
             const pslot = ec.evictVictim(&.{});
             const psu: usize = @intCast(pslot);
             if (ec.pinned[psu]) return error.ExpertCacheTooSmall;
             if (ec.slot_key[psu] >= 0) {
+                if (ec.decode_stats) |stats| stats.retire(@intCast(ec.slot_key[psu]), false);
                 ec.key_to_slot[@intCast(ec.slot_key[psu])] = -1;
             }
             ec.slot_key[psu] = @intCast(key);
@@ -1570,7 +1701,7 @@ const ExpertCache = struct {
         for (pin_list) |s| ec.pinned[@intCast(s)] = false;
     }
 
-    fn prefetchNextM2(ec: *ExpertCache, r: *reader_mod.Reader, next_layer: usize, pf0: []const u32, pf1: []const u32, max_pf: usize) void {
+    fn prefetchNextM2(ec: *ExpertCache, r: *reader_mod.Reader, next_layer: usize, pf0: []const u32, pf1: []const u32, max_pf: usize, ranking: ?*const @import("lab17.zig").Rank) void {
         if (max_pf == 0) return;
         var pf_prot: [32]i32 = @splat(-1);
         var pcnt: usize = ec.last_protected_m2_cnt;
@@ -1592,7 +1723,12 @@ const ExpertCache = struct {
                 }
             }
         }
-        const mlen = @max(pf0.len, pf1.len);
+        const cap = @import("labdecode.zig").budget(ec.gate, nc, max_pf);
+        if (ec.decode_stats) |stats| {
+            stats.layers += 1;
+            if (cap < max_pf) stats.limited += 1;
+        }
+        const mlen = if (ec.lab_agree or ec.gate == 1) 0 else @max(pf0.len, pf1.len);
         for (0..mlen) |i| {
             if (i < pf0.len and nc < 16) {
                 var dup = false;
@@ -1617,32 +1753,46 @@ const ExpertCache = struct {
         }
         var n_jobs: usize = 0;
         var n_pf: usize = 0;
+        if (ranking) |ranks| {
+            if (ranks.order(cands[0..nc])) ec.decode_stats.?.reordered += 1;
+        }
         for (cands[0..nc]) |eid| {
-            if (n_pf >= max_pf or eid >= 256) break;
+            if (n_pf >= cap or eid >= 256) break;
             const key: usize = next_layer * 256 + eid;
             if (ec.key_to_slot[key] >= 0) continue;
+            if (ec.gate >= 3 and !ec.decode_stats.?.admit(key)) continue;
             const pslot = ec.evictVictim(pf_prot[0..pcnt]);
             const psu: usize = @intCast(pslot);
             if (ec.slot_key[psu] >= 0) {
+                if (ec.decode_stats) |stats| stats.retire(@intCast(ec.slot_key[psu]), false);
                 ec.key_to_slot[@intCast(ec.slot_key[psu])] = -1;
             }
             ec.slot_key[psu] = @intCast(key);
             ec.key_to_slot[key] = pslot;
             ec.touchLru(pslot);
-            if (ec.evict_lfu) ec.heat[key] +|= (1 << 14);
+            ec.heat[key] +|= (1 << 14);
             if (pcnt < 32) {
                 pf_prot[pcnt] = pslot;
                 pcnt += 1;
             }
             ec.enqueueExpert(next_layer, eid, psu, false, &n_jobs);
+            if (ec.lab_record) ec.lab_trace.?.predict(key);
+            if (ec.decode_stats) |stats| stats.issue(key);
             n_pf += 1;
             ec.loads += 1;
         }
         ec.runJobs(r, n_jobs) catch {};
     }
 
+    fn byOffset(_: void, a: MissProj, b: MissProj) bool {
+        return if (a.layer == b.layer) a.eid < b.eid else a.layer < b.layer;
+    }
+
     fn runJobs(ec: *ExpertCache, r: *reader_mod.Reader, n_jobs: usize) !void {
         if (n_jobs == 0) return;
+        // Placement and eviction are already finished. Only reorder the pending reads.
+        if (ec.io_mode & 2 != 0 and n_jobs > 1 and ec.q2_pack_buf_fd >= 0)
+            std.mem.sort(MissProj, ec.miss_jobs[0..n_jobs], {}, byOffset);
         ec.io_err.store(0, .release);
         if (ec.n_bg == 0 or n_jobs == 1) {
             for (0..n_jobs) |i| ec.loadOneProj(r, ec.miss_jobs[i], 0);
@@ -1759,6 +1909,8 @@ const LayerSets = struct {
     hmx_q: ?*anyopaque = null,
     hmx_k: ?*anyopaque = null,
     hmx_v: ?*anyopaque = null,
+    lab_k: ?VkBuf = null,
+    lab_v: ?VkBuf = null,
     b_kc_id: i32 = -1,
     b_vc_id: i32 = -1,
     b_qn_id: i32 = -1,
@@ -1802,6 +1954,8 @@ const LayerSets = struct {
 };
 
 const MtpSets = struct {
+    kc: VkBuf,
+    vc: VkBuf,
     b_emb: VkBuf,
     b_saved_h: VkBuf,
     s_pre_norm0: i32,
@@ -2100,6 +2254,39 @@ fn pickSafeCacheMb(_: std.Io, _: std.mem.Allocator, q4_mode: bool, hmx_prefill: 
 }
 
 pub const VkQwen4Engine = struct {
+    shared_chat: @import("chat_pool.zig").Pool = .{},
+    temp_checkpoint: usize = 0,
+    interrupting: bool = false,
+    lab_question: @import("labstate.zig").State = .{},
+    lab_prefix: @import("labstate.zig").State = .{},
+    lab_tokenizer: ?@import("tokenizer").Tokenizer = null,
+    decision_only: bool = false,
+    lab_gpu: bool = false,
+    lab_variant: u8 = 0,
+    lab_probe: bool = false,
+
+    // Hidden lab only. These handles borrow the existing Vulkan buffers.
+    census: ?*@import("lab17.zig").Census = null,
+    skip_equal: bool = false,
+    lab_hidden: u8 = 0,
+    lab_capture: ?*@import("labhidden.zig").Capture = null,
+    lab_gdn_in: VkBuf,
+    lab_gdn_out: VkBuf,
+    lab_branch: VkBuf,
+    lab_mixed: VkBuf,
+    lab_weights: VkBuf,
+    beta_arm: u8 = 0,
+    beta_stats: ?*@import("lab18.zig").Stats = null,
+    lab_router: VkBuf,
+    lab_direct: bool = false,
+    lab_replay: bool = false,
+    lab_pad: usize = 0,
+    lab_saved: usize = 0,
+    lab_overlap: usize = 0,
+    lab_async_loads: u64 = 0,
+    lab_short: bool = false,
+    lab_hmx: u32 = 0,
+    lab_fallback: u32 = 0,
     a: std.mem.Allocator,
     model_dir: []u8,
     vk: *anyopaque,
@@ -2333,7 +2520,7 @@ pub const VkQwen4Engine = struct {
             if (std.c.getenv("TF_VK_MTP")) |ep| {
                 if (std.mem.span(ep).len > 0 and std.mem.span(ep)[0] == '0') break :blk false;
             }
-            const sc_path = std.fmt.allocPrintSentinel(a, "{s}/mtp_experts_nvfp4.safetensors", .{dir}, 0) catch break :blk false;
+            const sc_path = reader_mod.resolveModelFile(a, r.checkpoint.io, dir, "mtp_experts_nvfp4.safetensors") catch break :blk false;
             defer a.free(sc_path);
             const fd = std.c.open(sc_path.ptr, .{ .ACCMODE = .RDONLY });
             if (fd >= 0) {
@@ -2507,6 +2694,8 @@ pub const VkQwen4Engine = struct {
                 const kn = try loadF32Vec(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.k_norm.weight", .{L}), HD, centered, load_scratch);
                 const b_kc = try VkBuf.alloc(vk, MAX_CTX * NKV * HD * 2);
                 const b_vc = try VkBuf.alloc(vk, MAX_CTX * NKV * HD * 2);
+                ls.lab_k = b_kc;
+                ls.lab_v = b_vc;
                 ls.b_kc_id = b_kc.id;
                 ls.b_vc_id = b_vc.id;
                 ls.b_qn_id = qn.id;
@@ -2692,6 +2881,7 @@ pub const VkQwen4Engine = struct {
                 fc_hid_sets[s_idx] = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_Q8_GEMV_SN, &[_]i32{ b_mtp_hnorm.id, fc_hid.w.id, fc_hid.s.id, fc_hid.b.id, b_mtp_h.id }, &o_fh, &r_fh, 5);
             }
             mtp_sets = .{
+                .kc = b_mtp_kc, .vc = b_mtp_vc,
                 .b_emb = b_mtp_emb,
                 .b_saved_h = b_mtp_saved_h,
                 .s_pre_norm0 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MTP_PRE_NORM, &[_]i32{ b_mtp_emb.id, b_h.id, ne_w.id, nh_w.id, b_mtp_enorm.id, b_mtp_hnorm.id }, 6),
@@ -2967,6 +3157,12 @@ pub const VkQwen4Engine = struct {
             .ck = ck,
             .b_h = b_h,
             .b_picks = b_picks,
+            .lab_gdn_in = b_gdn_in,
+            .lab_gdn_out = b_gdn_out,
+            .lab_branch = b_branch,
+            .lab_mixed = b_mixed,
+            .lab_weights = b_wts,
+            .lab_router = b_rlog,
             .b_ple_emb = b_ple_emb,
             .b_ple_tail = b_ple_tail,
             .b_logits = b_logits,
@@ -3039,6 +3235,12 @@ pub const VkQwen4Engine = struct {
     }
 
     pub fn deinit(eng: *VkQwen4Engine) void {
+        eng.shared_chat.clear();
+        eng.lab_prefix.free();
+        eng.lab_question.free();
+        if(eng.ec.lab_trace)|t| eng.a.destroy(t);
+        if (eng.lab_capture) |cap| eng.a.destroy(cap);
+        if(eng.lab_tokenizer)|*t| t.deinit();
         if (eng.hmx_prefill) {
             for (eng.layers) |ls| {
                 c.tf_hmx_free_weight(ls.hmx_qkv);
@@ -3191,7 +3393,7 @@ pub const VkQwen4Engine = struct {
         c.tf_vk_l0_barrier(eng.vk);
         const pc_cb: PcCombM2 = .{ .hidden = eng.D, .topk = eng.TK, .wt_stride = PICKS_STRIDE_B / 4 };
         c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_MOE_COMBINE_M2, eng.s_combine_m2, &pc_cb, @sizeOf(PcCombM2), eng.D / 128, 2, 1);
-        const pc_wb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
+        const pc_wb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = if (eng.skip_equal) 3 else 1, .inj_stride = INJ_STRIDE_B / 2 };
         c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_WRITEBACK_M2, eng.s_wb_m2, &pc_wb, @sizeOf(PcWbM2), eng.D / 128, eng.S, 2);
     }
 
@@ -3256,6 +3458,8 @@ pub const VkQwen4Engine = struct {
 
         for (0..eng.mc.layers) |L| {
             const ls = eng.layers[L];
+            if (eng.lab_probe and want_logits and (eng.pos == 89 or eng.pos == 91))
+                eng.probePair(L, 0, 1, eng.b_h, eng.lab_mixed, eng.lab_router, eng.b_picks);
             try eng.ec.demand8(&eng.r, L, eng.b_picks.asU32()[0..eng.TK]);
 
             var spec_ids: [12]u32 = undefined;
@@ -3326,7 +3530,15 @@ pub const VkQwen4Engine = struct {
         return am_out[0];
     }
 
-    fn recordFrontM2(eng: *VkQwen4Engine, ls: LayerSets) void {
+    // Decode only. The prefill scratch is idle. Save the post-PLE input,
+    // post-attention state and post-MoE state in three different pair slots.
+    fn saveStreamPair(eng: *VkQwen4Engine, slot: usize) void {
+        const ck = &eng.ck.?;
+        eng.copyBytes(ck.s_h_out, 0, slot*ck.h_bytes, ck.h_bytes);
+        c.tf_vk_l0_barrier(eng.vk);
+    }
+
+    fn recordFrontM2(eng: *VkQwen4Engine, ls: LayerSets, layer_idx: usize, capture: bool) void {
         const vk = eng.vk;
         if (ls.has_ple) {
             const pc_pk: PcQ8M2 = .{ .n = eng.W, .k = @intCast(eng.mc.ple_dim), .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.W + eng.D };
@@ -3341,6 +3553,7 @@ pub const VkQwen4Engine = struct {
             const pc_pc: PcPleConvM2 = .{ .wide = eng.W, .taps = @intCast(eng.mc.ple_conv), .dil = @intCast(eng.mc.ngram), .cur_bank = eng.cur_bank };
             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_PLE_CONV_M2, ls.s_ple_conv, &pc_pc, @sizeOf(PcPleConvM2), (eng.W + 255) / 256, 1, 1);
         }
+        if (eng.census != null) eng.saveStreamPair(0);
         const pc_an: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 0, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_WB_NORM_M2, ls.s_attn_norm, &pc_an, @sizeOf(PcWbNormM2), eng.S, 2, 1);
         const pc_ad: PcQ8M2 = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR };
@@ -3396,7 +3609,15 @@ pub const VkQwen4Engine = struct {
             c.tf_vk_l0_dispatch(vk, eng.p_gemv_m2, ls.s_wout, &pc_wo, @sizeOf(PcQ8M2), (eng.D + 15) / 16, 1, 1);
         }
 
-        const pc_mn: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 1, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
+        // Only the single-pair path reuses its attention gates and mixed
+        // buffer for the MLP. Copy them to otherwise idle chunk scratch.
+        if (capture) {
+            const ck = &eng.ck.?;
+            eng.copyBytes(ck.s_hmx_inj_out, 0, 0, ck.sz_inj);
+            eng.copyBytes(ck.s_hmx_mixed_out, 0, 0, ck.sz_mixed);
+            c.tf_vk_l0_barrier(vk);
+        }
+        const pc_mn: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = if (eng.beta_arm == 14) 1 | (@import("lab18.zig").mask(layer_idx) << 1) else 1, .round_hf = if (eng.skip_equal) 3 else 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_WB_NORM_M2, ls.s_mlp_wbnorm, &pc_mn, @sizeOf(PcWbNormM2), eng.S, 2, 1);
         const pc_md: PcQ8M2 = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR };
         c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn_m2, ls.s_mlp_down, &pc_md, @sizeOf(PcQ8M2), (eng.LR + 3) / 4, 1, 1);
@@ -3425,6 +3646,106 @@ pub const VkQwen4Engine = struct {
         if (pf_this) {
             c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_pf_topk, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
             c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_pf_topk_t1, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
+        }
+    }
+
+    // Read only after the existing phase-A fence. Log per-lane summaries for
+    // the synthetic fixture, never the activation vectors or the input text.
+    extern fn tf_lab_drop_upper(ctx: *anyopaque, lo: i32, hi: i32) i64;
+
+    pub fn shrinkExperts(eng: *VkQwen4Engine) i64 {
+        const ec = &eng.ec;
+        if (ec.slots == ec.half_slots) return 0;
+        if (eng.want_cache_mb != 2048 or ec.exp_bits != 2 or ec.slots != 2184 or
+            ec.half_slots != 1092 or ec.b_w1.len != 819 * 1024 * 1024 or
+            ec.lab_record or eng.decision_only or ec.lab_count != 0 or
+            ec.done_cnt.load(.acquire) != ec.n_jobs.load(.acquire) or
+            std.mem.indexOfScalar(bool, ec.pinned, true) != null) return -2;
+        const freed = tf_lab_drop_upper(eng.vk, ec.b_w0.id, ec.b_w1.id);
+        if (freed <= 0) return freed;
+        @import("labshrink.zig").retainLow(ec);
+        ec.stage_count = 0;
+        ec.last_protected_m2_cnt = 0;
+        ec.lab_n = 0;
+        ec.b_w1 = .{ .id = -1, .len = 0, .ptr = ec.b_w0.ptr };
+        return freed;
+    }
+
+    fn probeInput(eng: *VkQwen4Engine, data: []const u8, lanes: usize) void {
+        for (0..lanes) |lane| {
+            const off = lane*eng.W*2;
+            if (eng.lab_hidden != 0) {
+                const dest = &eng.lab_capture.?.before[lane];
+                @memcpy(std.mem.asBytes(dest),data[off..][0..eng.W*2]);
+            }
+            std.debug.print("LAB_INPUT lane={d} emb={x}\n", .{lane,std.hash.Wyhash.hash(0,data[off..][0..eng.W*2])});
+        }
+    }
+
+    // At this fence, GDN input, output, and attention branch are still
+    // live. HMX keeps its gates separate, Vulkan pairs use saved scratch.
+    fn hiddenLane(eng: *VkQwen4Engine, idx: usize, lane: usize, h: []const u8) void {
+        const ck = &eng.ck.?;
+        const batch = eng.lab_variant == 1 and !eng.lab_gpu and eng.lab_hidden != 3;
+        const n = if (batch) 2 * idx + lane else lane;
+        const xin = if (batch) ck.b_hmx_gdn_in else eng.lab_gdn_in;
+        const xout = if (batch) ck.b_hmx_attn_out else eng.lab_gdn_out;
+        const br = if (batch) ck.b_hmx_branch else eng.lab_branch;
+        const gate = ck.b_hmx_inj.asU16()[n*(INJ_STRIDE_B/2)..][0..4];
+        const mix = ck.b_hmx_mixed.asU16()[n*eng.D..][0..eng.D];
+        const z = xin.asU16()[n*eng.PW_STRIDE..];
+        const a = xout.asU16()[n*eng.VW..][0..eng.VW];
+        const b = br.asU16()[n*eng.D..][0..eng.D];
+        const fp = std.hash.Wyhash.hash;
+        const pre = &eng.lab_capture.?.before[lane];
+        const replicated = std.mem.eql(u16,pre[0..6144],pre[2048..8192]);
+        std.debug.print("LAB_FRONT lane={d} mode={d} hmx={d} row={d} replicated={d} input={x} mix={x} qkv={x} z={x} ba={x} recur={x} branch={x}\n", .{
+            lane,eng.lab_hidden,@intFromBool(batch),n,@intFromBool(replicated),fp(0,std.mem.sliceAsBytes(pre[0..2048])),
+            fp(0,std.mem.sliceAsBytes(mix)),fp(0,std.mem.sliceAsBytes(z[0..eng.CH])),
+            fp(0,std.mem.sliceAsBytes(z[eng.CH..][0..eng.VW])),fp(0,std.mem.sliceAsBytes(z[eng.CH+eng.VW..][0..2*eng.VH])),
+            fp(0,std.mem.sliceAsBytes(a)),fp(0,std.mem.sliceAsBytes(b)),
+        });
+        eng.lab_capture.?.inspect(eng.lab_hidden,lane,std.mem.bytesAsSlice(u16,@as([]align(2) const u8,@alignCast(h))),b,gate);
+    }
+
+    fn probePair(eng: *VkQwen4Engine, layer: usize, idx: usize, lanes: usize, h: VkBuf, mix: VkBuf, router: VkBuf, picks: VkBuf) void {
+        if (eng.NE != 256 or eng.TK != 8) return;
+        for (0..lanes) |lane| {
+            const n = 2 * idx + lane;
+            const scores = router.asF32()[n * (RLOG_STRIDE_B / 4) ..][0..256];
+            const chosen = picks.asU32()[n * (PICKS_STRIDE_B / 4) ..][0..8];
+            var inside: f32 = std.math.inf(f32);
+            var outside: f32 = -std.math.inf(f32);
+            for (scores,0..) |value,id| {
+                if (std.mem.indexOfScalar(u32,chosen,@intCast(id)) != null) {
+                    inside = @min(inside,value);
+                } else outside = @max(outside,value);
+            }
+            var sorted: [8]u32 = chosen[0..8].*;
+            std.mem.sort(u32, &sorted, {}, std.sort.asc(u32));
+            const fp = std.hash.Wyhash.hash;
+            if (layer == 0) {
+                const hex = std.fmt.bytesToHex(std.mem.sliceAsBytes(scores)[0..1024].*, .lower);
+                std.debug.print("LAB_ROUTER lane={d} scores={s}\n", .{lane,&hex});
+            }
+            const hs = h.ptr[n*eng.W*2..][0..eng.W*2];
+            const ms = mix.ptr[n*eng.D*2..][0..eng.D*2];
+            if (layer == 0) {
+                if (eng.lab_hidden != 0) eng.hiddenLane(idx,lane,hs);
+                // Narrow the first divergence to 64-element blocks without dumping activations.
+                for ([_][]const u8{hs,ms},0..) |buf,stage| {
+                    var text: [3072]u8 = undefined;
+                    var used: usize = 0;
+                    var off: usize = 0;
+                    while (off < buf.len) : (off += 128) {
+                        const part = buf[off..@min(off+128,buf.len)];
+                        const str = std.fmt.bufPrint(text[used..], "{x},", .{fp(0,part)}) catch break;
+                        used += str.len;
+                    }
+                    std.debug.print("LAB_BLOCK lane={d} stage={d} bytes={d} parts={s}\n", .{lane,stage,buf.len,text[0..used]});
+                }
+            }
+            std.debug.print("LAB_LAYER layer={d} lane={d} hidden={x} mixed={x} logits={x} picks={x} members={x} gap={d:.8} e97={d:.8} floor={d:.8}\n", .{layer,lane,fp(0,hs),fp(0,ms),fp(0,std.mem.sliceAsBytes(scores)),fp(0,std.mem.sliceAsBytes(chosen)),fp(0,std.mem.sliceAsBytes(&sorted)),inside-outside,scores[97],inside});
         }
     }
 
@@ -3457,7 +3778,10 @@ pub const VkQwen4Engine = struct {
         }
 
         if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
-        eng.recordFrontM2(eng.layers[0]);
+        if (eng.lab_probe and want_logits and (eng.pos == 89 or eng.pos == 91 or eng.pos == 94))
+            eng.probeInput(eng.b_h.ptr[0..4*eng.W], if (eng.pos == 94) 2 else 1);
+        eng.recordFrontM2(eng.layers[0], 0, eng.lab_hidden != 0 and want_logits and
+            (eng.pos == 89 or eng.pos == 91 or eng.pos == 94));
         if (c.tf_vk_l0_submit_wait(eng.vk) != 0) return error.VkSubmitFailed;
 
         const picks_u32 = eng.b_picks.asU32();
@@ -3469,32 +3793,51 @@ pub const VkQwen4Engine = struct {
         for (0..eng.mc.layers) |L| {
             const ls = eng.layers[L];
             const do_pf_l = (eng.pf_max > 0 and L + 1 < eng.mc.layers);
+            // Read scores before the next submit can overwrite them.
+            var rank: @import("lab17.zig").Rank = undefined;
+            if (do_pf_l and eng.ec.gate == 4) {
+                rank = .{};
+                const logs = eng.b_pf_logs.asF32();
+                rank.add(pf_picks_u32[0..eng.TK],logs[0..eng.NE]);
+                rank.add(pf_picks1_u32[0..eng.TK],logs[RLOG_STRIDE_B/4..][0..eng.NE]);
+            }
             if (do_pf_l) {
                 @memcpy(&saved_pf0, pf_picks_u32[0..eng.TK]);
                 @memcpy(&saved_pf1, pf_picks1_u32[0..eng.TK]);
             }
-            const n_uniq = try eng.ec.demandUnionM2(&eng.r, L, picks_u32[0..eng.TK], picks1_u32[0..eng.TK]);
+            if (eng.lab_probe and want_logits) {
+                // MTP implements a single step as stepPair(tok, tok, false, true).
+                // Only the first lane contributes to an odd-length decision.
+                const lanes: usize = switch (eng.pos) {
+                    89, 91 => 1,
+                    94 => 2,
+                    else => 0,
+                };
+                if (lanes != 0) eng.probePair(L, 0, lanes, eng.b_h, eng.lab_mixed, eng.lab_router, eng.b_picks);
+            }
+            if (eng.census) |profile| {
+                profile.sample(L,0,eng.ck.?.b_h.asU16(),eng.b_h.asU16(),2);
+            }
+            var keep = [_]usize{eng.TK, eng.TK};
+            if (eng.beta_stats) |stats| {
+                for (0..2) |lane| {
+                    const off = lane * (PICKS_STRIDE_B / 4);
+                    keep[lane] = stats.select(eng.beta_arm, picks_u32[off..][0..8],
+                        eng.lab_weights.asF32()[off..][0..9], eng.lab_router.asF32()[lane * (RLOG_STRIDE_B / 4)..][0..256],
+                        eng.ec.key_to_slot[L * 256 ..][0..256]);
+                }
+            }
+            const n_uniq = try eng.ec.demandUnionM2(&eng.r, L, picks_u32[0..keep[0]], picks1_u32[0..keep[1]]);
 
             if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
+            if (eng.census != null) eng.saveStreamPair(1);
             eng.recordMoeM2(ls, n_uniq);
+            if (eng.census != null) eng.saveStreamPair(2);
 
             if (L + 1 < eng.mc.layers) {
-                eng.recordFrontM2(eng.layers[L + 1]);
+                eng.recordFrontM2(eng.layers[L + 1], L + 1, false);
             } else if (want_logits) {
-                const pc_fn: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 0, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
-                c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_HC_WB_NORM_M2, eng.s_final_norm, &pc_fn, @sizeOf(PcWbNormM2), eng.S, 2, 1);
-                const pc_fd: PcQ8M2 = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR };
-                c.tf_vk_l0_dispatch(eng.vk, eng.p_gemv_m2, eng.s_final_down, &pc_fd, @sizeOf(PcQ8M2), (eng.LR + 15) / 16, 1, 1);
-                const pc_fu: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
-                if (eng.q4_mode) {
-                    c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_HC_UP_MIX_Q4_M2, eng.s_final_up, &pc_fu, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
-                } else {
-                    c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_HC_UP_MIX, eng.s_final_up, &pc_fu, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
-                    c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_HC_UP_MIX, eng.s_final_up_t1, &pc_fu, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
-                    c.tf_vk_l0_barrier(eng.vk);
-                }
-                const pc_lm: PcQ8M2 = .{ .n = eng.VOCAB, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.VOCAB };
-                c.tf_vk_l0_dispatch(eng.vk, eng.p_lm_m2, eng.s_lm_head, &pc_lm, @sizeOf(PcQ8M2), (eng.VOCAB + 15) / 16, 1, 1);
+                eng.recordPairHead();
                 const pc_am: PcArgmax = .{ .vocab = eng.VOCAB };
                 c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1, &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
                 c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1_t1, &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
@@ -3504,10 +3847,17 @@ pub const VkQwen4Engine = struct {
             }
             if (do_pf_l) {
                 if (c.tf_vk_l0_submit_async(eng.vk) != 0) return error.VkSubmitFailed;
-                eng.ec.prefetchNextM2(&eng.r, L + 1, saved_pf0[0..eng.TK], saved_pf1[0..eng.TK], eng.pf_max);
+                const pf_start = if (eng.ec.lab_record) nowNs() else 0;
+                eng.ec.prefetchNextM2(&eng.r, L + 1, saved_pf0[0..eng.TK], saved_pf1[0..eng.TK], eng.pf_max, if (eng.ec.gate == 4) &rank else null);
+                if (eng.ec.lab_record) eng.ec.lab_trace.?.pf_ns += nowNs()-pf_start;
                 if (c.tf_vk_l0_wait(eng.vk) != 0) return error.VkSubmitFailed;
             } else {
                 if (c.tf_vk_l0_submit_wait(eng.vk) != 0) return error.VkSubmitFailed;
+            }
+            if (eng.census) |profile| {
+                const scratch = eng.ck.?.b_h.asU16();
+                const stride = eng.ck.?.h_bytes / 2;
+                profile.sample(L,1,scratch[stride..],scratch[2*stride..],2);
             }
         }
 
@@ -3546,6 +3896,33 @@ pub const VkQwen4Engine = struct {
     fn copyBytes(eng: *VkQwen4Engine, set: i32, src_off: usize, dst_off: usize, bytes: usize) void {
         const pc: PcCopy = .{ .src_off = @intCast(src_off / 4), .dst_off = @intCast(dst_off / 4), .n = @intCast(bytes / 4) };
         c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_COPY_U32, set, &pc, @sizeOf(PcCopy), (pc.n + 255) / 256, 1, 1);
+    }
+
+    fn recordPairHead(eng: *VkQwen4Engine) void {
+        const pc_fn: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 0, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
+        c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_HC_WB_NORM_M2, eng.s_final_norm, &pc_fn, @sizeOf(PcWbNormM2), eng.S, 2, 1);
+        const pc_fd: PcQ8M2 = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR };
+        c.tf_vk_l0_dispatch(eng.vk, eng.p_gemv_m2, eng.s_final_down, &pc_fd, @sizeOf(PcQ8M2), (eng.LR + 15) / 16, 1, 1);
+        const pc_fu: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
+        if (eng.q4_mode) {
+            c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_HC_UP_MIX_Q4_M2, eng.s_final_up, &pc_fu, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
+        } else {
+            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_HC_UP_MIX, eng.s_final_up, &pc_fu, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
+            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_HC_UP_MIX, eng.s_final_up_t1, &pc_fu, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
+            c.tf_vk_l0_barrier(eng.vk);
+        }
+        const pc_lm: PcQ8M2 = .{ .n = eng.VOCAB, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.VOCAB };
+        c.tf_vk_l0_dispatch(eng.vk, eng.p_lm_m2, eng.s_lm_head, &pc_lm, @sizeOf(PcQ8M2), (eng.VOCAB + 15) / 16, 1, 1);
+    }
+
+    pub fn projectLastPair(eng: *VkQwen4Engine, units: usize) !void {
+        const ck = &(eng.ck orelse return error.PrefillChunkOff);
+        if (!eng.decision_only or ck.unit_tok != 2 or units == 0 or units * 2 > ck.max_tok) return error.BadPrefillChunk;
+        if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
+        eng.copyBytes(ck.s_h_in, (units - 1) * ck.h_bytes, 0, ck.h_bytes);
+        c.tf_vk_l0_barrier(eng.vk);
+        eng.recordPairHead();
+        if (c.tf_vk_l0_submit_wait(eng.vk) != 0) return error.VkSubmitFailed;
     }
 
     pub fn prefillChunkTokens(eng: *VkQwen4Engine) u32 {
@@ -3642,7 +4019,7 @@ pub const VkQwen4Engine = struct {
         }
 
         if (can_fast_pread) {
-            const has_mtp_stage = (ut == 2 and eng.mtp != null and ck.s_mtp_emb_in >= 0);
+            const has_mtp_stage = (!eng.decision_only and ut == 2 and eng.mtp != null and ck.s_mtp_emb_in >= 0);
 
             // 1. Embeddings: sort unique token IDs? Even simpler, read each tok once and reuse for mtp_emb[ti - 1].
             const EmbReq = struct { tok: u32, ti: u16, is_mtp_tail: bool };
@@ -3849,7 +4226,7 @@ pub const VkQwen4Engine = struct {
                     var emb: [4096]u8 = undefined;
                     const raw = try tensor_bytes.slice(&eng.r, "model.language_model.embed_tokens.weight", @as(usize, tok) * D2, D2, emb[0..D2]);
                     for (0..eng.S) |s_idx| @memcpy(dst[s_idx * D2 ..][0..D2], raw);
-                    if (ut == 2 and eng.mtp != null and ck.s_mtp_emb_in >= 0) {
+                    if (!eng.decision_only and ut == 2 and eng.mtp != null and ck.s_mtp_emb_in >= 0) {
                         const next_t = if (ti + 1 < toks.len) toks[ti + 1] else mtp_next;
                         const mdst = ck.b_mtp_emb_ck.ptr[ti * D2 ..][0..D2];
                         const mraw = try tensor_bytes.slice(&eng.r, "model.language_model.embed_tokens.weight", @as(usize, next_t) * D2, D2, mdst);
@@ -3870,6 +4247,11 @@ pub const VkQwen4Engine = struct {
         }
         const t_ple_ns: u64 = if (do_prof) nowNs() - t_ple0 else 0;
 
+        if (eng.lab_probe and eng.lab_variant & 1 != 0 and ut == 2 and
+            ((pos0 == 58 and toks.len == 38) or (pos0 == 75 and (toks.len == 16 or toks.len == 18))))
+            eng.probeInput(ck.b_h.ptr[(n_units-1)*ck.h_bytes..][0..4*eng.W], if (pos0 == 75) 1 else 2);
+        const hidden_suffix = eng.lab_hidden != 0 and eng.lab_variant == 1 and ut == 2 and
+            ((pos0 == 58 and toks.len == 38) or (pos0 == 75 and (toks.len == 16 or toks.len == 18)));
         const saved_pf = eng.pf_max;
         eng.pf_max = 0; // no next-layer prefetch inside a chunk (it only warms the cache)
         defer eng.pf_max = saved_pf;
@@ -3888,9 +4270,26 @@ pub const VkQwen4Engine = struct {
         var t_c_ns: u64 = 0;
         var t_c_routed_ns: u64 = 0;
 
-        var use_hmx_chunk: bool = eng.hmx_prefill and ck.hmx_on and ut == 2 and n_units >= 8;
+        var use_hmx_chunk: bool = !eng.lab_gpu and eng.hmx_prefill and ck.hmx_on and ut == 2 and (n_units >= 8 or (eng.decision_only and eng.lab_short and n_units >= 3));
         var L: usize = 0;
+        if (hidden_suffix and !eng.lab_gpu and (!use_hmx_chunk or !ck.hc_mb_on))
+            return error.UnsupportedHiddenBatch;
+        const hidden_mask = if (hidden_suffix) @import("labhidden.zig").mask(eng.lab_hidden) else null;
         layer_loop: while (L < eng.mc.layers) {
+            // Prior layer joins its workers, waits for Vulkan and releases pins.
+            // A partial layer stack is discarded, never admitted to the pool.
+            const handoff = @import("handoff.zig");
+            if (!eng.interrupting and !eng.decision_only) handoff.layer.store(@intCast(L + 1),.release);
+            const cancel = if (eng.interrupting) &handoff.child else &handoff.parent;
+            if (cancel.load(.acquire)) {
+                if (do_prof) std.debug.print("LAB_ABORT after_layers={d} tokens={d}\n", .{L,toks.len});
+                return error.Cancelled;
+            }
+            // Isolate the effect of running the entire first suffix layer
+            // on Vulkan. Resume the original HMX schedule from layer one.
+            const gpu_zero = hidden_suffix and eng.lab_hidden == 3 and L == 0;
+            if (gpu_zero) use_hmx_chunk = false;
+            defer if (gpu_zero) { use_hmx_chunk = true; };
             const ls = eng.layers[L];
             const tp0: u64 = if (do_prof) nowNs() else 0;
 
@@ -4017,7 +4416,7 @@ pub const VkQwen4Engine = struct {
                             }
                             if (L == 0 and r0 == 0 and !ls.has_ple) {
                                 std.debug.print("VK_HMX_FALLBACK_GPU chunk_toks={d} rc={d} (running prompt on GPU)\n", .{ n_tok, hmx_rc });
-                                use_hmx_chunk = false;
+                                eng.lab_fallback +%= 1; use_hmx_chunk = false;
                                 eng.pos = pos0;
                                 eng.cur_bank = bank0;
                                 continue :layer_loop;
@@ -4071,7 +4470,7 @@ pub const VkQwen4Engine = struct {
                 if (hmx_rc2 != 0) {
                     if (L == 0 and !ls.has_ple) {
                         std.debug.print("VK_HMX_FALLBACK_GPU chunk_toks={d} rc={d} (running prompt on GPU)\n", .{ n_tok, hmx_rc2 });
-                        use_hmx_chunk = false;
+                        eng.lab_fallback +%= 1; use_hmx_chunk = false;
                         eng.pos = pos0;
                         eng.cur_bank = bank0;
                         continue :layer_loop;
@@ -4079,6 +4478,28 @@ pub const VkQwen4Engine = struct {
                     return error.HmxGemmFailed;
                 }
 
+                // All eight cells run these two shadow dispatches on exactly
+                // the last pair. Substitute only selected fields, leaving
+                // the earlier rows and the A/B projections unchanged.
+                if (hidden_mask != null and L == 0) {
+                    const mask = hidden_mask.?;
+                    const row = n_tok - 2;
+                    const src = ck.b_hmx_mixed.asU16()[row*eng.D..][0..2*eng.D];
+                    @memcpy(eng.lab_mixed.asU16()[0..src.len],src);
+                    if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                    const pc_qkv: PcQ8M2 = .{ .n = eng.CH, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE };
+                    c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_m2, ls.s_qkv, &pc_qkv, @sizeOf(PcQ8M2), (eng.CH + 15) / 16, 1, 1);
+                    const pc_z: PcQ8M2 = .{ .n = eng.VW, .k = eng.D, .out_off = eng.CH, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE };
+                    c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_m2, ls.s_z, &pc_z, @sizeOf(PcQ8M2), (eng.VW + 15) / 16, 1, 1);
+                    c.tf_vk_l0_barrier(vk);
+                    if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                    for (0..2) |lane| {
+                        const dst = ck.b_hmx_gdn_in.asU16()[(row+lane)*eng.PW_STRIDE..];
+                        const alt = eng.lab_gdn_in.asU16()[lane*eng.PW_STRIDE..];
+                        if (mask & 1 != 0) @memcpy(dst[0..eng.CH],alt[0..eng.CH]);
+                        if (mask & 2 != 0) @memcpy(dst[eng.CH..][0..eng.VW],alt[eng.CH..][0..eng.VW]);
+                    }
+                }
                 // A3 (GPU): sequential Conv1D + GDN recurrence or QSA prep + attn -> b_hmx_attn_out
                 const tp2: u64 = if (do_prof) nowNs() else 0;
                 t_a2_ns += tp2 - tp1;
@@ -4241,6 +4662,20 @@ pub const VkQwen4Engine = struct {
                 // A4 (Hexagon v81 HMX Q4->FP16): batched out_proj -> b_hmx_branch[n_tok, D]
                 if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_attn_out.asU16().ptr, out_k, ls.hmx_wout, ck.b_hmx_branch.asU16().ptr, eng.D, 0, n_tok, out_k, eng.D) != 0) return error.HmxGemmFailed;
 
+                // Compare projection backends with exactly the same recurrent
+                // input. Replace only the last pair in this diagnostic arm.
+                if (hidden_mask != null and L == 0) {
+                    const row = n_tok - 2;
+                    const src = ck.b_hmx_attn_out.asU16()[row*eng.VW..][0..2*eng.VW];
+                    @memcpy(eng.lab_gdn_out.asU16()[0..src.len], src);
+                    if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                    const pc: PcQ8M2 = .{ .n = eng.D, .k = eng.VW, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D };
+                    c.tf_vk_l0_dispatch(vk, eng.p_gemv_m2, ls.s_wout, &pc, @sizeOf(PcQ8M2), (eng.D + 15) / 16, 1, 1);
+                    if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                    const dst = ck.b_hmx_branch.asU16()[row*eng.D..][0..2*eng.D];
+                    std.debug.print("LAB_WOUT row={d} mask={d} original={x}\n", .{row,hidden_mask.?,std.hash.Wyhash.hash(0,std.mem.sliceAsBytes(dst))});
+                    if (hidden_mask.? & 4 != 0) @memcpy(dst,eng.lab_branch.asU16()[0..dst.len]);
+                }
                 // A5 (GPU): Attn writeback + MLP HC mix + Router -> snapshot
                 const tp4: u64 = if (do_prof) nowNs() else 0;
                 t_a4_ns += tp4 - tp3;
@@ -4304,7 +4739,7 @@ pub const VkQwen4Engine = struct {
                     eng.pos = @intCast(pos0 + u * ut);
                     if (ut == 2) {
                         eng.cur_bank = bank0 ^ @as(u32, @intCast(u & 1));
-                        eng.recordFrontM2(ls);
+                        eng.recordFrontM2(ls, L, hidden_suffix and L == 0 and u + 1 == n_units);
                     } else {
                         eng.recordFront(ls, false);
                     }
@@ -4323,6 +4758,17 @@ pub const VkQwen4Engine = struct {
             // Phase B: union of the chunk's routed experts for layer L, loaded once and pinned.
             const tpb0: u64 = if (do_prof) nowNs() else 0;
             const fast_a5 = use_hmx_chunk and !ls.has_ple and ck.hc_mb_on;
+            if (eng.lab_probe and eng.lab_variant & 1 != 0 and ut == 2 and
+                ((pos0 == 58 and toks.len == 38) or (pos0 == 75 and (toks.len == 16 or toks.len == 18)))) {
+                // For odd suffixes only lane zero is real. Ignore the padding lane.
+                const lanes: usize = if (pos0 == 75) 1 else 2;
+                if (fast_a5) {
+                    eng.probePair(L, n_units-1, lanes, ck.b_h, ck.b_mlp_mixed_mb, ck.b_rlog_mb, ck.b_picks_mb);
+                } else {
+                    // The fallback records the last pair into the single-pair buffers.
+                    eng.probePair(L, 0, lanes, eng.b_h, eng.lab_mixed, eng.lab_router, eng.b_picks);
+                }
+            }
             var counts: [256]u16 = @splat(0);
             var order: [256]u32 = undefined;
             var n_u: usize = 0;
@@ -4342,7 +4788,27 @@ pub const VkQwen4Engine = struct {
                     }
                 }
             }
-            const use_overlap = ck.moe_mb_on and fast_a5 and ck.s_combine_mb >= 0 and n_u >= 16;
+            if (eng.ec.lab_record) {
+                for(eng.ec.lab_pending[0..eng.ec.lab_n]) |key| {
+                    if(key/256==L and counts[key%256]>0 and eng.ec.key_to_slot[key]>=0) eng.ec.lab_trace.?.chunk_used+=1;
+                }
+                eng.ec.lab_n=0;
+                eng.ec.lab_prior[L]=counts;
+            }
+            const reduce = eng.lab_variant & 2 != 0;
+            const extend = eng.lab_variant & 4 != 0 and ut == 2 and ck.hc_mb_on and ls.s_sh_gua_mb >= 0 and ls.s_sh_down_mb >= 0;
+            const use_overlap = ck.moe_mb_on and (fast_a5 or extend) and ck.s_combine_mb >= 0 and n_u >= 16;
+            // Non-batched router snapshots are complete after the Phase A fence.
+            if (!fast_a5 and use_overlap) {
+                for (0..n_units) |u| {
+                    const sb = u * ck.snap_stride;
+                    @memcpy(ck.b_h.ptr[u * ck.h_bytes ..][0..ck.h_bytes], ck.b_snap.ptr[sb..][0..ck.h_bytes]);
+                    @memcpy(ck.b_mlp_mixed_mb.ptr[u * ck.sz_mixed ..][0..ck.sz_mixed], ck.b_snap.ptr[sb + ck.off_mixed ..][0..ck.sz_mixed]);
+                    @memcpy(ck.b_picks_mb.ptr[u * ck.sz_picks ..][0..ck.sz_picks], ck.b_snap.ptr[sb + ck.off_picks ..][0..ck.sz_picks]);
+                    @memcpy(ck.b_wts_mb.ptr[u * ck.sz_picks ..][0..ck.sz_picks], ck.b_snap.ptr[sb + ck.off_wts ..][0..ck.sz_picks]);
+                    @memcpy(ck.b_mlp_inj_mb.ptr[u * ck.sz_inj ..][0..ck.sz_inj], ck.b_snap.ptr[sb + ck.off_inj ..][0..ck.sz_inj]);
+                }
+            }
             if (fast_a5 and !use_overlap) {
                 for (0..n_units) |u| {
                     const sb = u * ck.snap_stride;
@@ -4356,7 +4822,13 @@ pub const VkQwen4Engine = struct {
             const misses0 = eng.ec.misses;
             const k2s = eng.ec.key_to_slot[L * 256 ..][0..256];
             if (use_overlap) {
-                // Overlapped 4-batch ping-pong Phase B + Phase C (100% bit-exact):
+                if (extend) {
+                    eng.lab_overlap += 1;
+                    // Retain slot and token indices. Schedule resident experts first,
+                    // so later confirmed reads can run during the routed GPU work.
+                    @import("labplan.zig").residentFirst(order[0..n_u], k2s);
+                }
+                // Overlapped multi-batch ping-pong Phase B + Phase C (100% bit-exact):
                 // Step 0: Launch shared MLP async on GPU while CPU+UFS loads Batch 0 experts.
                 // Step b (0..3): Wait previous GPU batch, launch Batch b routed MoE async while loading Batch b+1.
                 // Final batch appends combine_mb + wb_mb and waits.
@@ -4400,6 +4872,10 @@ pub const VkQwen4Engine = struct {
                 };
 
                 const n_batches: usize = blk: {
+                    if (reduce) {
+                        eng.lab_saved += 2;
+                        break :blk 2;
+                    }
                     if (std.c.getenv("TF_VK_OVERLAP_BATCHES")) |v| {
                         const nb = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 4;
                         break :blk @max(@as(usize, 2), @min(@as(usize, 16), nb));
@@ -4410,8 +4886,10 @@ pub const VkQwen4Engine = struct {
                     const b0 = (bi * n_u) / n_batches;
                     const b1 = ((bi + 1) * n_u) / n_batches;
                     const tbl0: u64 = if (do_prof) nowNs() else 0;
+                    const loads_before = eng.ec.loads;
                     const np = try eng.ec.demandChunk(&eng.r, L, order[b0..b1], &counts, ck.pin_list[total_pin..]);
                     if (do_prof) t_b_load_ns += nowNs() - tbl0;
+                    if (extend) eng.lab_async_loads += eng.ec.loads - loads_before;
                     total_pin += np;
 
                     const use_alt = (bi & 1) == 1;
@@ -4476,8 +4954,8 @@ pub const VkQwen4Engine = struct {
                         const pc_wb_mb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
                         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_WRITEBACK_M2, ck.s_wb_mb, &pc_wb_mb, @sizeOf(PcWbM2), eng.D / 128, eng.S, n_tok_c);
                         const tgw1: u64 = if (do_prof) nowNs() else 0;
-                        if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
-                        if (do_prof) t_b_gpu_wait_ns += nowNs() - tgw1;
+                        try eng.ec.finishLayer(vk,&eng.r,L,eng.mc.layers);
+                if (do_prof) t_b_gpu_wait_ns += nowNs() - tgw1;
                     }
                 }
                 ck.flash_loads += eng.ec.misses - misses0;
@@ -4608,7 +5086,10 @@ pub const VkQwen4Engine = struct {
                         .half_slots = eng.ec.half_slots,
                     };
                     c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_DOWN_MB, ck.s_moe_down_mb, &pc_md_mb, @sizeOf(PcMoeDownMb), (eng.D + 3) / 4, n_moe_tiles, 1);
-                    if (do_prof) {
+                    // Dispatch already inserts a shader barrier. Omit only the
+                    // extra host fence used to split the profiler measurement.
+                    if (do_prof and reduce) eng.lab_saved += 1;
+                    if (do_prof and !reduce) {
                         if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
                         t_c_routed_ns += nowNs() - tpc0;
                         if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
@@ -4656,7 +5137,7 @@ pub const VkQwen4Engine = struct {
                         c.tf_vk_l0_barrier(vk);
                     }
                 }
-                if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                try eng.ec.finishLayer(vk,&eng.r,L,eng.mc.layers);
                 if (do_prof) t_c_ns += nowNs() - tpc0;
             }
             L += 1;
@@ -4672,7 +5153,7 @@ pub const VkQwen4Engine = struct {
         }
 
         const t_mtp0: u64 = if (do_prof) nowNs() else 0;
-        if (ut == 2 and eng.mtp != null) {
+        if (!eng.decision_only and ut == 2 and eng.mtp != null) {
             if (ck.s_mtp_emb_in >= 0) {
                 const ms = eng.mtp.?;
                 if (eng.mtp_pos + toks.len > eng.MAX_CTX) return error.ContextOverflow;
@@ -4726,6 +5207,8 @@ pub const VkQwen4Engine = struct {
                 t_mtp_ns / 1_000_000,
             });
         }
+        if(use_hmx_chunk) eng.lab_hmx +%= 1;
+        std.debug.print("LAB_CHUNK hmx={d} tokens={d}\n", .{@intFromBool(use_hmx_chunk),toks.len});
     }
 
     pub fn mtpSaveLastStreams(eng: *VkQwen4Engine, stream_idx: u32) void {

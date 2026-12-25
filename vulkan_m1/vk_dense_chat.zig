@@ -37,11 +37,11 @@ fn envFlag(name: [*:0]const u8) bool {
 }
 
 pub fn maxCtxFromEnv() u32 {
-    if (std.c.getenv("TF_VK_MAX_CTX")) |v| {
-        const parsed = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 2048;
+    if (std.c.getenv("TF_VK_DENSE_MAX_CTX")) |v| {
+        const parsed = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 4096;
         return @max(@as(u32, 256), @min(dense.MAX_CTX_LIMIT, parsed));
     }
-    return 2048;
+    return 4096;
 }
 
 /// The engine for `model`, opened once and kept while the folder and the context size stay the same.

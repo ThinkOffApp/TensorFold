@@ -15,6 +15,10 @@ pub const RenderedPrompt = struct {
 };
 
 pub fn renderMessages(a: std.mem.Allocator, io: std.Io, dir: []const u8, json: []const u8) !RenderedPrompt {
+    return renderMode(a, io, dir, json, false);
+}
+
+pub fn renderMode(a: std.mem.Allocator, io: std.Io, dir: []const u8, json: []const u8, thinking: bool) !RenderedPrompt {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const temp = arena.allocator();
@@ -34,12 +38,17 @@ pub fn renderMessages(a: std.mem.Allocator, io: std.Io, dir: []const u8, json: [
     defer compiled.deinit();
     var context: std.json.ObjectMap = .empty;
     defer context.deinit(temp);
-    try context.put(temp, "enable_thinking", .{ .bool = false });
+    try context.put(temp, "enable_thinking", .{ .bool = thinking });
     // Inkling 2 turns thinking off with reasoning_effort "none". Qwen4's template refuses that value (xhigh, high, low
     // or off only) and every message failed with TemplateFailed, so only Inkling's template gets it.
     if (std.mem.indexOf(u8, text, "Thinking effort level") != null)
         try context.put(temp, "reasoning_effort", .{ .string = "none" });
-    const result = try template.renderMarked(temp, &compiled, messages.value, .null, .{ .object = context }, specials.value, true, null, null);
+    var tools: std.json.Value = .null;
+    if (messages.value.array.items.len > 0) {
+        const first = messages.value.array.items[0];
+        if (first == .object) tools = first.object.get("lab_tools") orelse .null;
+    }
+    const result = try template.renderMarked(temp, &compiled, messages.value, tools, .{ .object = context }, specials.value, true, null, null);
     const own = try a.dupe(u8, result.s);
     errdefer a.free(own);
     return .{ .s = own, .spans = try a.dupe(template.Span, result.spans) };

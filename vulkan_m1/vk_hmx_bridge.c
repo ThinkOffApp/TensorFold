@@ -1,3 +1,12 @@
+#include <stdint.h>
+#include <time.h>
+static uint64_t lab_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec*1000000000ull+ts.tv_nsec;
+}
+static _Thread_local uint64_t elapsed;
+uint64_t lab_rpc_ns(void) { return elapsed; }
 #include "vk_hmx_bridge.h"
 
 #include <stdio.h>
@@ -83,6 +92,7 @@ static int g_ready = 0;
 
 /* Persistent ION scratch buffers for A_fp16 (max 128*4096*2 = 1 MB) and C_fp16 (max 128*8192*2 = 2 MB) */
 static uint16_t *g_a_buf = NULL;
+static uint64_t lab_packed;
 static size_t g_a_cap = 0;
 static uint16_t *g_c_buf = NULL;
 static size_t g_c_cap = 0;
@@ -215,6 +225,7 @@ void tf_hmx_shutdown(void) {
     }
     if (g_a_buf && p_rpcmem_free) { p_rpcmem_free(g_a_buf); g_a_buf = NULL; }
     if (g_c_buf && p_rpcmem_free) { p_rpcmem_free(g_c_buf); g_c_buf = NULL; }
+    lab_packed = 0;
     g_a_cap = g_c_cap = 0;
     g_ready = 0;
 }
@@ -296,6 +307,7 @@ void *tf_hmx_pack_q4_from_vk(
             }
         }
     }
+    lab_packed += total;
     return dst_base;
 }
 
@@ -392,7 +404,9 @@ int tf_hmx_gemm_q4_bf16(
     pra[3].buf.pv = g_c_buf;
     pra[3].buf.nLen = c_len * 2u;
 
+    uint64_t start_ns = lab_now();
     int rc = p_handle_invoke(g_h, REMOTE_SCALARS_MAKEX(0, 1, 3, 1, 0, 0), pra);
+    elapsed += lab_now()-start_ns;
     if (rc != 0) {
         fprintf(stderr, "VK_HMX_INVOKE_ERR rc=0x%x — attempting FastRPC reconnect\n", rc);
         if (tf_hmx_reconnect() == 0) {
@@ -411,4 +425,8 @@ int tf_hmx_gemm_q4_bf16(
     return 0;
 }
 
+#endif
+
+#ifdef __ANDROID__
+uint64_t tf_lab_hmx_bytes(void) { return lab_packed + 2u*(g_a_cap+g_c_cap); }
 #endif

@@ -185,6 +185,7 @@ test "Qwen4 placement: original F32 convolution and norm storage survive exact p
     var backend: Recording = .{};
     var weights = try Placed(Recording).open(a, &backend, &reader, &c, std.math.maxInt(u64), &problem);
     defer weights.close() catch unreachable;
+    try std.testing.expect(weights.host_temporary_bytes_released > 0);
     var model = try @import("model.zig").Model(Recording).init(a, &weights, &problem);
     defer model.deinit();
     const linear = model.layers[0].mixer.linear;

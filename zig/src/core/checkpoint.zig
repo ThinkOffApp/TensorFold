@@ -63,6 +63,56 @@ pub fn freeShardFiles(gpa: std.mem.Allocator, files: [][:0]u8) void {
     gpa.free(files);
 }
 
+/// Resolves one logical filename through model-files.tsv, or to `dir/name` when no row exists.
+/// The file is intentionally editable: a user can move a shard to another app-readable volume and update its row.
+pub fn resolveModelFile(gpa: std.mem.Allocator, io: Io, dir: []const u8, name: []const u8) ![:0]u8 {
+    if (std.mem.indexOfScalar(u8, name, '/') != null or std.mem.indexOfScalar(u8, name, '\\') != null or name.len == 0)
+        return error.BadModelMap;
+    const map_path = try std.fs.path.join(gpa, &.{ dir, "model-files.tsv" });
+    defer gpa.free(map_path);
+    const text = Io.Dir.cwd().readFileAlloc(io, map_path, gpa, .limited(1 << 22)) catch |err| switch (err) {
+        error.FileNotFound => return std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ dir, name }, 0),
+        else => return err,
+    };
+    defer gpa.free(text);
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    var resolved: ?[]const u8 = null;
+    var schema = false;
+    var header = false;
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        var fields = std.mem.tokenizeScalar(u8, line, '\t');
+        const first = fields.next() orelse continue;
+        if (std.mem.eql(u8, first, "schema")) {
+            if (schema or !std.mem.eql(u8, fields.next() orelse "", "1") or fields.next() != null) return error.BadModelMap;
+            schema = true;
+            continue;
+        }
+        if (std.mem.eql(u8, first, "logical_name")) {
+            if (!schema or header or !std.mem.eql(u8, fields.next() orelse "", "sha256") or
+                !std.mem.eql(u8, fields.next() orelse "", "size") or
+                !std.mem.eql(u8, fields.next() orelse "", "physical_path") or fields.next() != null) return error.BadModelMap;
+            header = true;
+            continue;
+        }
+        if (!schema or !header) return error.BadModelMap;
+        const hash = fields.next() orelse return error.BadModelMap;
+        const size = fields.next() orelse return error.BadModelMap;
+        const physical = fields.next() orelse return error.BadModelMap;
+        _ = std.fmt.parseInt(u64, size, 10) catch return error.BadModelMap;
+        if (fields.next() != null or hash.len != 64 or !std.fs.path.isAbsolute(physical)) return error.BadModelMap;
+        for (hash) |c| if (!std.ascii.isHex(c)) return error.BadModelMap;
+        if (std.mem.eql(u8, first, name)) {
+            if (resolved != null) return error.BadModelMap;
+            resolved = physical;
+        }
+    }
+    if (!schema or !header) return error.BadModelMap;
+    if (resolved) |physical| return gpa.dupeSentinel(u8, physical, 0);
+    return std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ dir, name }, 0);
+}
+
 pub const Checkpoint = struct {
     gpa: std.mem.Allocator,
     io: Io,
@@ -125,8 +175,8 @@ pub const Checkpoint = struct {
         return ck;
     }
 
-    /// `openModel` with no shard mapped whole: `get` maps one tensor at a time (safetensors.File.openLazy).
-    pub fn openModelLazy(gpa: std.mem.Allocator, io: Io, dir: []const u8) !Checkpoint {
+    /// Model files opened through the optional per-model logical-to-physical mapping.
+    pub fn openModelMapped(gpa: std.mem.Allocator, io: Io, dir: []const u8, lazy: bool) !Checkpoint {
         try @import("save_guard").check(io, dir);
         const paths = try shardFiles(gpa, io, dir);
         defer freeShardFiles(gpa, paths);
@@ -134,12 +184,24 @@ pub const Checkpoint = struct {
         errdefer ck.close();
         try ck.files.ensureTotalCapacityPrecise(gpa, paths.len);
         for (paths) |p| {
-            ck.files.appendAssumeCapacity(try st.File.openLazy(gpa, io, p));
-            // one count of mappings for the whole checkpoint, kept by its first file
-            ck.files.items[ck.files.items.len - 1].lazy.?.clock = ck.files.items[0].lazy.?.clock;
+            const logical = p[dir.len + 1 ..];
+            const physical = try resolveModelFile(gpa, io, dir, logical);
+            defer gpa.free(physical);
+            if (lazy) {
+                ck.files.appendAssumeCapacity(try st.File.openLazy(gpa, io, physical));
+                // one count of mappings for the whole checkpoint, kept by its first file
+                ck.files.items[ck.files.items.len - 1].lazy.?.clock = ck.files.items[0].lazy.?.clock;
+            } else {
+                ck.files.appendAssumeCapacity(try st.File.open(gpa, io, physical));
+            }
         }
         try @import("checkpoint_bindings.zig").validate(gpa, io, dir, paths, ck.files.items, &.{});
         return ck;
+    }
+
+    /// `openModelMapped` with no shard mapped whole: `get` maps one tensor at a time.
+    pub fn openModelLazy(gpa: std.mem.Allocator, io: Io, dir: []const u8) !Checkpoint {
+        return openModelMapped(gpa, io, dir, true);
     }
 
     /// Whether `openModelLazy` opened this checkpoint.

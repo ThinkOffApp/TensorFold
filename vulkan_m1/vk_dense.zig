@@ -62,7 +62,7 @@ fn spv(bytes: []const u8, bindings: u32, pc_bytes: u32) c.TfVkSpv {
 /// Tokens one forward call takes; a longer prompt is read in chunks of this many.
 pub const CHUNK: u32 = 64;
 /// The attention kernel keeps every key's score in shared memory.
-pub const MAX_CTX_LIMIT: u32 = 4096;
+pub const MAX_CTX_LIMIT: u32 = 65536;
 const D: u32 = 128;
 pub const MAX_LAYERS = 64;
 
@@ -367,6 +367,15 @@ const Ckpt = struct {
         return ck.map.contains(name);
     }
 
+    /// Inference keeps the copied embedding descriptor and shard handles, not the load-time tensor-name index.
+    fn releaseLoadMetadata(ck: *Ckpt, a: std.mem.Allocator) usize {
+        const bytes = ck.arena.queryCapacity();
+        ck.map = .empty;
+        ck.arena.deinit();
+        ck.arena = .init(a);
+        return bytes;
+    }
+
     fn read(ck: *const Ckpt, info: TensorInfo, from: u64, buf: []u8) !void {
         if (from + buf.len > info.nbytes) return error.ShortRead;
         try preadAll(ck.fds[info.file], buf, info.off + from);
@@ -582,8 +591,15 @@ fn checkMemory(cfg: Config, bits: u32, max_ctx: u32) !void {
             state += @as(u64, max_ctx) * cfg.kv_heads * D * 4;
         }
     }
-    const need = w * bits / 8 + w / 16 + state + (64 << 20);
+    const weights = w * bits / 8 + w / 16;
+    const rope: u64 = @as(u64, max_ctx) * D * 8; // two F32 tables, D values per position in each
+    const host: u64 = @as(u64, max_ctx) * 4; // stepped token IDs used by prefix reuse
+    const fixed: u64 = 64 << 20;
+    const need = weights + state + rope + host + fixed;
     const free = availableBytes() orelse return;
+    std.debug.print("VK_DENSE_MEMORY ctx={d} weights={d} kv={d} rope={d} host={d} fixed={d} total={d} available={d}\n", .{
+        max_ctx, weights, state, rope, host, fixed, need, free,
+    });
     if (need > free + (1 << 30)) {
         std.debug.print("VK_DENSE not enough memory: needs {d} MB, {d} MB available\n", .{ need >> 20, free >> 20 });
         return error.NotEnoughMemory;
@@ -778,6 +794,8 @@ pub const DenseEngine = struct {
         try addJobs(a, &jobs, try ck.get(lm_name), e.lm, 0);
 
         try runJobs(a, ck, jobs.items, stopped);
+        const metadata_bytes_released = ck.releaseLoadMetadata(a);
+        std.debug.print("VK_DENSE_HOST_RECOVERED bytes={d} source=checkpoint_load_index\n", .{metadata_bytes_released});
         try e.makeSets();
         e.run_layers = e.layers.len;
         if (std.c.getenv("TF_VK_DENSE_SYNC")) |v| e.sync_each = std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1';

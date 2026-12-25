@@ -62,6 +62,8 @@ pub fn Placed(comptime B: type) type {
         allocations: std.ArrayList(B.Buffer) = .empty,
         dummy: B.Buffer = undefined,
         bytes: u64 = 0,
+        /// Host vector staging bytes freed after upload instead of retained by the model-lifetime arena.
+        host_temporary_bytes_released: u64 = 0,
         dry: bool = true,
         input: embed.Held(B) = .{},
         embedding_bytes: embed.Bytes = .{},
@@ -124,6 +126,8 @@ pub fn Placed(comptime B: type) type {
                 if (added) try out.addBytes((try embed.weight(reader)).bytes.len);
             }
             if (out.bytes != expected) return error.Qwen4PlacementChanged;
+            if (out.host_temporary_bytes_released != 0)
+                std.debug.print("QWEN4_HOST_RECOVERED bytes={d} source=uploaded_vector_staging\n", .{out.host_temporary_bytes_released});
             return out;
         }
         fn stack(self: *Self, name: []const u8, want: schema.Want) !void {
@@ -205,7 +209,8 @@ pub fn Placed(comptime B: type) type {
                 const count = t.bytes.len / t.dtype.size();
                 const bytes = try std.math.mul(usize, count, 4);
                 if (self.dry) return self.addBytes(bytes);
-                const widened = try mem.alloc(f32, count);
+                const widened = try self.a.alloc(f32, count);
+                defer self.a.free(widened);
                 for (widened, 0..) |*v, i| v.* = switch (t.dtype) {
                     .bf16 => @bitCast(@as(u32, std.mem.readInt(u16, t.bytes[2 * i ..][0..2], .little)) << 16),
                     .f16 => half(t.bytes, i),
@@ -216,8 +221,10 @@ pub fn Placed(comptime B: type) type {
                 if (centeredNorm(name) and self.c.norm_weights == .hf_gamma) for (widened) |*v| {
                     v.* = 1 + v.*;
                 };
+                const buffer = try self.put(std.mem.sliceAsBytes(widened));
                 const key = try mem.dupe(u8, name);
-                try self.vectors.put(mem, key, try self.put(std.mem.sliceAsBytes(widened)));
+                try self.vectors.put(mem, key, buffer);
+                self.host_temporary_bytes_released += @as(u64, @intCast(widened.len * @sizeOf(f32)));
                 return;
             }
             const recipe = want.recipe;

@@ -38,19 +38,21 @@ void main() {
     uint h_tok = tok * W + s * D;
     uint br_tok = tok * D;
     uint nw_base = s * D;
-    float iv = pc.do_wb != 0u ? bf(INJ[tok * pc.inj_stride + s]) : 0.0;
+    bool writeStream = (pc.do_wb & 1u) != 0u && (pc.do_wb & (2u << s)) == 0u;
+    float iv = writeStream ? bf(INJ[tok * pc.inj_stride + s]) : 0.0;
 
     float local_ss = 0.0;
     uint16_t cached[8];
     for (uint blk = 0u; blk < nt; ++blk) {
         uint j = (blk << 8u) + tid;
         uint16_t hbits = H[h_tok + j];
-        if (pc.do_wb != 0u) {
+        if (writeStream) {
             float hv = bf(hbits);
             float bv = bf(BR[br_tok + j]);
             float res = pc.round_hf != 0u ? (hv + cut(bv * iv)) : fma(bv, iv, hv);
+            uint16_t previous = hbits;
             hbits = to_bf16(res);
-            H[h_tok + j] = hbits;
+            if (pc.round_hf != 3u || uint(previous) != uint(hbits)) H[h_tok + j] = hbits;
         }
         cached[blk] = hbits;
         float v = bf(hbits);

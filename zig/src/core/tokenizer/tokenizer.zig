@@ -364,6 +364,10 @@ pub const Tokenizer = struct {
 
     /// Text for `ids` through the decoder chain; unknown ids are skipped. Caller frees with `a`.
     pub fn decode(t: *const Tokenizer, a: Allocator, ids: []const u32, skip_special_tokens: bool) Error![]u8 {
+        return t.decodeForChat(a,ids,skip_special_tokens,false);
+    }
+
+    pub fn decodeForChat(t:*const Tokenizer,a:Allocator,ids:[]const u32,skip_special_tokens:bool,keep_tool_tags:bool) Error![]u8 {
         var stack: [scratch_stack_bytes]u8 = undefined;
         var fallback = std.heap.BufferFirstAllocator.init(&stack, t.allocator);
         var arena = std.heap.ArenaAllocator.init(fallback.allocator());
@@ -372,7 +376,9 @@ pub const Tokenizer = struct {
         var tokens = try std.ArrayList([]const u8).initCapacity(ctx.a, ids.len);
         for (ids) |id| {
             const token = t.id_to_token.get(id) orelse continue;
-            if (skip_special_tokens and t.specials.contains(token)) continue;
+            if (skip_special_tokens and t.specials.contains(token)) {
+                if (!keep_tool_tags or !(std.mem.eql(u8, token, "<tool_call>") or std.mem.eql(u8, token, "</tool_call>"))) continue;
+            }
             tokens.appendAssumeCapacity(token);
         }
         if (t.decoder) |*d| return d.decode(a, &ctx, tokens.items);
