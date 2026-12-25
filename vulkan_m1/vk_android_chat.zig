@@ -222,6 +222,13 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         break :blk 0;
     };
 
+    if (prefix_budget_bytes == 0) {
+        if (cached_snap) |*old| {
+            old.deinit(a);
+            cached_snap = null;
+        }
+    }
+
     if (!disable_reuse and prev_len > 0 and ids.len > prev_len and std.mem.eql(u32, ids[0..prev_len], eng.stepped_ids[0..prev_len]) and (!eng.has_mtp or eng.mtp_pos + 1 == prev_len)) {
         prefill_start = prev_len;
         snap_status = "live";
@@ -235,9 +242,13 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         snap_status = "hit";
     } else {
         eng.reset();
-        if (sys_end >= 64 and eng.prefillChunkTokens() > 0) {
-            want_save_snap_at = sys_end;
-            snap_status = "miss";
+        if (sys_end >= 64) {
+            if (eng.prefillChunkTokens() > 0) {
+                want_save_snap_at = sys_end;
+                snap_status = "miss";
+            } else {
+                snap_status = "needs_chunk";
+            }
         }
     }
 
@@ -324,13 +335,20 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
                 try eng.prefillChunk(ids[ck_i .. ck_i + n], ids[ck_i + n]);
                 ck_i += n;
             }
-            if (try eng.saveSnapshot(a, ids, want_save_snap_at, prefix_budget_bytes)) |new_snap| {
-                if (cached_snap) |*old| old.deinit(a);
-                cached_snap = new_snap;
-                snap_mb = new_snap.total_bytes / (1024 * 1024);
-                snap_status = "saved";
-            } else {
-                snap_status = "over_budget";
+            if (cached_snap) |*old| {
+                old.deinit(a);
+                cached_snap = null;
+            }
+            if (eng.saveSnapshot(a, ids, want_save_snap_at, prefix_budget_bytes)) |maybe_snap| {
+                if (maybe_snap) |new_snap| {
+                    cached_snap = new_snap;
+                    snap_mb = new_snap.total_bytes / (1024 * 1024);
+                    snap_status = "saved";
+                } else {
+                    snap_status = "over_budget";
+                }
+            } else |_| {
+                snap_status = "oom";
             }
         }
         while (ck_i < body_end) {
