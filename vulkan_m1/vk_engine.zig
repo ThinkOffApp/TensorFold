@@ -2196,6 +2196,8 @@ const LayerSets = struct {
     s_sh_gua_t1: i32 = -1,
     b_conv: ?VkBuf = null,
     b_state: ?VkBuf = null,
+    b_kc: ?VkBuf = null,
+    b_vc: ?VkBuf = null,
     hmx_qkv: ?*anyopaque = null,
     hmx_z: ?*anyopaque = null,
     hmx_wout: ?*anyopaque = null,
@@ -2273,6 +2275,8 @@ const LayerSets = struct {
 const MtpSets = struct {
     b_emb: VkBuf,
     b_saved_h: VkBuf,
+    b_kc: VkBuf,
+    b_vc: VkBuf,
     s_pre_norm0: i32,
     s_pre_norm1: i32,
     s_pre_norm: [4]i32,
@@ -2813,7 +2817,7 @@ pub const VkQwen4Engine = struct {
     thermal_st: c_int = 0,
     step_count: u64 = 0,
     pos: u32 = 0,
-    stepped_ids: [4096]u32 = undefined,
+    stepped_ids: [16384]u32 = undefined,
     stepped_len: u32 = 0,
     emb_loc: PleShardLoc = .{},
     ple_locs: [256]PleShardLoc = @splat(.{}),
@@ -3160,6 +3164,8 @@ pub const VkQwen4Engine = struct {
                 const kn = try loadF32Vec(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.k_norm.weight", .{L}), HD, centered, load_scratch);
                 const b_kc = try VkBuf.alloc(vk, MAX_CTX * NKV * HD * 2);
                 const b_vc = try VkBuf.alloc(vk, MAX_CTX * NKV * HD * 2);
+                ls.b_kc = b_kc;
+                ls.b_vc = b_vc;
                 ls.b_kc_id = b_kc.id;
                 ls.b_vc_id = b_vc.id;
                 ls.b_qn_id = qn.id;
@@ -3410,6 +3416,8 @@ pub const VkQwen4Engine = struct {
             mtp_sets = .{
                 .b_emb = b_mtp_emb,
                 .b_saved_h = b_mtp_saved_h,
+                .b_kc = b_mtp_kc,
+                .b_vc = b_mtp_vc,
                 .s_pre_norm0 = s_pn0,
                 .s_pre_norm1 = s_pn1,
                 .s_pre_norm = pre_norm_sets,
@@ -3877,6 +3885,175 @@ pub const VkQwen4Engine = struct {
         eng.cur_bank = 0;
         eng.mtp_pos = 0;
         eng.stepped_len = 0;
+    }
+
+    pub const PrefixSnapshot = struct {
+        engine_ptr: *VkQwen4Engine,
+        ids: []u32,
+        len: u32,
+        pos: u32,
+        mtp_pos: u32,
+        cur_bank: u32,
+        ple_tail_toks: [2]u32,
+        ple_tail: []u8,
+        mtp_saved_h: ?[]u8,
+        mtp_kc: ?[]u8,
+        mtp_vc: ?[]u8,
+        data: []u8,
+        total_bytes: usize,
+
+        pub fn deinit(self: *PrefixSnapshot, a: std.mem.Allocator) void {
+            a.free(self.ids);
+            a.free(self.ple_tail);
+            if (self.mtp_saved_h) |b| a.free(b);
+            if (self.mtp_kc) |b| a.free(b);
+            if (self.mtp_vc) |b| a.free(b);
+            a.free(self.data);
+        }
+    };
+
+    pub fn snapshotBytes(eng: *const VkQwen4Engine, prefix_len: usize) usize {
+        const kv_bytes: usize = prefix_len * @as(usize, eng.NKV) * @as(usize, eng.HD) * 2;
+        var total: usize = (prefix_len + 1) * @sizeOf(u32) + eng.b_ple_tail.len;
+        for (0..eng.mc.layers) |L| {
+            const ls = eng.layers[L];
+            if (ls.b_conv) |b| total += b.len;
+            if (ls.b_state) |b| total += b.len;
+            if (ls.b_kc != null) total += kv_bytes;
+            if (ls.b_vc != null) total += kv_bytes;
+        }
+        if (eng.mtp) |ms| {
+            total += ms.b_saved_h.len + kv_bytes * 2;
+        }
+        return total;
+    }
+
+    pub fn saveSnapshot(
+        eng: *VkQwen4Engine,
+        a: std.mem.Allocator,
+        ids: []const u32,
+        prefix_len: usize,
+        max_bytes: usize,
+    ) !?PrefixSnapshot {
+        if (prefix_len == 0 or prefix_len + 1 > ids.len or prefix_len > eng.MAX_CTX) return null;
+        if (eng.pos != prefix_len) return null;
+        const total = eng.snapshotBytes(prefix_len);
+        if (total > max_bytes) return null;
+
+        const kv_bytes: usize = prefix_len * @as(usize, eng.NKV) * @as(usize, eng.HD) * 2;
+        var blob_bytes: usize = 0;
+        for (0..eng.mc.layers) |L| {
+            const ls = eng.layers[L];
+            if (ls.b_conv) |b| blob_bytes += b.len;
+            if (ls.b_state) |b| blob_bytes += b.len;
+            if (ls.b_kc != null) blob_bytes += kv_bytes;
+            if (ls.b_vc != null) blob_bytes += kv_bytes;
+        }
+
+        const saved_ids = try a.alloc(u32, prefix_len + 1);
+        errdefer a.free(saved_ids);
+        @memcpy(saved_ids, ids[0 .. prefix_len + 1]);
+
+        const ple_tail = try a.alloc(u8, eng.b_ple_tail.len);
+        errdefer a.free(ple_tail);
+        @memcpy(ple_tail, eng.b_ple_tail.ptr[0..eng.b_ple_tail.len]);
+
+        var mtp_saved_h: ?[]u8 = null;
+        var mtp_kc: ?[]u8 = null;
+        var mtp_vc: ?[]u8 = null;
+        errdefer {
+            if (mtp_saved_h) |b| a.free(b);
+            if (mtp_kc) |b| a.free(b);
+            if (mtp_vc) |b| a.free(b);
+        }
+        if (eng.mtp) |ms| {
+            const sh = try a.alloc(u8, ms.b_saved_h.len);
+            @memcpy(sh, ms.b_saved_h.ptr[0..ms.b_saved_h.len]);
+            mtp_saved_h = sh;
+            const kc = try a.alloc(u8, kv_bytes);
+            @memcpy(kc, ms.b_kc.ptr[0..kv_bytes]);
+            mtp_kc = kc;
+            const vc = try a.alloc(u8, kv_bytes);
+            @memcpy(vc, ms.b_vc.ptr[0..kv_bytes]);
+            mtp_vc = vc;
+        }
+
+        const data = try a.alloc(u8, blob_bytes);
+        errdefer a.free(data);
+        var off: usize = 0;
+        for (0..eng.mc.layers) |L| {
+            const ls = eng.layers[L];
+            if (ls.b_conv) |b| {
+                @memcpy(data[off..][0..b.len], b.ptr[0..b.len]);
+                off += b.len;
+            }
+            if (ls.b_state) |b| {
+                @memcpy(data[off..][0..b.len], b.ptr[0..b.len]);
+                off += b.len;
+            }
+            if (ls.b_kc) |b| {
+                @memcpy(data[off..][0..kv_bytes], b.ptr[0..kv_bytes]);
+                off += kv_bytes;
+            }
+            if (ls.b_vc) |b| {
+                @memcpy(data[off..][0..kv_bytes], b.ptr[0..kv_bytes]);
+                off += kv_bytes;
+            }
+        }
+
+        return .{
+            .engine_ptr = eng,
+            .ids = saved_ids,
+            .len = @intCast(prefix_len),
+            .pos = eng.pos,
+            .mtp_pos = eng.mtp_pos,
+            .cur_bank = eng.cur_bank,
+            .ple_tail_toks = eng.ple_tail_toks,
+            .ple_tail = ple_tail,
+            .mtp_saved_h = mtp_saved_h,
+            .mtp_kc = mtp_kc,
+            .mtp_vc = mtp_vc,
+            .data = data,
+            .total_bytes = total,
+        };
+    }
+
+    pub fn restoreSnapshot(eng: *VkQwen4Engine, snap: *const PrefixSnapshot) void {
+        const prefix_len: usize = snap.len;
+        const kv_bytes: usize = prefix_len * @as(usize, eng.NKV) * @as(usize, eng.HD) * 2;
+        var off: usize = 0;
+        for (0..eng.mc.layers) |L| {
+            const ls = eng.layers[L];
+            if (ls.b_conv) |b| {
+                @memcpy(b.ptr[0..b.len], snap.data[off..][0..b.len]);
+                off += b.len;
+            }
+            if (ls.b_state) |b| {
+                @memcpy(b.ptr[0..b.len], snap.data[off..][0..b.len]);
+                off += b.len;
+            }
+            if (ls.b_kc) |b| {
+                @memcpy(b.ptr[0..kv_bytes], snap.data[off..][0..kv_bytes]);
+                off += kv_bytes;
+            }
+            if (ls.b_vc) |b| {
+                @memcpy(b.ptr[0..kv_bytes], snap.data[off..][0..kv_bytes]);
+                off += kv_bytes;
+            }
+        }
+        @memcpy(eng.b_ple_tail.ptr[0..eng.b_ple_tail.len], snap.ple_tail);
+        if (eng.mtp) |ms| {
+            if (snap.mtp_saved_h) |sh| @memcpy(ms.b_saved_h.ptr[0..ms.b_saved_h.len], sh);
+            if (snap.mtp_kc) |kc| @memcpy(ms.b_kc.ptr[0..kv_bytes], kc);
+            if (snap.mtp_vc) |vc| @memcpy(ms.b_vc.ptr[0..kv_bytes], vc);
+        }
+        eng.ple_tail_toks = snap.ple_tail_toks;
+        eng.ec.stage_count = 0;
+        eng.pos = snap.pos;
+        eng.mtp_pos = snap.mtp_pos;
+        eng.cur_bank = snap.cur_bank;
+        eng.stepped_len = snap.len;
+        @memcpy(eng.stepped_ids[0..prefix_len], snap.ids[0..prefix_len]);
     }
 
     fn recordFront(eng: *VkQwen4Engine, ls: LayerSets, do_spec: bool) void {
