@@ -62,7 +62,7 @@ fn spv(bytes: []const u8, bindings: u32, pc_bytes: u32) c.TfVkSpv {
 /// Tokens one forward call takes; a longer prompt is read in chunks of this many.
 pub const CHUNK: u32 = 64;
 /// The attention kernel keeps every key's score in shared memory.
-pub const MAX_CTX_LIMIT: u32 = 65536;
+pub const MAX_CTX_LIMIT: u32 = 4096;
 const D: u32 = 128;
 pub const MAX_LAYERS = 64;
 
