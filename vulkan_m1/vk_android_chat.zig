@@ -355,6 +355,10 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     const tokenizer = &eng.lab_tokenizer.?;
     const ids = try tokenizer.encodeMasked(a, prompt, spans);
     defer a.free(ids);
+    const markers: tok.Tokenizer.ChatMarkers = .{
+        .tools = lab_tools,
+        .prefilled_think = ids.len > 0 and tokenizer.specialTokenId("<think>") == ids[ids.len - 1],
+    };
     if (lab_choice) {
         var buf: [16384]u8 = undefined;
         if (think_budget != 0) {
@@ -712,7 +716,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             if (isEos(next_tok, eos_im_end, eos_eot)) break;
 
             try generated.append(a, next_tok);
-            const text0 = try tokenizer.decodeForChat(a, generated.items, true, lab_tools);
+            const text0 = try tokenizer.decodeForChat(a, generated.items, true, markers);
             defer a.free(text0);
             callback(ctx, text0.ptr, text0.len);
             t_last = nowNs();
@@ -737,7 +741,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             if (pr.accepted) {
                 // draft_tok == pr.id0 (already verified non-EOS and within max_tokens!)
                 try generated.append(a, pr.id0);
-                const text1 = try tokenizer.decodeForChat(a, generated.items, true, lab_tools);
+                const text1 = try tokenizer.decodeForChat(a, generated.items, true, markers);
                 defer a.free(text1);
                 callback(ctx, text1.ptr, text1.len);
                 t_last = nowNs();
@@ -773,7 +777,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             if (isEos(next_tok, eos_im_end, eos_eot)) break;
 
             try generated.append(a, next_tok);
-            const text = try tokenizer.decodeForChat(a, generated.items, true, lab_tools);
+            const text = try tokenizer.decodeForChat(a, generated.items, true, markers);
             defer a.free(text);
             callback(ctx, text.ptr, text.len);
             t_last = nowNs();

@@ -364,20 +364,30 @@ pub const Tokenizer = struct {
 
     /// Text for `ids` through the decoder chain; unknown ids are skipped. Caller frees with `a`.
     pub fn decode(t: *const Tokenizer, a: Allocator, ids: []const u32, skip_special_tokens: bool) Error![]u8 {
-        return t.decodeForChat(a,ids,skip_special_tokens,false);
+        return t.decodeForChat(a, ids, skip_special_tokens, .{});
     }
 
-    pub fn decodeForChat(t:*const Tokenizer,a:Allocator,ids:[]const u32,skip_special_tokens:bool,keep_tool_tags:bool) Error![]u8 {
+    pub const ChatMarkers = struct {
+        tools: bool = false,
+        prefilled_think: bool = false,
+    };
+
+    pub fn decodeForChat(t: *const Tokenizer, a: Allocator, ids: []const u32, skip_special_tokens: bool, markers: ChatMarkers) Error![]u8 {
         var stack: [scratch_stack_bytes]u8 = undefined;
         var fallback = std.heap.BufferFirstAllocator.init(&stack, t.allocator);
         var arena = std.heap.ArenaAllocator.init(fallback.allocator());
         defer arena.deinit();
         var ctx = steps.Context{ .a = arena.allocator(), .matcher = .{ .a = arena.allocator() } };
-        var tokens = try std.ArrayList([]const u8).initCapacity(ctx.a, ids.len);
+        var tokens = try std.ArrayList([]const u8).initCapacity(ctx.a, ids.len + @as(usize, @intFromBool(markers.prefilled_think)));
+        // The generation prefix already contains the opening token. Include it in the
+        // cumulative callback text so incomplete reasoning cannot look like a tool call.
+        if (markers.prefilled_think) tokens.appendAssumeCapacity("<think>");
         for (ids) |id| {
             const token = t.id_to_token.get(id) orelse continue;
             if (skip_special_tokens and t.specials.contains(token)) {
-                if (!keep_tool_tags or !(std.mem.eql(u8, token, "<tool_call>") or std.mem.eql(u8, token, "</tool_call>"))) continue;
+                const tool = markers.tools and (std.mem.eql(u8, token, "<tool_call>") or std.mem.eql(u8, token, "</tool_call>"));
+                const think = markers.prefilled_think and std.mem.eql(u8, token, "</think>");
+                if (!tool and !think) continue;
             }
             tokens.appendAssumeCapacity(token);
         }
