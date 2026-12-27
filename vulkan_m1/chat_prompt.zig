@@ -5,6 +5,12 @@ const template = @import("template");
 
 pub const Span = template.Span;
 
+fn resolveThinking(default: bool, option: ?std.json.Value) !bool {
+    const value = option orelse return default;
+    if (value != .bool) return error.InvalidChatMessages;
+    return value.bool;
+}
+
 pub const RenderedPrompt = struct {
     s: []u8,
     spans: []template.Span,
@@ -57,10 +63,9 @@ pub fn renderMode(a: std.mem.Allocator, io: std.Io, dir: []const u8, json: []con
                     return error.InvalidChatMessages;
                 try context.put(temp, "reasoning_effort", effort);
             }
-            if (first.object.get("enable_thinking")) |option| {
-                if (option != .bool) return error.InvalidChatMessages;
-                enable_thinking = enable_thinking or option.bool;
-            }
+            // An explicit per-request false must override the engine's default. OR made a
+            // recovery request unable to turn thinking off after a runaway thought.
+            enable_thinking = try resolveThinking(enable_thinking, first.object.get("enable_thinking"));
         }
     }
     // The Qwen template renders reasoning_content itself, once, before content and tool_calls.
@@ -69,4 +74,10 @@ pub fn renderMode(a: std.mem.Allocator, io: std.Io, dir: []const u8, json: []con
     const own = try a.dupe(u8, result.s);
     errdefer a.free(own);
     return .{ .s = own, .spans = try a.dupe(template.Span, result.spans) };
+}
+
+test "an explicit request can disable default thinking" {
+    try std.testing.expect(try resolveThinking(true, .{ .bool = false }) == false);
+    try std.testing.expect(try resolveThinking(false, .{ .bool = true }) == true);
+    try std.testing.expect(try resolveThinking(true, null) == true);
 }

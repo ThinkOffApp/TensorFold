@@ -2387,7 +2387,7 @@ pub const VkQwen4Engine = struct {
     thermal_st: c_int = 0,
     step_count: u64 = 0,
     pos: u32 = 0,
-    stepped_ids: [4096]u32 = undefined,
+    stepped_ids: [65536]u32 = undefined,
     stepped_len: u32 = 0,
 
     pub fn open(a: std.mem.Allocator, io: std.Io, dir: []const u8, max_ctx_in: u32) !*VkQwen4Engine {

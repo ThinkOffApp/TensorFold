@@ -6,6 +6,7 @@ const chat_prompt = @import("chat_prompt.zig");
 const dense_chat = @import("vk_dense_chat.zig");
 const minicpm5_chat = @import("vk_minicpm5_chat.zig");
 const inkling2_chat = @import("vk_inkling2_chat.zig");
+const labstate = @import("labstate.zig");
 
 threadlocal var tls_anchor: u8 align(64) = 0;
 const handoff = @import("handoff.zig");
@@ -17,6 +18,12 @@ export fn lf_arm() void {
     armed = true;
 }
 var cached_engine: ?*engine_mod.VkQwen4Engine = null;
+var pending_archive_cache: ?[:0]u8 = null;
+
+fn clearPendingArchiveCache() void {
+    if (pending_archive_cache) |path| std.heap.c_allocator.free(path);
+    pending_archive_cache = null;
+}
 
 const Callback = *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void;
 
@@ -47,6 +54,7 @@ export fn tf_vk_chat_stop() void {
 
 export fn tf_vk_chat_reset() void {
     stopped.store(false, .release);
+    clearPendingArchiveCache();
     if (cached_engine) |existing| {
         existing.deinit();
         cached_engine = null;
@@ -54,6 +62,24 @@ export fn tf_vk_chat_reset() void {
     dense_chat.drop();
     minicpm5_chat.drop();
     inkling2_chat.drop();
+}
+
+/// Queue a serialized per-chat KV checkpoint. It is consumed by the next compatible Qwen4 request.
+export fn tf_vk_chat_queue_cache(path: [*:0]const u8) c_int {
+    clearPendingArchiveCache();
+    pending_archive_cache = std.heap.c_allocator.dupeSentinel(u8, std.mem.span(path), 0) catch return -1;
+    return 1;
+}
+
+/// Stream the current live checkpoint to a private file without allocating another KV-sized buffer.
+export fn tf_vk_chat_export_cache(path: [*:0]const u8) c_int {
+    const eng = cached_engine orelse return 0;
+    const fd = std.c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    if (fd < 0) return -1;
+    defer _ = std.c.close(fd);
+    const written = labstate.State.writeSnapshot(eng, fd) catch return -1;
+    if (written == 0 or std.c.fsync(fd) != 0) return -1;
+    return 1;
 }
 
 export fn tf_chat_generate(model: [*:0]const u8, prompt: [*]const u8, len: usize, callback: Callback, ctx: ?*anyopaque) c_int {
@@ -478,6 +504,26 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     // Multi-turn KV/GDN prefix reuse: if the new prompt extends the exact stepped token history,
     // skip reset() and only prefill the new suffix tokens!
     var prefill_start: usize = 0;
+    if (decode_trial == null and pending_archive_cache != null) {
+        const path = pending_archive_cache.?;
+        defer std.heap.c_allocator.free(path);
+        pending_archive_cache = null;
+        var restored = false;
+        const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY });
+        if (fd >= 0) {
+            const bytes = labstate.State.readSnapshot(eng, fd) catch 0;
+            _ = std.c.close(fd);
+            const n: usize = eng.stepped_len;
+            if (bytes > 0 and n > 0 and n < ids.len and n <= eng.stepped_ids.len and
+                std.mem.eql(u32, ids[0..n], eng.stepped_ids[0..n]) and (!eng.has_mtp or eng.mtp_pos + 1 == eng.stepped_len)) {
+                prefill_start = n;
+                source = "archive";
+                restored = true;
+                if (eng.has_mtp) try eng.mtpAbsorbSaved(ids[prefill_start]);
+            }
+        }
+        if (!restored) eng.reset();
+    }
     // MTP absorbs the first token beyond a chunk. Include it in the key.
     const split = decode_trial == null and eng.has_mtp and eng.mtp != null and
         eng.prefillChunkTokens() > 0 and ids.len >= 272 and !std.mem.eql(u8, shared_policy, "off");
@@ -487,7 +533,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         if (std.c.getenv("TF_VK_DISABLE_PREFIX_REUSE")) |v| break :blk std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1';
         break :blk false;
     };
-    if (decode_trial == null and !disable_reuse and prev_len > 0 and ids.len > prev_len and std.mem.eql(u32, ids[0..prev_len], eng.stepped_ids[0..prev_len]) and (!eng.has_mtp or eng.mtp_pos + 1 == prev_len)) {
+    if (prefill_start > 0) {
+        // The compatible imported checkpoint already restored this exact prompt prefix.
+    } else if (decode_trial == null and !disable_reuse and prev_len > 0 and ids.len > prev_len and std.mem.eql(u32, ids[0..prev_len], eng.stepped_ids[0..prev_len]) and (!eng.has_mtp or eng.mtp_pos + 1 == prev_len)) {
         source = "live";
         prefill_start = prev_len;
         if (eng.has_mtp) {
