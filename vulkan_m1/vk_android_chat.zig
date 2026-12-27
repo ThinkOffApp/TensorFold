@@ -30,6 +30,23 @@ fn envPrefixCacheMb() usize {
     return 0;
 }
 
+/// Length of the chunk that holds token i when tokens base..end are read `chunk` at a time.
+fn chunkLen(i: usize, base: usize, chunk: usize, end: usize) usize {
+    const first = i - (i - base) % chunk;
+    return @min(chunk, end - first);
+}
+
+/// Whether a prompt of n_ids tokens may be cut at `at` for a snapshot without changing its results. On the GPU always.
+/// The NPU reads chunks of 16 tokens and more, the GPU shorter ones, and they round differently: if the prompt ends so
+/// soon after `at` that its last chunk is a short one, the snapshot would hold tokens from the other side.
+fn canCut(eng: *engine_mod.VkQwen4Engine, n_ids: usize, at: usize) bool {
+    const chunk: usize = eng.prefillChunkTokens();
+    if (!eng.hmx_prefill or !eng.has_mtp or chunk < 16) return true;
+    // TF_VK_GDN_4TOK is read at every chunk and rounds differently too.
+    if (std.c.getenv("TF_VK_GDN_4TOK")) |v| if (std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1') return false;
+    return chunk % 4 == 0 and at % 4 == 0 and chunkLen(at - 1, 0, chunk, 2 * ((n_ids - 1) / 2)) >= 16;
+}
+
 const Callback = *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void;
 
 fn nowNs() u64 {
@@ -179,12 +196,13 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     var snap_mb: usize = 0;
     var want_save_snap_at: usize = 0;
     const prev_len: usize = eng.stepped_len;
-    const prefix_budget_bytes: usize = envPrefixCacheMb() * 1024 * 1024;
+    const prefix_budget_bytes: usize = envPrefixCacheMb() *| (1024 * 1024);
     const disable_reuse = blk: {
         if (std.c.getenv("TF_VK_DISABLE_PREFIX_REUSE")) |v| break :blk std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1';
         break :blk false;
     };
-    const unit_tok: usize = if (eng.has_mtp) 2 else 1;
+    // Token pairs with the draft head; the NPU path works in groups of four.
+    const unit_tok: usize = if (!eng.has_mtp) 1 else if (eng.hmx_prefill) 4 else 2;
     const sys_end: usize = blk: {
         if (prefix_budget_bytes == 0 or disable_reuse) break :blk 0;
         const im_end = eos_im_end orelse break :blk 0;
@@ -222,20 +240,23 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         break :blk 0;
     };
 
-    if (prefix_budget_bytes == 0) {
-        if (cached_snap) |*old| {
+    // Switched off, or the budget was lowered below what the snapshot takes.
+    if (cached_snap) |*old| {
+        if (old.total_bytes > prefix_budget_bytes) {
             old.deinit(a);
             cached_snap = null;
         }
     }
+    var grid0: usize = 0; // chunks count from here; also after a snapshot, so they end where a cold read's do
 
     if (!disable_reuse and prev_len > 0 and ids.len > prev_len and std.mem.eql(u32, ids[0..prev_len], eng.stepped_ids[0..prev_len]) and (!eng.has_mtp or eng.mtp_pos + 1 == prev_len)) {
         prefill_start = prev_len;
+        grid0 = prev_len;
         snap_status = "live";
         if (eng.has_mtp) {
             try eng.mtpAbsorbSaved(ids[prefill_start]);
         }
-    } else if (!disable_reuse and prefix_budget_bytes > 0 and cached_snap != null and cached_snap.?.engine_ptr == eng and ids.len > cached_snap.?.len + 1 and std.mem.eql(u32, ids[0 .. cached_snap.?.len + 1], cached_snap.?.ids)) {
+    } else if (!disable_reuse and prefix_budget_bytes > 0 and cached_snap != null and cached_snap.?.engine_ptr == eng and ids.len > cached_snap.?.len + 1 and std.mem.eql(u32, ids[0 .. cached_snap.?.len + 1], cached_snap.?.ids) and canCut(eng, ids.len, cached_snap.?.len)) {
         eng.restoreSnapshot(&cached_snap.?);
         prefill_start = cached_snap.?.len;
         snap_mb = cached_snap.?.total_bytes / (1024 * 1024);
@@ -243,11 +264,15 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     } else {
         eng.reset();
         if (sys_end >= 64) {
-            if (eng.prefillChunkTokens() > 0) {
+            if (eng.prefillChunkTokens() == 0) {
+                snap_status = "needs_chunk";
+            } else if (!canCut(eng, ids.len, sys_end)) {
+                snap_status = "npu_rounding";
+            } else if (eng.snapshotBytes(sys_end) > prefix_budget_bytes) {
+                snap_status = "over_budget"; // the snapshot of another prompt stays
+            } else {
                 want_save_snap_at = sys_end;
                 snap_status = "miss";
-            } else {
-                snap_status = "needs_chunk";
             }
         }
     }
@@ -328,12 +353,18 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         const n_new = ids.len - prefill_start;
         const body = if (eng.has_mtp) 2 * ((n_new - 1) / 2) else n_new - 1;
         const body_end = prefill_start + body;
-        if (want_save_snap_at > ck_i and want_save_snap_at <= body_end) {
-            while (ck_i < want_save_snap_at) {
-                if (stopped.load(.acquire)) return;
-                const n = @min(chunk_max, want_save_snap_at - ck_i);
-                try eng.prefillChunk(ids[ck_i .. ck_i + n], ids[ck_i + n]);
-                ck_i += n;
+        while (ck_i < body_end) {
+            if (stopped.load(.acquire)) return;
+            const whole = chunkLen(ck_i, grid0, chunk_max, body_end);
+            var n = @min(chunk_max - (ck_i - grid0) % chunk_max, body_end - ck_i);
+            if (want_save_snap_at > ck_i) n = @min(n, want_save_snap_at - ck_i);
+            eng.hmx_any_len = whole >= 16;
+            try eng.prefillChunk(ids[ck_i .. ck_i + n], ids[ck_i + n]);
+            ck_i += n;
+            if (ck_i != want_save_snap_at) continue;
+            if (eng.hmx_fell_back) {
+                snap_status = "npu_rounding"; // read on the GPU: later prompts would differ from ones read on the NPU
+                continue;
             }
             if (cached_snap) |*old| {
                 old.deinit(a);
@@ -350,12 +381,6 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             } else |_| {
                 snap_status = "oom";
             }
-        }
-        while (ck_i < body_end) {
-            if (stopped.load(.acquire)) return;
-            const n = @min(chunk_max, body_end - ck_i);
-            try eng.prefillChunk(ids[ck_i .. ck_i + n], ids[ck_i + n]);
-            ck_i += n;
         }
         chunked_tokens = body;
     }

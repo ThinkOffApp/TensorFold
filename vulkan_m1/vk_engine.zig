@@ -2819,6 +2819,8 @@ pub const VkQwen4Engine = struct {
     pos: u32 = 0,
     stepped_ids: [16384]u32 = undefined,
     stepped_len: u32 = 0,
+    hmx_fell_back: bool = false, // since reset() the NPU failed and a chunk was read on the GPU
+    hmx_any_len: bool = false, // part of a split chunk: use the NPU also below 16 tokens
     emb_loc: PleShardLoc = .{},
     ple_locs: [256]PleShardLoc = @splat(.{}),
     n_ple_shards: usize = 0,
@@ -3885,6 +3887,7 @@ pub const VkQwen4Engine = struct {
         eng.cur_bank = 0;
         eng.mtp_pos = 0;
         eng.stepped_len = 0;
+        eng.hmx_fell_back = false;
     }
 
     pub const PrefixSnapshot = struct {
@@ -4053,6 +4056,7 @@ pub const VkQwen4Engine = struct {
         eng.mtp_pos = snap.mtp_pos;
         eng.cur_bank = snap.cur_bank;
         eng.stepped_len = snap.len;
+        eng.hmx_fell_back = false;
         @memcpy(eng.stepped_ids[0..prefix_len], snap.ids[0..prefix_len]);
     }
 
@@ -5140,6 +5144,9 @@ pub const VkQwen4Engine = struct {
     /// the pair, `mtp_next` for the last pair). Every unit (pair with the draft head, token without) runs
     /// the identical decode kernels with identical inputs, so results are bit-identical to stepPair/step;
     /// only the expert reads change: per layer, the union of the chunk's picks is loaded once.
+    /// The NPU path (hmx_prefill) is the exception: its fp16 products and the batched GDN recurrence round differently
+    /// from the GPU kernels, and a chunk below 16 tokens goes to the GPU. A split there keeps the results only if every
+    /// part stays on the side the whole chunk would have used (hmx_any_len) and starts at a multiple of 4 tokens.
     /// toks.len must be a multiple of the unit size and <= prefillChunkTokens().
     pub fn prefillChunk(eng: *VkQwen4Engine, toks: []const u32, mtp_next: u32) !void {
         eng.normalizeBankFor2Bank();
@@ -5471,7 +5478,7 @@ pub const VkQwen4Engine = struct {
         var t_c_ns: u64 = 0;
         var t_c_routed_ns: u64 = 0;
 
-        var use_hmx_chunk: bool = eng.hmx_prefill and ck.hmx_on and ut == 2 and n_units >= 8;
+        var use_hmx_chunk: bool = eng.hmx_prefill and ck.hmx_on and ut == 2 and (n_units >= 8 or eng.hmx_any_len);
         var L: usize = 0;
         layer_loop: while (L < eng.mc.layers) {
             const ls = eng.layers[L];
@@ -5601,6 +5608,7 @@ pub const VkQwen4Engine = struct {
                             if (L == 0 and r0 == 0 and !ls.has_ple) {
                                 std.debug.print("VK_HMX_FALLBACK_GPU chunk_toks={d} rc={d} (running prompt on GPU)\n", .{ n_tok, hmx_rc });
                                 use_hmx_chunk = false;
+                                eng.hmx_fell_back = true;
                                 eng.pos = pos0;
                                 eng.cur_bank = bank0;
                                 continue :layer_loop;
@@ -5655,6 +5663,7 @@ pub const VkQwen4Engine = struct {
                     if (L == 0 and !ls.has_ple) {
                         std.debug.print("VK_HMX_FALLBACK_GPU chunk_toks={d} rc={d} (running prompt on GPU)\n", .{ n_tok, hmx_rc2 });
                         use_hmx_chunk = false;
+                        eng.hmx_fell_back = true;
                         eng.pos = pos0;
                         eng.cur_bank = bank0;
                         continue :layer_loop;
