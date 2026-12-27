@@ -166,12 +166,14 @@ pub fn Kernels(comptime metal: type) type {
             serial_tg32: metal.Pipeline,
             grouped: metal.Pipeline,
             wide: metal.Pipeline,
+            wide_grouped: metal.Pipeline,
             gate_up_sg: ?metal.Pipeline = null,
             down_sg: ?metal.Pipeline = null,
 
             fn deinit(q: *Q2) void {
                 if (q.down_sg) |p| p.deinit();
                 if (q.gate_up_sg) |p| p.deinit();
+                q.wide_grouped.deinit();
                 q.wide.deinit();
                 q.grouped.deinit();
                 q.serial_tg32.deinit();
@@ -260,6 +262,8 @@ pub fn Kernels(comptime metal: type) type {
             errdefer grouped.deinit();
             const wide = try metal.Pipeline.init(self.device, lib, "qwen4_q2_experts_wide", false);
             errdefer wide.deinit();
+            const wide_grouped = try metal.Pipeline.init(self.device, lib, "qwen4_q2_experts_wide_grouped", false);
+            errdefer wide_grouped.deinit();
             var gate_up_sg: ?metal.Pipeline = null;
             if (metal.Pipeline.init(self.device, lib, "qwen4_nvfp4_experts_gate_up_swiglu_sg", false)) |p| {
                 if (p.maxThreads() >= 256 and p.simdWidth() == 32) gate_up_sg = p else p.deinit();
@@ -274,7 +278,8 @@ pub fn Kernels(comptime metal: type) type {
             if (tg32.maxThreads() < 32 or tg32.simdWidth() != 32 or serial_tg32.maxThreads() < 32) return error.Qwen4MoeThreads;
             if (grouped.maxThreads() < 128 or grouped.simdWidth() != 32) return error.Qwen4MoeThreads;
             if (wide.maxThreads() < 128 or wide.simdWidth() != 32) return error.Qwen4MoeThreads;
-            self.q2 = .{ .fast = fast, .serial = serial, .tg32 = tg32, .serial_tg32 = serial_tg32, .grouped = grouped, .wide = wide, .gate_up_sg = gate_up_sg, .down_sg = down_sg };
+            if (wide_grouped.maxThreads() < 128 or wide_grouped.simdWidth() != 32) return error.Qwen4MoeThreads;
+            self.q2 = .{ .fast = fast, .serial = serial, .tg32 = tg32, .serial_tg32 = serial_tg32, .grouped = grouped, .wide = wide, .wide_grouped = wide_grouped, .gate_up_sg = gate_up_sg, .down_sg = down_sg };
         }
 
         pub fn deinit(self: *Self) void {
@@ -433,8 +438,41 @@ pub fn Kernels(comptime metal: type) type {
         }
         /// qwen4_q2_experts_wide (TF_QWEN4_Q2_WIDE): `a` and, when given, `b` (a second projection of the same shape
         /// on the same input, as the expert gate and up) in one dispatch. The caller has checked `wideFits` for each.
+        /// When `args.slots > 10` (multi-row verify, 2..4 rows) and `args.slots <= max_group_slots`, groups slots by
+        /// physical expert slot (`qwen4_nvfp4_group_slots` + `qwen4_q2_experts_wide_grouped`) so shared experts load
+        /// their 2-bit weights once across up to 4 verify rows (opt-out: TF_QWEN4_Q2_WIDE_GROUPED=0).
         pub fn encodeWide(self: *const Self, e: metal.ComputeEncoder, x: Buf, a: Projection, b: ?Projection, ids: Buf, slot_map: Buf, args: ExpertsArgs) void {
             const second = b orelse a;
+            const use_wide_grouped = args.slots > 10 and args.slots <= max_group_slots and blk: {
+                const raw = std.c.getenv("TF_QWEN4_Q2_WIDE_GROUPED");
+                break :blk if (raw) |ptr| !std.mem.eql(u8, std.mem.span(ptr), "0") else true;
+            };
+            if (use_wide_grouped) {
+                e.setPipeline(self.group_slots);
+                e.setBuffer(ids.buffer, ids.offset, 0);
+                e.setBuffer(slot_map.buffer, slot_map.offset, 1);
+                e.setBuffer(self.group_buf, 0, 2);
+                e.setBuffer(self.group_buf, group_header_bytes, 3);
+                e.setBytes(std.mem.asBytes(&args), 4);
+                e.dispatchGroups(metal.Size.of(1, 1, 1), metal.Size.of(256, 1, 1));
+                e.barrier();
+
+                e.setPipeline(self.q2.?.wide_grouped);
+                e.setBuffer(x.buffer, x.offset, 0);
+                e.setBuffer(a.w.buffer, a.w.offset, 1);
+                e.setBuffer(a.s.buffer, a.s.offset, 2);
+                e.setBuffer(a.gs.buffer, a.gs.offset, 3);
+                e.setBuffer(self.group_buf, 0, 4);
+                e.setBuffer(self.group_buf, group_header_bytes, 5);
+                e.setBuffer(a.out.buffer, a.out.offset, 6);
+                e.setBytes(std.mem.asBytes(&args), 7);
+                e.setBuffer(second.w.buffer, second.w.offset, 8);
+                e.setBuffer(second.s.buffer, second.s.offset, 9);
+                e.setBuffer(second.gs.buffer, second.gs.offset, 10);
+                e.setBuffer(second.out.buffer, second.out.offset, 11);
+                e.dispatchGroups(metal.Size.of(@intCast(@divTrunc(args.n, 16)), @intCast(args.slots), if (b != null) 2 else 1), metal.Size.of(128, 1, 1));
+                return;
+            }
             e.setPipeline(self.q2.?.wide);
             e.setBuffer(x.buffer, x.offset, 0);
             e.setBuffer(a.w.buffer, a.w.offset, 1);
