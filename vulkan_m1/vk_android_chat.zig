@@ -10,6 +10,25 @@ const inkling2_chat = @import("vk_inkling2_chat.zig");
 threadlocal var tls_anchor: u8 align(64) = 0;
 var stopped = std.atomic.Value(bool).init(false);
 var cached_engine: ?*engine_mod.VkQwen4Engine = null;
+var cached_snap: ?engine_mod.VkQwen4Engine.PrefixSnapshot = null;
+
+fn dropCachedEngine(a: std.mem.Allocator) void {
+    if (cached_snap) |*s| {
+        s.deinit(a);
+        cached_snap = null;
+    }
+    if (cached_engine) |existing| {
+        existing.deinit();
+        cached_engine = null;
+    }
+}
+
+fn envPrefixCacheMb() usize {
+    if (std.c.getenv("TF_VK_PREFIX_CACHE_MB")) |v| {
+        return std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+    }
+    return 0;
+}
 
 const Callback = *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void;
 
@@ -63,10 +82,7 @@ fn generateEntry(model: [*:0]const u8, prompt: []const u8, spans: []const templa
     run(std.mem.span(model), prompt, spans, callback, ctx) catch |err| {
         const name = @errorName(err);
         std.debug.print("VK_CHAT_ERROR {s}\n", .{name});
-        if (cached_engine) |existing| {
-            existing.deinit();
-            cached_engine = null;
-        }
+        dropCachedEngine(std.heap.c_allocator);
         dense_chat.drop();
         minicpm5_chat.drop();
         inkling2_chat.drop();
@@ -86,10 +102,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     // Small dense checkpoints (Llama architecture such as MiniCPM5-2B, LFM3) run on their own engine; only one
     // engine holds GPU memory at a time.
     if (dense_chat.isDenseModel(a, io, model)) {
-        if (cached_engine) |existing| {
-            existing.deinit();
-            cached_engine = null;
-        }
+        dropCachedEngine(a);
         minicpm5_chat.drop();
         inkling2_chat.drop();
         return dense_chat.run(a, io, model, prompt, spans, callback, ctx, &stopped);
@@ -97,20 +110,14 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     dense_chat.drop();
 
     if (minicpm5_chat.isMiniCpm5Model(a, io, model)) {
-        if (cached_engine) |existing| {
-            existing.deinit();
-            cached_engine = null;
-        }
+        dropCachedEngine(a);
         inkling2_chat.drop();
         return minicpm5_chat.run(a, io, model, prompt, spans, callback, ctx, &stopped);
     }
     minicpm5_chat.drop();
 
     if (inkling2_chat.isInkling2Model(a, io, model)) {
-        if (cached_engine) |existing| {
-            existing.deinit();
-            cached_engine = null;
-        }
+        dropCachedEngine(a);
         return inkling2_chat.run(a, io, model, prompt, spans, callback, ctx, &stopped);
     }
     inkling2_chat.drop();
@@ -122,7 +129,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     const want_max_ctx: u32 = blk: {
         if (std.c.getenv("TF_VK_MAX_CTX")) |v| {
             const parsed = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 2048;
-            break :blk @max(@as(u32, 256), @min(@as(u32, 4096), parsed));
+            break :blk @max(@as(u32, 256), @min(@as(u32, 16384), parsed));
         }
         break :blk 2048;
     };
@@ -155,8 +162,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             {
                 break :blk existing;
             }
-            existing.deinit();
-            cached_engine = null;
+            dropCachedEngine(a);
         }
         const created = try engine_mod.VkQwen4Engine.open(a, io, model, want_max_ctx);
         cached_engine = created;
@@ -164,25 +170,88 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     };
     const t_loaded = nowNs();
 
-    // Multi-turn KV/GDN prefix reuse: if the new prompt extends the exact stepped token history,
-    // skip reset() and only prefill the new suffix tokens!
+    const eos_im_end = tokenizer.specialTokenId("<|im_end|>");
+    const eos_eot = tokenizer.specialTokenId("<|endoftext|>");
+
+    // Multi-turn KV/GDN prefix reuse + single-slot system-message snapshot cache.
     var prefill_start: usize = 0;
+    var snap_status: []const u8 = "off";
+    var snap_mb: usize = 0;
+    var want_save_snap_at: usize = 0;
     const prev_len: usize = eng.stepped_len;
+    const prefix_budget_bytes: usize = envPrefixCacheMb() * 1024 * 1024;
     const disable_reuse = blk: {
         if (std.c.getenv("TF_VK_DISABLE_PREFIX_REUSE")) |v| break :blk std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1';
         break :blk false;
     };
+    const unit_tok: usize = if (eng.has_mtp) 2 else 1;
+    const sys_end: usize = blk: {
+        if (prefix_budget_bytes == 0 or disable_reuse) break :blk 0;
+        const im_end = eos_im_end orelse break :blk 0;
+        // Qwen4's template emits a leading "<|im_start|>system\nReasoning effort..." block before the
+        // caller's own "<|im_start|>system\n..." block. Count consecutive leading system blocks in
+        // `prompt` so we snapshot after the last system+tools <|im_end|>, not after the tiny header.
+        const sys_hdr = "<|im_start|>system";
+        const end_tag = "<|im_end|>";
+        var sys_blocks: usize = 0;
+        var p_cur: usize = 0;
+        while (std.mem.startsWith(u8, prompt[p_cur..], sys_hdr)) {
+            const close = std.mem.indexOfPos(u8, prompt, p_cur + sys_hdr.len, end_tag) orelse break;
+            sys_blocks += 1;
+            p_cur = close + end_tag.len;
+            while (p_cur < prompt.len and (prompt[p_cur] == '\n' or prompt[p_cur] == '\r')) p_cur += 1;
+        }
+        if (sys_blocks == 0) break :blk 0;
+        var seen_ends: usize = 0;
+        var raw_end: usize = 0;
+        for (ids, 0..) |t, idx| {
+            if (t == im_end) {
+                seen_ends += 1;
+                if (seen_ends == sys_blocks) {
+                    raw_end = idx + 1;
+                    if (raw_end < ids.len) {
+                        const next_t = ids[raw_end];
+                        if (next_t == 198 or next_t == 271) raw_end += 1;
+                    }
+                    break;
+                }
+            }
+        }
+        const aligned = (raw_end / unit_tok) * unit_tok;
+        if (aligned >= 64 and aligned + 1 < ids.len) break :blk aligned;
+        break :blk 0;
+    };
+
+    if (prefix_budget_bytes == 0) {
+        if (cached_snap) |*old| {
+            old.deinit(a);
+            cached_snap = null;
+        }
+    }
+
     if (!disable_reuse and prev_len > 0 and ids.len > prev_len and std.mem.eql(u32, ids[0..prev_len], eng.stepped_ids[0..prev_len]) and (!eng.has_mtp or eng.mtp_pos + 1 == prev_len)) {
         prefill_start = prev_len;
+        snap_status = "live";
         if (eng.has_mtp) {
             try eng.mtpAbsorbSaved(ids[prefill_start]);
         }
+    } else if (!disable_reuse and prefix_budget_bytes > 0 and cached_snap != null and cached_snap.?.engine_ptr == eng and ids.len > cached_snap.?.len + 1 and std.mem.eql(u32, ids[0 .. cached_snap.?.len + 1], cached_snap.?.ids)) {
+        eng.restoreSnapshot(&cached_snap.?);
+        prefill_start = cached_snap.?.len;
+        snap_mb = cached_snap.?.total_bytes / (1024 * 1024);
+        snap_status = "hit";
     } else {
         eng.reset();
+        if (sys_end >= 64) {
+            if (eng.prefillChunkTokens() > 0) {
+                want_save_snap_at = sys_end;
+                snap_status = "miss";
+            } else {
+                snap_status = "needs_chunk";
+            }
+        }
     }
 
-    const eos_im_end = tokenizer.specialTokenId("<|im_end|>");
-    const eos_eot = tokenizer.specialTokenId("<|endoftext|>");
     const isEos = struct {
         fn check(t: u32, e1: ?u32, e2: ?u32) bool {
             if (e1) |v| if (t == v) return true;
@@ -259,6 +328,29 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         const n_new = ids.len - prefill_start;
         const body = if (eng.has_mtp) 2 * ((n_new - 1) / 2) else n_new - 1;
         const body_end = prefill_start + body;
+        if (want_save_snap_at > ck_i and want_save_snap_at <= body_end) {
+            while (ck_i < want_save_snap_at) {
+                if (stopped.load(.acquire)) return;
+                const n = @min(chunk_max, want_save_snap_at - ck_i);
+                try eng.prefillChunk(ids[ck_i .. ck_i + n], ids[ck_i + n]);
+                ck_i += n;
+            }
+            if (cached_snap) |*old| {
+                old.deinit(a);
+                cached_snap = null;
+            }
+            if (eng.saveSnapshot(a, ids, want_save_snap_at, prefix_budget_bytes)) |maybe_snap| {
+                if (maybe_snap) |new_snap| {
+                    cached_snap = new_snap;
+                    snap_mb = new_snap.total_bytes / (1024 * 1024);
+                    snap_status = "saved";
+                } else {
+                    snap_status = "over_budget";
+                }
+            } else |_| {
+                snap_status = "oom";
+            }
+        }
         while (ck_i < body_end) {
             if (stopped.load(.acquire)) return;
             const n = @min(chunk_max, body_end - ck_i);
@@ -320,10 +412,12 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     const t_prefilled = nowNs();
     const prefill_ms = (t_prefilled - t_loaded) / 1_000_000;
     const prefill_tps: f64 = if (prefill_ms > 0) @as(f64, @floatFromInt(ids.len - prefill_start)) * 1000.0 / @as(f64, @floatFromInt(prefill_ms)) else 0.0;
-    std.debug.print("VK_CHAT_PROFILE load_ms={d} prefill_tokens={d} prefix_reused={d} prefill_ms={d} prefill_tps={d:.2} mtp={d} prefill_chunk={d} chunked_tokens={d} prefill_expert_loads={d}\n", .{
+    std.debug.print("VK_CHAT_PROFILE load_ms={d} prefill_tokens={d} prefix_reused={d} prefix_snap={s} prefix_snap_mb={d} prefill_ms={d} prefill_tps={d:.2} mtp={d} prefill_chunk={d} chunked_tokens={d} prefill_expert_loads={d}\n", .{
         (t_loaded - t_load0) / 1_000_000,
         ids.len - prefill_start,
         prefill_start,
+        snap_status,
+        snap_mb,
         prefill_ms,
         prefill_tps,
         @intFromBool(eng.has_mtp),
