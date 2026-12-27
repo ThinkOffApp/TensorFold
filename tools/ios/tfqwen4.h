@@ -1,6 +1,7 @@
 // C entry of libtfqwen4.a (zig/qwen4_app_lib.zig). Set TF_QWEN4_ROUTED=1, TF_QWEN4_RESIDENT_Q8=1 and
 // TF_QWEN4_EXPERT_CACHE_MB in the environment (setenv) before the first call. Optional: TF_QWEN4_SYSTEM, a system
-// message that heads every chat conversation (unset: none).
+// message that heads every chat conversation (unset: none). Optional: TF_QWEN4_PREFIX_CACHE_MB, integer MiB
+// budget for the single-slot prefix snapshot cache (unset or 0: disabled).
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -53,7 +54,9 @@ int tf_qwen4_tool_result(TFQwen4Session *session, const char *text, size_t text_
 // Optional, after tf_qwen4_open, tf_qwen4_reset or a turn: prefills what the next turn starts with whatever the user
 // says (the system message TF_QWEN4_SYSTEM of a new conversation, the closing ids of the last reply, the opening of
 // the user message), so that turn prefills only the user's message. Returns 0 on success, also when there was
-// nothing to prefill (stats->prompt_tokens is then 0). Same thread rule as the other session calls.
+// nothing to prefill (stats->prompt_tokens is then 0). When TF_QWEN4_PREFIX_CACHE_MB is set and the rendered
+// prefix matches the saved snapshot, restores the stream via GPU copy and returns 0 with stats->prompt_tokens == 0
+// and stats->context_tokens set to the restored prefix length. Same thread rule as the other session calls.
 int tf_qwen4_prime(TFQwen4Session *session, TFQwen4Stats *stats);
 // Forgets the conversation; the model stays loaded. Returns 0 on success.
 int tf_qwen4_reset(TFQwen4Session *session);

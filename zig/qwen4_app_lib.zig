@@ -10,6 +10,7 @@ const G = F.metal_gpu.Gpu(M);
 const B = G.Storage;
 const E = F.engine.Engine(G);
 const Draft = F.mtp_gpu.Draft(G);
+const Snap = F.snapshot.Snapshot(B);
 const Mini = @import("qwen4").minicpm5_app;
 const MiniEngine = Mini.engine.Engine(M);
 const SmallDense = @import("small_dense");
@@ -293,6 +294,13 @@ pub const Session = struct {
     draft_check: ?[3]u64 = null,
     /// Which of the head's guesses get a second row (TF_QWEN4_MTP_MIN_P), and how likely each is to land.
     gate: F.mtp_gate.Gate = .{},
+    /// Opt-in single-slot prefix snapshot budget in bytes (`TF_QWEN4_PREFIX_CACHE_MB`, 0 = off).
+    prefix_budget: u64 = 0,
+    /// Cached snapshot of the rendered prefix ending right before the first user message's content.
+    prefix_snap: ?Snap = null,
+    /// Rendered bytes (`said`) and `open` offset corresponding to `prefix_snap`.
+    prefix_said: []u8 = &.{},
+    prefix_open: usize = 0,
 };
 
 fn setError(stats: *Stats, err: anyerror) void {
@@ -419,8 +427,28 @@ fn openSession(dir: []const u8, context: usize, stats: *Stats) !*Session {
         try s.e.tapStreams(context);
         s.mtp = m;
     }
+    s.prefix_budget = prefixBudgetFromEnv();
     stats.load_seconds = now() - t0;
     return s;
+}
+
+fn prefixBudgetFromEnv() u64 {
+    const raw = std.c.getenv("TF_QWEN4_PREFIX_CACHE_MB") orelse return 0;
+    const mb = std.fmt.parseInt(u64, std.mem.span(raw), 10) catch return 0;
+    return mb *| (1024 * 1024);
+}
+
+fn clearPrefixSnap(s: *Session) void {
+    if (s.prefix_snap) |snap_val| {
+        var snap = snap_val;
+        s.prefix_snap = null;
+        snap.close() catch snap.deinitDrained();
+    }
+    if (s.prefix_said.len > 0) {
+        s.a.free(s.prefix_said);
+        s.prefix_said = &.{};
+    }
+    s.prefix_open = 0;
 }
 
 /// Reloads `s.system` from `TF_QWEN4_SYSTEM` on `s.a`, keeping the previous slice intact on allocation failure.
@@ -1273,7 +1301,27 @@ fn primeStream(s: *Session, stats: *Stats) !void {
         try ids.appendSlice(ta, try encodeRange(s, ta, rendered, s.said.items.len, end));
     }
     if (ids.items.len == 0) return;
-    if (fresh) try resetStream(s);
+    if (fresh) {
+        if (s.prefix_snap != null and s.prefix_open == from and std.mem.eql(u8, s.prefix_said, rendered.s[0..end])) {
+            try resetStream(s);
+            const restored = blk: {
+                s.prefix_snap.?.restore(&s.slot.state, s.prefix_snap.?.key) catch break :blk false;
+                s.b.drain() catch break :blk false;
+                break :blk true;
+            };
+            if (restored) {
+                s.said.clearRetainingCapacity();
+                s.pending.clearRetainingCapacity();
+                try s.said.appendSlice(a, rendered.s[0..end]);
+                s.open = from;
+                stats.prompt_tokens = 0;
+                stats.context_tokens = @intCast(s.slot.state.pos);
+                return;
+            }
+            clearPrefixSnap(s);
+        }
+        try resetStream(s);
+    }
     if (s.slot.state.pos + ids.items.len + 2 > s.context) return;
     s.last_prompt.clearRetainingCapacity();
     try s.last_prompt.appendSlice(a, ids.items);
@@ -1290,6 +1338,30 @@ fn primeStream(s: *Session, stats: *Stats) !void {
     try s.said.appendSlice(a, rendered.s[0..end]);
     s.open = from;
     stats.context_tokens = @intCast(s.slot.state.pos);
+    if (fresh and s.prefix_budget > 0 and s.slot.state.pos > 0) {
+        var key: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(s.said.items, &key, .{});
+        clearPrefixSnap(s);
+        if (Snap.open(s.a, &s.slot.state, key, s.prefix_budget)) |opened| {
+            var snap = opened;
+            const ok = blk: {
+                snap.capture(&s.slot.state, key) catch break :blk false;
+                s.b.drain() catch break :blk false;
+                break :blk true;
+            };
+            if (ok) {
+                if (s.a.dupe(u8, s.said.items)) |said_copy| {
+                    s.prefix_said = said_copy;
+                    s.prefix_open = from;
+                    s.prefix_snap = snap;
+                } else |_| {
+                    snap.close() catch snap.deinitDrained();
+                }
+            } else {
+                snap.close() catch snap.deinitDrained();
+            }
+        } else |_| {}
+    }
 }
 
 /// Optional, after tf_qwen4_open, tf_qwen4_reset or a turn: prefills what the next turn starts with whatever the
@@ -1386,6 +1458,7 @@ pub export fn tf_qwen4_close(s: *Session) void {
     const pool = M.objc.Pool.push();
     defer pool.pop();
     clearVision(s);
+    clearPrefixSnap(s);
     clearConversation(s);
     if (s.system.len > 0) s.a.free(s.system);
     s.system = &.{};
@@ -1541,4 +1614,167 @@ test "resetConversation refreshes TF_QWEN4_SYSTEM without leaking" {
     try std.testing.expectEqual(@as(c_int, 0), setenv("TF_QWEN4_SYSTEM", "Phone tools: set_timer", 1));
     try resetConversation(&s);
     try std.testing.expectEqualStrings("Phone tools: set_timer", s.system);
+}
+
+test "prefixBudgetFromEnv and clearPrefixSnap manage budget and prefix_said without leaking" {
+    const a = std.testing.allocator;
+    const prev = if (std.c.getenv("TF_QWEN4_PREFIX_CACHE_MB")) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer {
+        if (prev) |p| {
+            _ = setenv("TF_QWEN4_PREFIX_CACHE_MB", p.ptr, 1);
+            a.free(p);
+        } else {
+            _ = unsetenv("TF_QWEN4_PREFIX_CACHE_MB");
+        }
+    }
+
+    _ = unsetenv("TF_QWEN4_PREFIX_CACHE_MB");
+    try std.testing.expectEqual(@as(u64, 0), prefixBudgetFromEnv());
+
+    _ = setenv("TF_QWEN4_PREFIX_CACHE_MB", "invalid", 1);
+    try std.testing.expectEqual(@as(u64, 0), prefixBudgetFromEnv());
+
+    _ = setenv("TF_QWEN4_PREFIX_CACHE_MB", "256", 1);
+    try std.testing.expectEqual(@as(u64, 256 * 1024 * 1024), prefixBudgetFromEnv());
+
+    var s: Session = .{
+        .a = a,
+        .threaded = .init_single_threaded,
+        .device = undefined,
+        .queue = undefined,
+        .commands = undefined,
+        .b = undefined,
+        .e = undefined,
+        .slot = undefined,
+        .tok = undefined,
+        .compiled = undefined,
+        .arena = .init(a),
+        .specials = .{ .object = .empty },
+        .eos = &.{},
+        .im_end = 0,
+        .context = 4096,
+        .rng = 1,
+    };
+    defer s.arena.deinit();
+
+    // Clearing when empty is a no-op.
+    clearPrefixSnap(&s);
+    try std.testing.expectEqual(@as(usize, 0), s.prefix_said.len);
+
+    // Clearing when populated frees prefix_said and resets prefix_open.
+    s.prefix_said = try a.dupe(u8, "<|im_start|>system\nhello<|im_end|>\n<|im_start|>user\n");
+    s.prefix_open = 12;
+    clearPrefixSnap(&s);
+    try std.testing.expectEqual(@as(usize, 0), s.prefix_said.len);
+    try std.testing.expectEqual(@as(usize, 0), s.prefix_open);
+    try std.testing.expect(s.prefix_snap == null);
+}
+
+test "prefix snapshot save and restore preserves exact Metal state and frees cleanly" {
+    const a = std.testing.allocator;
+    const pool = M.objc.Pool.push();
+    defer pool.pop();
+    var device = M.Device.init() catch return error.SkipZigTest;
+    defer device.deinit();
+    var queue = try device.queue();
+    defer queue.deinit();
+    var commands = M.CommandSession.init(a, queue);
+    defer commands.deinit() catch {};
+    var b: B = .{ .device = device, .queue = queue, .commands = &commands };
+
+    var p: F.Problem = .{};
+    var c = try F.config.parse(a, @embedFile("src/families/qwen4/fixtures/tiny-dense.json"), &p);
+    defer c.deinit();
+
+    var cold = try F.state.State(B).open(a, &b, &c, 32, 4, std.math.maxInt(u64));
+    defer cold.close() catch unreachable;
+    var restored = try F.state.State(B).open(a, &b, &c, 32, 4, std.math.maxInt(u64));
+    defer restored.close() catch unreachable;
+
+    try cold.reset();
+    try restored.reset();
+    try b.drain();
+
+    // Advance stream history to prefix_tokens.len, then fill active state and KV prefix with non-zero patterns.
+    const prefix_tokens = [_]u32{ 11, 22, 27 };
+    try cold.begin(prefix_tokens.len);
+    for (cold.layout.layers[0..cold.layout.count], 0..) |layer, li| {
+        if (layer.conv.bytes != 0 or layer.ple.bytes != 0) try cold.captured(li);
+    }
+    try cold.advanced(&prefix_tokens);
+    try cold.keep(prefix_tokens.len);
+    try b.drain();
+
+    const cold_bytes = cold.buffer.contents()[0..cold.bytes];
+    for (cold_bytes[cold.layout.kv_bytes..][0..cold.layout.state_bytes], 0..) |*byte, i| {
+        byte.* = @truncate(i *% 31 +% 7);
+    }
+    for (cold.layout.layers[0..cold.layout.count], 0..) |layer, li| {
+        if (layer.key.bytes == 0) continue;
+        const kv_len = prefix_tokens.len * c.kv_heads * c.head_dim * 2;
+        const idx_len = prefix_tokens.len * c.index_dim * 2;
+        const pool_len = prefix_tokens.len / c.index_ratio * c.index_dim * 2;
+        @memset(cold_bytes[layer.key.offset..][0..kv_len], @intCast(41 + li));
+        @memset(cold_bytes[layer.value.offset..][0..kv_len], @intCast(53 + li));
+        @memset(cold_bytes[layer.index.offset..][0..idx_len], @intCast(67 + li));
+        @memset(cold_bytes[layer.pooled.offset..][0..pool_len], @intCast(79 + li));
+    }
+    try std.testing.expect(cold_bytes[cold.layout.kv_bytes] != 0);
+
+    var key: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("<|im_start|>system\nhello<|im_end|>\n<|im_start|>user\n", &key, .{});
+    const budget = try Snap.charge(&cold);
+    var snap = try Snap.open(a, &cold, key, budget);
+    try snap.capture(&cold, key);
+    try b.drain();
+
+    try snap.restore(&restored, key);
+    try b.drain();
+
+    try std.testing.expectEqual(cold.pos, restored.pos);
+    try std.testing.expectEqualSlices(u32, cold.history(), restored.history());
+    const rest_bytes = restored.buffer.contents()[0..restored.bytes];
+    try std.testing.expectEqualSlices(
+        u8,
+        cold_bytes[cold.layout.kv_bytes..][0..cold.layout.state_bytes],
+        rest_bytes[restored.layout.kv_bytes..][0..restored.layout.state_bytes],
+    );
+    for (cold.layout.layers[0..cold.layout.count], restored.layout.layers[0..restored.layout.count]) |cl, rl| {
+        if (cl.key.bytes == 0) continue;
+        const kv_len = prefix_tokens.len * c.kv_heads * c.head_dim * 2;
+        const idx_len = prefix_tokens.len * c.index_dim * 2;
+        const pool_len = prefix_tokens.len / c.index_ratio * c.index_dim * 2;
+        try std.testing.expectEqualSlices(u8, cold_bytes[cl.key.offset..][0..kv_len], rest_bytes[rl.key.offset..][0..kv_len]);
+        try std.testing.expectEqualSlices(u8, cold_bytes[cl.value.offset..][0..kv_len], rest_bytes[rl.value.offset..][0..kv_len]);
+        try std.testing.expectEqualSlices(u8, cold_bytes[cl.index.offset..][0..idx_len], rest_bytes[rl.index.offset..][0..idx_len]);
+        try std.testing.expectEqualSlices(u8, cold_bytes[cl.pooled.offset..][0..pool_len], rest_bytes[rl.pooled.offset..][0..pool_len]);
+    }
+
+    // Verify clearPrefixSnap releases a live Metal snapshot and metadata without leaking.
+    var s: Session = .{
+        .a = a,
+        .threaded = .init_single_threaded,
+        .device = device,
+        .queue = queue,
+        .commands = commands,
+        .b = b,
+        .e = undefined,
+        .slot = undefined,
+        .tok = undefined,
+        .compiled = undefined,
+        .arena = .init(a),
+        .specials = .{ .object = .empty },
+        .eos = &.{},
+        .im_end = 0,
+        .context = 32,
+        .rng = 1,
+        .prefix_snap = snap,
+        .prefix_said = try a.dupe(u8, "<|im_start|>system\nhello<|im_end|>\n<|im_start|>user\n"),
+        .prefix_open = 12,
+    };
+    defer s.arena.deinit();
+    clearPrefixSnap(&s);
+    try std.testing.expect(s.prefix_snap == null);
+    try std.testing.expectEqual(@as(usize, 0), s.prefix_said.len);
+    try std.testing.expectEqual(@as(usize, 0), s.prefix_open);
 }
