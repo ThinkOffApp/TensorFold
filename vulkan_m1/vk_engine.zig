@@ -2657,7 +2657,23 @@ pub fn envCacheMb() ?usize {
     return null;
 }
 
-fn pickSafeCacheMb(_: std.Io, _: std.mem.Allocator, q4_mode: bool, hmx_prefill: bool, exp_q2: bool) usize {
+/// TF_VK_PREFIX_CACHE_MB: memory budget for one prompt snapshot (PrefixSnapshot). 0 or unset = off.
+pub fn envPrefixCacheMb() usize {
+    if (std.c.getenv("TF_VK_PREFIX_CACHE_MB")) |v| {
+        return std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+    }
+    return 0;
+}
+
+/// MB the engine takes beyond what safeCacheMb's reserve was sized for: the KV caches of a context above 2048
+/// tokens (`kv_token_bytes` for each token) and the prompt snapshot, which is never larger than its KV plus 256 MB.
+fn extraReserveMb(kv_token_bytes: usize, max_ctx: usize, snapshot_budget_mb: usize) usize {
+    const mib: usize = 1024 * 1024;
+    const kv_mb = (kv_token_bytes * max_ctx + mib - 1) / mib;
+    return (kv_token_bytes * (max_ctx -| 2048) + mib - 1) / mib + @min(snapshot_budget_mb, kv_mb + 256);
+}
+
+fn pickSafeCacheMb(q4_mode: bool, hmx_prefill: bool, exp_q2: bool, extra_mb: usize) usize {
     if (envCacheMb()) |v| return v;
     const fd = std.c.open("/proc/meminfo", .{ .ACCMODE = .RDONLY });
     if (fd < 0) return 1280;
@@ -2681,6 +2697,11 @@ fn pickSafeCacheMb(_: std.Io, _: std.mem.Allocator, q4_mode: bool, hmx_prefill: 
             if (tok_it.next()) |kb_s| avail_mb = (std.fmt.parseInt(usize, kb_s, 10) catch 0) / 1024;
         }
     }
+    return safeCacheMb(total_mb, avail_mb, q4_mode, hmx_prefill, exp_q2, extra_mb);
+}
+
+/// Expert cache size for a phone with `total_mb` of memory, `avail_mb` of it free. `extra_mb`: see extraReserveMb.
+fn safeCacheMb(total_mb: usize, avail_mb: usize, q4_mode: bool, hmx_prefill: bool, exp_q2: bool, extra_mb: usize) usize {
     if (avail_mb > 0) {
         // With Q4_ALL dense (~1.1 GB) + 2048-ctx KV (~180 MB) + tokenizer (~80 MB), 16 GB phones fit 4608 MB cleanly.
         // On 12 GB phones (total_mb < 13500) with HMX (+860 MB ION weights), cap expert cache at 3584 MB
@@ -2692,12 +2713,26 @@ fn pickSafeCacheMb(_: std.Io, _: std.mem.Allocator, q4_mode: bool, hmx_prefill: 
         // The NPU's ~860 MB of ION weights are there whenever HMX prefill is on, whatever the phone's size.
         const hmx_res: usize = if (hmx_prefill) 900 else 0;
         const base_res: usize = if (is_8gb) (if (q4_mode) @as(usize, 1600) else 2500) else (if (q4_mode) @as(usize, 1200) else 2500);
-        const reserve: usize = base_res + hmx_res;
+        const reserve: usize = base_res + hmx_res + extra_mb;
         const floor_mb: usize = if (is_8gb) 384 else 512;
         if (avail_mb <= reserve + floor_mb) return floor_mb;
         return @min(cap, avail_mb - reserve);
     }
     return 1280;
+}
+
+test "the automatic expert cache leaves room for a larger context and the prompt snapshot" {
+    const kv: usize = 11 * 2 * 512 * 2; // Qwen4-35B: 10 attention layers and the draft head, 22 KB a token
+    try std.testing.expectEqual(@as(usize, 0), extraReserveMb(kv, 2048, 0));
+    try std.testing.expectEqual(@as(usize, 0), extraReserveMb(kv, 256, 0));
+    try std.testing.expectEqual(@as(usize, 308), extraReserveMb(kv, 16384, 0));
+    try std.testing.expectEqual(@as(usize, 308 + 340), extraReserveMb(kv, 16384, 340));
+    try std.testing.expectEqual(@as(usize, 44 + 256), extraReserveMb(kv, 2048, 1_000_000)); // no snapshot is that large
+    // Limited by free memory: the cache gives up what the others take. Limited by the cap: it stays.
+    try std.testing.expectEqual(@as(usize, 3800), safeCacheMb(11500, 5000, true, false, true, 0));
+    try std.testing.expectEqual(@as(usize, 3800 - 648), safeCacheMb(11500, 5000, true, false, true, 648));
+    try std.testing.expectEqual(@as(usize, 7680), safeCacheMb(15500, 12000, true, false, true, 648));
+    try std.testing.expectEqual(@as(usize, 512), safeCacheMb(11500, 2000, true, false, true, 648));
 }
 
 pub const VkQwen4Engine = struct {
@@ -2844,7 +2879,12 @@ pub const VkQwen4Engine = struct {
             }
             break :blk true;
         };
-        const cache_mb = pickSafeCacheMb(io, a, q4_mode, envHmxPrefill() and envPrefillChunk() > 0, exp_bits == 2);
+        var n_kv: usize = 1; // the draft head; the attention layers come on top
+        for (mc.kinds[0..mc.layers]) |kind| n_kv += @intFromBool(kind != .linear_attention);
+        const kv_token_bytes: usize = n_kv * 2 * @as(usize, @intCast(mc.kv_heads)) * @as(usize, @intCast(mc.head_dim)) * 2;
+        const snapshot_mb: usize = if (envPrefillChunk() > 0) envPrefixCacheMb() else 0;
+        const extra_mb = extraReserveMb(kv_token_bytes, @max(@as(u32, 256), max_ctx_in), snapshot_mb);
+        const cache_mb = pickSafeCacheMb(q4_mode, envHmxPrefill() and envPrefillChunk() > 0, exp_bits == 2, extra_mb);
         const ec_plan = ExpertCache.plan(cache_mb, @intCast(mc.intermediate), @intCast(mc.hidden), exp_bits);
         const use_4bank: bool = ec_plan.n_banks == 4;
 

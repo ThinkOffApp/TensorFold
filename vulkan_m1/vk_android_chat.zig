@@ -23,13 +23,6 @@ fn dropCachedEngine(a: std.mem.Allocator) void {
     }
 }
 
-fn envPrefixCacheMb() usize {
-    if (std.c.getenv("TF_VK_PREFIX_CACHE_MB")) |v| {
-        return std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
-    }
-    return 0;
-}
-
 /// Length of the chunk that holds token i when tokens base..end are read `chunk` at a time.
 fn chunkLen(i: usize, base: usize, chunk: usize, end: usize) usize {
     const first = i - (i - base) % chunk;
@@ -196,7 +189,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     var snap_mb: usize = 0;
     var want_save_snap_at: usize = 0;
     const prev_len: usize = eng.stepped_len;
-    const prefix_budget_bytes: usize = envPrefixCacheMb() *| (1024 * 1024);
+    const prefix_budget_bytes: usize = engine_mod.envPrefixCacheMb() *| (1024 * 1024);
     const disable_reuse = blk: {
         if (std.c.getenv("TF_VK_DISABLE_PREFIX_REUSE")) |v| break :blk std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1';
         break :blk false;
@@ -261,6 +254,10 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         prefill_start = cached_snap.?.len;
         snap_mb = cached_snap.?.total_bytes / (1024 * 1024);
         snap_status = "hit";
+        // These system messages go on after the saved ones (a tool list, say): save the longer state in its place.
+        if (sys_end > prefill_start and canCut(eng, ids.len, sys_end) and eng.snapshotBytes(sys_end) <= prefix_budget_bytes) {
+            want_save_snap_at = sys_end;
+        }
     } else {
         eng.reset();
         if (sys_end >= 64) {
