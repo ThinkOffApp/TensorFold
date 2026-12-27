@@ -48,6 +48,15 @@ pub fn renderMode(a: std.mem.Allocator, io: std.Io, dir: []const u8, json: []con
         const first = messages.value.array.items[0];
         if (first == .object) {
             tools = first.object.get("lab_tools") orelse .null;
+            // The app omits this field for the original High and Off defaults.
+            if (first.object.get("lab_reasoning_effort")) |effort| {
+                if (effort != .string or
+                    !(std.mem.eql(u8, effort.string, "low") or std.mem.eql(u8, effort.string, "xhigh")) or
+                    std.mem.indexOf(u8, text, "reasoning_effort") == null or
+                    std.mem.indexOf(u8, text, "Thinking effort level") != null)
+                    return error.InvalidChatMessages;
+                try context.put(temp, "reasoning_effort", effort);
+            }
             if (first.object.get("enable_thinking")) |option| {
                 if (option != .bool) return error.InvalidChatMessages;
                 enable_thinking = enable_thinking or option.bool;
