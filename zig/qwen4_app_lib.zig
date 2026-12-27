@@ -1058,9 +1058,10 @@ fn chatTurn(s: *Session, role: []const u8, text: []const u8, image: ?ImageInput,
     var draft_idx: usize = 0;
     // Rows of that pass the stream has kept already (TF_QWEN4_MTP_CHECK reads the pair as two forwards, else 0).
     var pair_kept: usize = 0;
-    // The head's probability for the first drafted token.
-    var pair_p: f32 = 0;
+    // The head's probability for each drafted token in the active chain.
+    var draft_ps: [F.mtp_gpu.max_depth]f32 = @splat(0);
     const chain_min_p = F.mtp_gpu.chainMinPFromEnv();
+    const mtp_adapt = F.mtp_gpu.adaptFromEnv();
     if (s.draft != null) s.slot.state.bank() catch |err| {
         resetStream(s) catch {};
         return err;
@@ -1116,7 +1117,7 @@ fn chatTurn(s: *Session, role: []const u8, text: []const u8, image: ?ImageInput,
             if (draft_len > 0) {
                 if (draft_idx + 1 < draft_len and draft_tokens[draft_idx + 1] == token) {
                     draft_idx += 1;
-                    if (draft_idx == 1) s.gate.land(pair_p);
+                    s.gate.land(draft_ps[draft_idx - 1]);
                     stats.accepted += 1;
                     fed_decode += 1;
                     logits = if (draft_idx + 1 < draft_len)
@@ -1140,21 +1141,30 @@ fn chatTurn(s: *Session, role: []const u8, text: []const u8, image: ?ImageInput,
             var chain: [F.mtp_gpu.max_depth]F.mtp_gpu.Guess = undefined;
             var n_draft: usize = 0;
             var guessed_any = false;
-            if (room_left > 0 and (d.depth > 1 or s.gate.ask())) {
-                if (d.depth > 1) {
+            var head_steps: usize = 0;
+            if (room_left > 0 and ((d.depth > 1 and !mtp_adapt) or s.gate.ask())) {
+                if (d.depth > 1 and mtp_adapt) {
+                    n_draft = d.guessChainGated(token, @min(d.depth, room_left), chain_min_p, &s.gate, &chain, &guessed_any, &head_steps) catch |err| {
+                        resetStream(s) catch {};
+                        return err;
+                    };
+                    if (n_draft > 0) {
+                        if (s.e.weights.expert_cache) |ec| ec.second_chance = @intFromFloat(@round(s.gate.chance(chain[0].p) * 100));
+                    }
+                } else if (d.depth > 1) {
                     n_draft = d.guessChain(token, @min(d.depth, room_left), chain_min_p, &chain) catch |err| {
                         resetStream(s) catch {};
                         return err;
                     };
                     guessed_any = n_draft > 0;
-                    if (n_draft > 0) pair_p = chain[0].p;
+                    head_steps = n_draft;
                 } else if (d.guess(token) catch |err| {
                     resetStream(s) catch {};
                     return err;
                 }) |g| {
                     guessed_any = true;
+                    head_steps = 1;
                     if (s.e.weights.expert_cache) |ec| ec.second_chance = @intFromFloat(@round(s.gate.chance(g.p) * 100));
-                    pair_p = g.p;
                     if (s.gate.draft(g.p)) {
                         chain[0] = g;
                         n_draft = 1;
@@ -1165,7 +1175,10 @@ fn chatTurn(s: *Session, role: []const u8, text: []const u8, image: ?ImageInput,
             s.e.streams_tap.?.rows = 0;
             if (n_draft > 0) {
                 draft_tokens[0] = token;
-                for (0..n_draft) |k| draft_tokens[1 + k] = chain[k].token;
+                for (0..n_draft) |k| {
+                    draft_tokens[1 + k] = chain[k].token;
+                    draft_ps[k] = chain[k].p;
+                }
                 const total_rows = 1 + n_draft;
                 s.e.forward(&.{.{ .state = &s.slot.state, .tokens = draft_tokens[0..total_rows] }}, Draft.First{ .to = d.first, .len = vocab * 2 }, &p) catch |err| {
                     resetStream(s) catch {};
@@ -1198,7 +1211,8 @@ fn chatTurn(s: *Session, role: []const u8, text: []const u8, image: ?ImageInput,
                 logits = @ptrCast(@alignCast(s.slot.last.contents()));
             }
             const t_end = now();
-            s.gate.passed(n_draft > 0, if (guessed_any) t_pass - t_head else null, t_end - t_pass);
+            const head_step_s: ?f64 = if (guessed_any and head_steps > 0) (t_pass - t_head) / @as(f64, @floatFromInt(head_steps)) else null;
+            s.gate.passedRows(n_draft, head_step_s, t_end - t_pass);
             if (tally.on) tally.pass(n_draft > 0, guessed_any, t_pass - t_head, t_end - t_pass);
             stats.passes += 1;
             fed_decode += 1;

@@ -28,6 +28,7 @@ const layout_ = @import("state_layout.zig");
 const math = @import("mtp_math.zig");
 const host = @import("mtp_head.zig");
 const experts_file = @import("mtp_experts.zig");
+const mtp_gate = @import("mtp_gate.zig");
 
 pub fn on() bool {
     const raw = std.c.getenv("TF_QWEN4_MTP") orelse return false;
@@ -49,6 +50,13 @@ pub fn chainMinPFromEnv() f32 {
     const raw = std.c.getenv("TF_QWEN4_MTP_CHAIN_MIN_P") orelse return 0.25;
     const v = std.fmt.parseFloat(f32, std.mem.span(raw)) catch 0.25;
     return std.math.clamp(v, 0.0, 1.0);
+}
+
+/// TF_QWEN4_MTP_ADAPT (default 1): dynamically adapt chained draft depth (0..depth) using cumulative landing
+/// probability vs measured per-row verify cost in mtp_gate.Set to 0 for fixed chain_min_p behavior.
+pub fn adaptFromEnv() bool {
+    const raw = std.c.getenv("TF_QWEN4_MTP_ADAPT") orelse return true;
+    return !std.mem.eql(u8, std.mem.span(raw), "0");
 }
 
 pub const Counts = struct {
@@ -457,6 +465,60 @@ pub fn Draft(comptime G: type) type {
                     return count;
                 }) orelse break;
                 out[count] = gk;
+                count += 1;
+            }
+            d.pos = base_pos;
+            d.counts.guess_ns += now() - t0;
+            return count;
+        }
+        /// Adaptive gated chain drafting: uses `gate` to decide whether to draft step 0 at all (avoiding wasted
+        /// 2-row verify on uncertain tokens) and stops chaining additional tokens as soon as cumulative calibrated
+        /// landing probability drops below `max(min_p, gate.rowBreakEven())`.
+        pub fn guessChainGated(d: *Self, next: u32, limit: usize, min_p: f32, gate: *mtp_gate.Gate, out: []Guess, guessed_any: *bool, head_steps: *usize) !usize {
+            const want_n = @min(@min(limit, d.depth), out.len);
+            if (d.lost or d.waiting_len == 0 or want_n == 0) return 0;
+            d.noteToken(next);
+            const wide = d.e.c.wide();
+            var rows: [waiting_rows][]const u16 = undefined;
+            var nexts: [waiting_rows]u32 = undefined;
+            const n = d.waiting_len;
+            for (0..n) |i| {
+                rows[i] = d.waiting[i * wide ..][0..wide];
+                nexts[i] = if (i + 1 < n) d.waiting_tokens[i + 1] else next;
+            }
+            d.waiting_len = 0;
+            const t0 = now();
+            const g0 = (d.run(rows[0..n], nexts[0..n], true, if (want_n > 1) d.chain_row else null) catch |err| {
+                try d.failed(err);
+                return 0;
+            }) orelse {
+                d.counts.guess_ns += now() - t0;
+                return 0;
+            };
+            guessed_any.* = true;
+            head_steps.* = 1;
+            const base_pos = d.pos;
+            if (!gate.draft(g0.p)) {
+                d.counts.guess_ns += now() - t0;
+                return 0;
+            }
+            out[0] = g0;
+            var count: usize = 1;
+            var cum_p: f32 = gate.chance(g0.p);
+            const step_thresh: f32 = @max(min_p, gate.rowBreakEven());
+            while (count < want_n and cum_p >= step_thresh) {
+                const gk = (d.run(&.{d.chain_row}, &.{out[count - 1].token}, true, if (count + 1 < want_n) d.chain_row else null) catch |err| {
+                    d.pos = base_pos;
+                    if (err == error.Qwen4MtpFull) break;
+                    try d.failed(err);
+                    return count;
+                }) orelse break;
+                head_steps.* += 1;
+                const next_cum = cum_p * gate.chance(gk.p);
+                if (next_cum < step_thresh) break;
+                out[count] = gk;
+                gate.draftStep(gk.p);
+                cum_p = next_cum;
                 count += 1;
             }
             d.pos = base_pos;

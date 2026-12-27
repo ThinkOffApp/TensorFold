@@ -44,9 +44,10 @@ pub const Gate = struct {
     /// By the head's probability tenth: the session's drafts, and those that landed.
     drafted: [tenths]u32 = @splat(0),
     landed: [tenths]u32 = @splat(0),
-    /// Seconds: a forward of one row, of two rows, and the head's pass.
+    /// Seconds: a forward of one row, of two rows, marginal cost per extra verify row, and one head step.
     one: Mean = .{},
     two: Mean = .{},
+    extra: Mean = .{},
     head: Mean = .{},
     /// Passes since a one-row forward, and guesses since a two-row one: the side that is not being taken is
     /// measured again now and then, or a threshold from a bad stretch would never be revised.
@@ -105,16 +106,35 @@ pub const Gate = struct {
         return yes;
     }
 
+    /// Break-even cumulative reach probability for adding another speculative verify row (k >= 1).
+    pub fn rowBreakEven(g: *const Gate) f32 {
+        if (g.fixed) |f| return f;
+        if (g.one.n < samples or g.extra.n < samples) return first_least;
+        const denom = g.one.v + g.head.v;
+        if (!(denom > 0)) return first_least;
+        const ratio = (g.extra.v + g.head.v) / denom;
+        return @floatCast(std.math.clamp(ratio, 0.05, 0.95));
+    }
+
+    /// Record an additional chained draft token (k >= 1) in the landing-rate calibration table.
+    pub fn draftStep(g: *Gate, p: f32) void {
+        g.drafted[bucket(p)] += 1;
+    }
+
     /// The drafted token of probability `p` was the model's own.
     pub fn land(g: *Gate, p: f32) void {
         g.landed[bucket(p)] += 1;
     }
 
-    /// A decode forward took `seconds`, after a head pass of `head_seconds` (null: the head made no guess).
-    pub fn passed(g: *Gate, two: bool, head_seconds: ?f64, seconds: f64) void {
+    /// A decode forward carrying `n_draft` speculative rows took `seconds`, after a head pass of `head_seconds` per step.
+    pub fn passedRows(g: *Gate, n_draft: usize, head_seconds: ?f64, seconds: f64) void {
         if (head_seconds) |h| g.head.add(h);
-        if (two) {
-            g.two.add(seconds);
+        if (n_draft > 0) {
+            if (n_draft == 1) g.two.add(seconds);
+            if (g.one.n > 0) {
+                const marginal = @max(0.0, (seconds - g.one.v) / @as(f64, @floatFromInt(n_draft)));
+                g.extra.add(marginal);
+            }
             g.since_two = 0;
             g.since_one +|= 1;
         } else {
@@ -122,6 +142,11 @@ pub const Gate = struct {
             g.since_one = 0;
             g.since_two +|= 1;
         }
+    }
+
+    /// A decode forward took `seconds`, after a head pass of `head_seconds` (null: the head made no guess).
+    pub fn passed(g: *Gate, two: bool, head_seconds: ?f64, seconds: f64) void {
+        g.passedRows(if (two) 1 else 0, head_seconds, seconds);
     }
 };
 
