@@ -1,7 +1,9 @@
 // C entry of libtfqwen4.a (zig/qwen4_app_lib.zig). Set TF_QWEN4_ROUTED=1, TF_QWEN4_RESIDENT_Q8=1 and
 // TF_QWEN4_EXPERT_CACHE_MB in the environment (setenv) before the first call. Optional: TF_QWEN4_SYSTEM, a system
-// message that heads every chat conversation (unset: none). Optional: TF_QWEN4_PREFIX_CACHE_MB, integer MiB
-// budget for the single-slot prefix snapshot cache (unset or 0: disabled).
+// message that heads every chat conversation (unset: none), read at open and again at every tf_qwen4_reset.
+// Optional: TF_QWEN4_PREFIX_CACHE_MB, read at open: integer MiB budget for the single-slot prefix snapshot cache of
+// Qwen4-35B-A3B (unset, 0 or not a number: disabled). The snapshot is memory on top of what the engine plans for,
+// about 62 MiB and 23 KiB a prefix token; a prefix that needs more than the budget is not saved.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -56,9 +58,13 @@ int tf_qwen4_tool_result(TFQwen4Session *session, const char *text, size_t text_
 // the user message), so that turn prefills only the user's message. Returns 0 on success, also when there was
 // nothing to prefill (stats->prompt_tokens is then 0). When TF_QWEN4_PREFIX_CACHE_MB is set and the rendered
 // prefix matches the saved snapshot, restores the stream via GPU copy and returns 0 with stats->prompt_tokens == 0
-// and stats->context_tokens set to the restored prefix length. Same thread rule as the other session calls.
+// and stats->context_tokens set to the restored prefix length. The match is on the whole text, so a clock in the
+// system message defeats it. The snapshot stays until another new conversation is primed or the session closes. With
+// TF_QWEN4_MTP the drafting head starts empty after a restore: the same reply, at times in a few more forwards.
+// Same thread rule as the other session calls.
 int tf_qwen4_prime(TFQwen4Session *session, TFQwen4Stats *stats);
-// Forgets the conversation; the model stays loaded. Returns 0 on success.
+// Forgets the conversation and reads TF_QWEN4_SYSTEM again; the model stays loaded. Returns 0 on success. Call setenv
+// for it before, from the same thread or queue.
 int tf_qwen4_reset(TFQwen4Session *session);
 void tf_qwen4_close(TFQwen4Session *session);
 // The flash read speed the expert cache sees, with no GPU work and no model load: every routed expert read through

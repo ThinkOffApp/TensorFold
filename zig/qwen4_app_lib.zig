@@ -438,11 +438,16 @@ fn prefixBudgetFromEnv() u64 {
     return mb *| (1024 * 1024);
 }
 
+/// Frees a snapshot once the GPU is done: a reported fault passes the second drain, a GPU that hangs keeps the memory.
+fn dropSnap(snap: *Snap) void {
+    snap.close() catch snap.close() catch {};
+}
+
 fn clearPrefixSnap(s: *Session) void {
     if (s.prefix_snap) |snap_val| {
         var snap = snap_val;
         s.prefix_snap = null;
-        snap.close() catch snap.deinitDrained();
+        dropSnap(&snap);
     }
     if (s.prefix_said.len > 0) {
         s.a.free(s.prefix_said);
@@ -1355,10 +1360,10 @@ fn primeStream(s: *Session, stats: *Stats) !void {
                     s.prefix_open = from;
                     s.prefix_snap = snap;
                 } else |_| {
-                    snap.close() catch snap.deinitDrained();
+                    dropSnap(&snap);
                 }
             } else {
-                snap.close() catch snap.deinitDrained();
+                dropSnap(&snap);
             }
         } else |_| {}
     }

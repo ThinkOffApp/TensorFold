@@ -209,6 +209,7 @@ TF_QWEN4_EXPERT_CACHE_MB=1536
 | `TF_QWEN4_RESIDENT_Q8_MAP` | unset, or `0` | With the file: `0` only loads the matrices from it into the app's own memory instead of mapping it |
 | `TF_QWEN4_EXPERT_AHEAD_BATCH` | `4` | Experts per read-ahead batch (1 to 4) |
 | `TF_QWEN4_EXPERT_CACHE_MB` | `1536` | Bounded in-RAM expert cache size (MiB) |
+| `TF_QWEN4_PREFIX_CACHE_MB` | unset | Optional. MiB budget for one saved prefix: `tf_qwen4_prime` in a new conversation with the same system message and tools then restores it instead of reading it again. Costs about 62 MiB and 23 KiB a prefix token on top of the memory above; a larger prefix is not saved. The text must match byte for byte |
 | `TF_QWEN4_EXPERT_SPLIT` | `1` | Computes experts already in memory before waiting for the ones still being read |
 | `TF_QWEN4_EXPERT_FORECAST_SRC` | `1` | Picks the next layer's own mixer and router as the prediction source |
 | `TF_QWEN4_EXPERT_FORECAST` | `2` | Reads ahead at most 2 predicted next-layer experts |
