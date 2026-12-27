@@ -257,8 +257,8 @@ pub const Session = struct {
     eos: []const u32,
     im_end: u32,
     context: usize,
-    /// TF_QWEN4_SYSTEM at open: a system message that heads every conversation (empty: none, as the references).
-    system: []const u8 = "",
+    /// Owned copy of `TF_QWEN4_SYSTEM`, loaded on open and refreshed on every `tf_qwen4_reset` (empty when unset).
+    system: []u8 = &.{},
     /// TF_QWEN4_TOOLS at open: a JSON array of function schemas the chat template lists in its opening system
     /// block (null: none). The model answers a request that needs one with a <tool_call> block.
     tools: std.json.Value = .null,
@@ -352,7 +352,8 @@ fn openSession(dir: []const u8, context: usize, stats: *Stats) !*Session {
     }
     try globals.put(ja, "thinking_mode", .{ .string = "chat" });
     s.specials = .{ .object = globals };
-    if (std.c.getenv("TF_QWEN4_SYSTEM")) |v| s.system = try ja.dupe(u8, std.mem.span(v));
+    try refreshSystemFromEnv(s);
+    errdefer if (s.system.len > 0) a.free(s.system);
     if (std.c.getenv("TF_QWEN4_TOOLS")) |v| {
         const tools = std.json.parseFromSliceLeaky(std.json.Value, ja, std.mem.span(v), .{}) catch return error.Qwen4ToolsNotJson;
         if (tools != .array) return error.Qwen4ToolsNotJson;
@@ -422,12 +423,26 @@ fn openSession(dir: []const u8, context: usize, stats: *Stats) !*Session {
     return s;
 }
 
+/// Reloads `s.system` from `TF_QWEN4_SYSTEM` on `s.a`, keeping the previous slice intact on allocation failure.
+fn refreshSystemFromEnv(s: *Session) !void {
+    const next: []const u8 = if (std.c.getenv("TF_QWEN4_SYSTEM")) |v| std.mem.span(v) else "";
+    const copy: []u8 = if (next.len > 0) try s.a.dupe(u8, next) else &.{};
+    if (s.system.len > 0) s.a.free(s.system);
+    s.system = copy;
+}
+
 fn clearConversation(s: *Session) void {
     for (s.history.items) |m| s.a.free(m.content);
     s.history.clearRetainingCapacity();
     s.said.clearRetainingCapacity();
     s.pending.clearRetainingCapacity();
     s.open = null;
+}
+
+/// Clears turn history and reloads `TF_QWEN4_SYSTEM` so the next turn reflects any updated system prompt.
+fn resetConversation(s: *Session) !void {
+    clearConversation(s);
+    try refreshSystemFromEnv(s);
 }
 
 fn clearVision(s: *Session) void {
@@ -1358,11 +1373,11 @@ pub export fn tf_qwen4_tool_result(s: *Session, text: [*]const u8, text_len: usi
     return 0;
 }
 
-/// Forgets the conversation; the model stays loaded.
+/// Forgets the conversation and reloads `TF_QWEN4_SYSTEM`; the model stays loaded.
 pub export fn tf_qwen4_reset(s: *Session) c_int {
     const pool = M.objc.Pool.push();
     defer pool.pop();
-    clearConversation(s);
+    resetConversation(s) catch return 1;
     resetStream(s) catch return 1;
     return 0;
 }
@@ -1372,6 +1387,8 @@ pub export fn tf_qwen4_close(s: *Session) void {
     defer pool.pop();
     clearVision(s);
     clearConversation(s);
+    if (s.system.len > 0) s.a.free(s.system);
+    s.system = &.{};
     s.history.deinit(s.a);
     s.said.deinit(s.a);
     s.pending.deinit(s.a);
@@ -1438,4 +1455,90 @@ pub export fn tf_qwen4_gemv_bench(stats: *Stats) c_int {
         return 1;
     };
     return 0;
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "resetConversation refreshes TF_QWEN4_SYSTEM without leaking" {
+    const a = std.testing.allocator;
+    const prev = if (std.c.getenv("TF_QWEN4_SYSTEM")) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer {
+        if (prev) |p| {
+            _ = setenv("TF_QWEN4_SYSTEM", p.ptr, 1);
+            a.free(p);
+        } else {
+            _ = unsetenv("TF_QWEN4_SYSTEM");
+        }
+    }
+
+    var diag: template.Diag = .{};
+    const tmpl = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n";
+    var s: Session = .{
+        .a = a,
+        .threaded = .init_single_threaded,
+        .device = undefined,
+        .queue = undefined,
+        .commands = undefined,
+        .b = undefined,
+        .e = undefined,
+        .slot = undefined,
+        .tok = undefined,
+        .compiled = try template.compile(a, tmpl, &diag),
+        .arena = .init(a),
+        .specials = .{ .object = .empty },
+        .eos = &.{},
+        .im_end = 0,
+        .context = 4096,
+        .rng = 1,
+    };
+    defer {
+        clearConversation(&s);
+        s.history.deinit(a);
+        s.said.deinit(a);
+        s.pending.deinit(a);
+        if (s.system.len > 0) a.free(s.system);
+        s.compiled.deinit();
+        s.arena.deinit();
+    }
+
+    // Open with phone-tools system prompt.
+    try std.testing.expectEqual(@as(c_int, 0), setenv("TF_QWEN4_SYSTEM", "Phone tools: set_timer", 1));
+    try refreshSystemFromEnv(&s);
+    try s.history.append(a, .{ .role = "user", .content = try a.dupe(u8, "hi") });
+    {
+        var tmp = std.heap.ArenaAllocator.init(a);
+        defer tmp.deinit();
+        const r1 = try render(&s, tmp.allocator());
+        try std.testing.expect(std.mem.indexOf(u8, r1.s, "Phone tools: set_timer") != null);
+    }
+
+    // Switch TF_QWEN4_SYSTEM to plain prompt and reset: old phone tools must be gone.
+    try std.testing.expectEqual(@as(c_int, 0), setenv("TF_QWEN4_SYSTEM", "Plain API system prompt", 1));
+    try resetConversation(&s);
+    try s.history.append(a, .{ .role = "user", .content = try a.dupe(u8, "set a timer") });
+    {
+        var tmp = std.heap.ArenaAllocator.init(a);
+        defer tmp.deinit();
+        const r2 = try render(&s, tmp.allocator());
+        try std.testing.expect(std.mem.indexOf(u8, r2.s, "Plain API system prompt") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r2.s, "set_timer") == null);
+    }
+
+    // Unset TF_QWEN4_SYSTEM and reset: system message must be omitted.
+    try std.testing.expectEqual(@as(c_int, 0), unsetenv("TF_QWEN4_SYSTEM"));
+    try resetConversation(&s);
+    try s.history.append(a, .{ .role = "user", .content = try a.dupe(u8, "hello") });
+    {
+        var tmp = std.heap.ArenaAllocator.init(a);
+        defer tmp.deinit();
+        const r3 = try render(&s, tmp.allocator());
+        try std.testing.expectEqual(@as(usize, 0), s.system.len);
+        try std.testing.expect(std.mem.indexOf(u8, r3.s, "<|im_start|>system") == null);
+    }
+
+    // Restore phone-tools prompt and reset again.
+    try std.testing.expectEqual(@as(c_int, 0), setenv("TF_QWEN4_SYSTEM", "Phone tools: set_timer", 1));
+    try resetConversation(&s);
+    try std.testing.expectEqualStrings("Phone tools: set_timer", s.system);
 }
