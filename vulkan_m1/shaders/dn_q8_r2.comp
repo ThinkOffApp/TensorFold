@@ -77,14 +77,13 @@ void main() {
         uint goff = (g2 << 1u) + half_g;
         uint gi0 = g_row0 + goff;
         t0 += dot8_q8(word2(w_row0 + woff), bf(SC[gi0]), bf(BI[gi0]), asum, a0, a1, a2, a3, a4, a5, a6, a7);
-        if (has1) {
-            uint gi1 = g_row1 + goff;
-            t1 += dot8_q8(word2(w_row1 + woff), bf(SC[gi1]), bf(BI[gi1]), asum, a0, a1, a2, a3, a4, a5, a6, a7);
-        }
+        // c1 is clamped. Keep the shuffle path uniform even on the tail.
+        uint gi1 = g_row1 + goff;
+        t1 += dot8_q8(word2(w_row1 + woff), bf(SC[gi1]), bf(BI[gi1]), asum, a0, a1, a2, a3, a4, a5, a6, a7);
     }
 
     t0 = xor_reduce16(t0);
-    if (has1) t1 = xor_reduce16(t1);
+    t1 = xor_reduce16(t1);
 
     if (lane == 0u) {
         uint16_t r0 = to_bf16(t0);
