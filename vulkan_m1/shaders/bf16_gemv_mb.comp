@@ -3,8 +3,10 @@
 
 // Batched multi-token (BM <= 4) BF16 GEMM (for hc.inject [8192 -> 4]).
 // Reads BF16 weights ONCE per 4 tokens (bit-exact with bf16_gemv_m2.comp).
-// Dispatch: (N, (n_tok + 3) / 4, 1) with 32 threads per output column.
-layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+// 8 blocks of 32 lanes each take every 8th group of 64 inputs; lane 0 then adds the group sums in the original order, so the
+// result is bit-identical to one block doing all the groups in turn, without its long wait.
+// Dispatch: (N, (n_tok + 3) / 4, 1) with 256 threads per output column.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer XBuf { uint16_t X[]; };
 layout(set = 0, binding = 1) readonly buffer WBuf { uint16_t W[]; };
@@ -20,8 +22,12 @@ layout(push_constant) uniform PC {
     uint tok_off;
 } pc;
 
+const uint GT = 128u;
+shared vec4 sh_sum[GT];
+
 void main() {
-    uint lane = gl_LocalInvocationID.x;
+    uint d = gl_LocalInvocationID.x;
+    uint lane = d & 31u, block = d >> 5u;
     uint col = gl_WorkGroupID.x;
     uint loc0 = gl_WorkGroupID.y * 4u;
     if (col >= pc.n || loc0 >= pc.n_tok) return;
@@ -31,40 +37,41 @@ void main() {
     uint K = pc.k;
     uint G = K >> 6u;
     uint wbase = col * K;
-    uint xb0 = tok0 * K;
-    uint xb1 = (tok0 + 1u) * K;
-    uint xb2 = (tok0 + 2u) * K;
-    uint xb3 = (tok0 + 3u) * K;
+    uvec4 xb = (uvec4(tok0) + min(uvec4(0u, 1u, 2u, 3u), uvec4(cnt - 1u))) * K;
 
-    float tot0 = 0.0, tot1 = 0.0, tot2 = 0.0, tot3 = 0.0;
-    for (uint g = 0u; g < G; ++g) {
-        uint k0 = (g << 6u) + lane;
-        uint k1 = k0 + 32u;
-        float w0 = bf(W[wbase + k0]);
-        float w1 = bf(W[wbase + k1]);
-        tot0 += xor_reduce32(fma(bf(X[xb0 + k1]), w1, fma(bf(X[xb0 + k0]), w0, 0.0)));
-        if (cnt > 1u) tot1 += xor_reduce32(fma(bf(X[xb1 + k1]), w1, fma(bf(X[xb1 + k0]), w0, 0.0)));
-        if (cnt > 2u) tot2 += xor_reduce32(fma(bf(X[xb2 + k1]), w1, fma(bf(X[xb2 + k0]), w0, 0.0)));
-        if (cnt > 3u) tot3 += xor_reduce32(fma(bf(X[xb3 + k1]), w1, fma(bf(X[xb3 + k0]), w0, 0.0)));
+    vec4 tot = vec4(0.0);
+    for (uint base = 0u; base < G; base += GT) {
+        uint n = min(GT, G - base);
+        for (uint j = 0u; j < (n + 7u) / 8u; ++j) {
+            uint i = min(j * 8u + block, n - 1u);
+            uint k0 = ((base + i) << 6u) + lane;
+            uint k1 = k0 + 32u;
+            float w0 = bf(W[wbase + k0]);
+            float w1 = bf(W[wbase + k1]);
+            vec4 x0 = vec4(bf(X[xb.x + k0]), bf(X[xb.y + k0]), bf(X[xb.z + k0]), bf(X[xb.w + k0]));
+            vec4 x1 = vec4(bf(X[xb.x + k1]), bf(X[xb.y + k1]), bf(X[xb.z + k1]), bf(X[xb.w + k1]));
+            precise vec4 v = fma(x1, vec4(w1), fma(x0, vec4(w0), vec4(0.0)));
+            v += subgroupShuffleXor(v, 16u);
+            v += subgroupShuffleXor(v, 8u);
+            v += subgroupShuffleXor(v, 4u);
+            v += subgroupShuffleXor(v, 2u);
+            v += subgroupShuffleXor(v, 1u);
+            if (lane == 0u && j * 8u + block < n) sh_sum[i] = v;
+        }
+        barrier();
+        if (d == 0u) {
+            for (uint i = 0u; i < n; ++i) {
+                precise vec4 s = tot + sh_sum[i];
+                tot = s;
+            }
+        }
+        barrier();
     }
-    if (lane == 0u) {
-        uint16_t r0 = to_bf16(tot0);
-        if (pc.act_mode == 2u) r0 = to_bf16(2.0 * cut(tf_sigmoid(cut(bf(r0) / float(pc.streams)))));
-        Y[tok0 * pc.y_stride + col] = r0;
-        if (cnt > 1u) {
-            uint16_t r1 = to_bf16(tot1);
-            if (pc.act_mode == 2u) r1 = to_bf16(2.0 * cut(tf_sigmoid(cut(bf(r1) / float(pc.streams)))));
-            Y[(tok0 + 1u) * pc.y_stride + col] = r1;
-        }
-        if (cnt > 2u) {
-            uint16_t r2 = to_bf16(tot2);
-            if (pc.act_mode == 2u) r2 = to_bf16(2.0 * cut(tf_sigmoid(cut(bf(r2) / float(pc.streams)))));
-            Y[(tok0 + 2u) * pc.y_stride + col] = r2;
-        }
-        if (cnt > 3u) {
-            uint16_t r3 = to_bf16(tot3);
-            if (pc.act_mode == 2u) r3 = to_bf16(2.0 * cut(tf_sigmoid(cut(bf(r3) / float(pc.streams)))));
-            Y[(tok0 + 3u) * pc.y_stride + col] = r3;
+    if (d == 0u) {
+        for (uint m = 0u; m < cnt; ++m) {
+            uint16_t r = to_bf16(tot[m]);
+            if (pc.act_mode == 2u) r = to_bf16(2.0 * cut(tf_sigmoid(cut(bf(r) / float(pc.streams)))));
+            Y[(tok0 + m) * pc.y_stride + col] = r;
         }
     }
 }

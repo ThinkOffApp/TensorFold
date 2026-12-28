@@ -104,6 +104,54 @@ void main() {
         uint x1 = r1 * x8_stride, x2 = r2 * x8_stride, x3 = r3 * x8_stride;
 
         float t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0;
+        if (ks == 64u) {
+            uvec4 pv = uvec4(
+                load_w4(bank, w_row + lane),
+                load_w4(bank, w_row + lane + 16u),
+                load_w4(bank, w_row + lane + 32u),
+                load_w4(bank, w_row + lane + 48u)
+            );
+            vec4 sv = vec4(
+                fp8_e4m3_pos(S[s_row + lane]),
+                fp8_e4m3_pos(S[s_row + lane + 16u]),
+                fp8_e4m3_pos(S[s_row + lane + 32u]),
+                fp8_e4m3_pos(S[s_row + lane + 48u])
+            );
+            for (uint it = 0u; it < 4u; ++it) {
+                uint p = (it == 0u) ? pv.x : (it == 1u) ? pv.y : (it == 2u) ? pv.z : pv.w;
+                float sc = (it == 0u) ? sv.x : (it == 1u) ? sv.y : (it == 2u) ? sv.z : sv.w;
+                uint b2 = (lane + (it << 4u)) << 1u;
+
+                uvec4 xa0 = X8[x0 + b2], xa1 = X8[x1 + b2], xa2 = X8[x2 + b2], xa3 = X8[x3 + b2];
+                float w0 = q2_val(p), w1 = q2_val(p >> 2u), w2 = q2_val(p >> 4u), w3 = q2_val(p >> 6u);
+                float d0 = dot4_init(w0, w1, w2, w3, xa0.xy);
+                float d1 = dot4_init(w0, w1, w2, w3, xa1.xy);
+                float d2 = dot4_init(w0, w1, w2, w3, xa2.xy);
+                float d3 = dot4_init(w0, w1, w2, w3, xa3.xy);
+                w0 = q2_val(p >> 8u); w1 = q2_val(p >> 10u); w2 = q2_val(p >> 12u); w3 = q2_val(p >> 14u);
+                d0 = dot4_acc(d0, w0, w1, w2, w3, xa0.zw);
+                d1 = dot4_acc(d1, w0, w1, w2, w3, xa1.zw);
+                d2 = dot4_acc(d2, w0, w1, w2, w3, xa2.zw);
+                d3 = dot4_acc(d3, w0, w1, w2, w3, xa3.zw);
+
+                uvec4 xb0 = X8[x0 + b2 + 1u], xb1 = X8[x1 + b2 + 1u], xb2 = X8[x2 + b2 + 1u], xb3 = X8[x3 + b2 + 1u];
+                w0 = q2_val(p >> 16u); w1 = q2_val(p >> 18u); w2 = q2_val(p >> 20u); w3 = q2_val(p >> 22u);
+                float h0 = dot4_init(w0, w1, w2, w3, xb0.xy);
+                float h1 = dot4_init(w0, w1, w2, w3, xb1.xy);
+                float h2 = dot4_init(w0, w1, w2, w3, xb2.xy);
+                float h3 = dot4_init(w0, w1, w2, w3, xb3.xy);
+                w0 = q2_val(p >> 24u); w1 = q2_val(p >> 26u); w2 = q2_val(p >> 28u); w3 = q2_val(p >> 30u);
+                h0 = dot4_acc(h0, w0, w1, w2, w3, xb0.zw);
+                h1 = dot4_acc(h1, w0, w1, w2, w3, xb1.zw);
+                h2 = dot4_acc(h2, w0, w1, w2, w3, xb2.zw);
+                h3 = dot4_acc(h3, w0, w1, w2, w3, xb3.zw);
+
+                t0 = fma(d0 + h0, sc, t0);
+                t1 = fma(d1 + h1, sc, t1);
+                t2 = fma(d2 + h2, sc, t2);
+                t3 = fma(d3 + h3, sc, t3);
+            }
+        } else {
         for (uint blk = lane; blk < ks; blk += 16u) {
             uint p = load_w4(bank, w_row + blk);
             float sc = fp8_e4m3_pos(S[s_row + blk]);
@@ -138,6 +186,7 @@ void main() {
             t2 = fma(d2 + h2, sc, t2);
             t3 = fma(d3 + h3, sc, t3);
         }
+        }
         t0 = xor_reduce16(t0) * gs;
         t1 = xor_reduce16(t1) * gs;
         t2 = xor_reduce16(t2) * gs;
@@ -152,6 +201,40 @@ void main() {
         uint r1 = PAIRS[pair_off + 1u].y;
         uint x1 = r1 * x8_stride;
         float t0 = 0.0, t1 = 0.0;
+        if (ks == 64u) {
+            uvec4 pv = uvec4(
+                load_w4(bank, w_row + lane),
+                load_w4(bank, w_row + lane + 16u),
+                load_w4(bank, w_row + lane + 32u),
+                load_w4(bank, w_row + lane + 48u)
+            );
+            vec4 sv = vec4(
+                fp8_e4m3_pos(S[s_row + lane]),
+                fp8_e4m3_pos(S[s_row + lane + 16u]),
+                fp8_e4m3_pos(S[s_row + lane + 32u]),
+                fp8_e4m3_pos(S[s_row + lane + 48u])
+            );
+            for (uint it = 0u; it < 4u; ++it) {
+                uint p = (it == 0u) ? pv.x : (it == 1u) ? pv.y : (it == 2u) ? pv.z : pv.w;
+                float sc = (it == 0u) ? sv.x : (it == 1u) ? sv.y : (it == 2u) ? sv.z : sv.w;
+                uint b2 = (lane + (it << 4u)) << 1u;
+
+                uvec4 xa0 = X8[x0 + b2], xa1 = X8[x1 + b2];
+                float w0 = q2_val(p), w1 = q2_val(p >> 2u), w2 = q2_val(p >> 4u), w3 = q2_val(p >> 6u);
+                float d0 = dot4_init(w0, w1, w2, w3, xa0.xy), d1 = dot4_init(w0, w1, w2, w3, xa1.xy);
+                w0 = q2_val(p >> 8u); w1 = q2_val(p >> 10u); w2 = q2_val(p >> 12u); w3 = q2_val(p >> 14u);
+                d0 = dot4_acc(d0, w0, w1, w2, w3, xa0.zw); d1 = dot4_acc(d1, w0, w1, w2, w3, xa1.zw);
+
+                uvec4 xb0 = X8[x0 + b2 + 1u], xb1 = X8[x1 + b2 + 1u];
+                w0 = q2_val(p >> 16u); w1 = q2_val(p >> 18u); w2 = q2_val(p >> 20u); w3 = q2_val(p >> 22u);
+                float h0 = dot4_init(w0, w1, w2, w3, xb0.xy), h1 = dot4_init(w0, w1, w2, w3, xb1.xy);
+                w0 = q2_val(p >> 24u); w1 = q2_val(p >> 26u); w2 = q2_val(p >> 28u); w3 = q2_val(p >> 30u);
+                h0 = dot4_acc(h0, w0, w1, w2, w3, xb0.zw); h1 = dot4_acc(h1, w0, w1, w2, w3, xb1.zw);
+
+                t0 = fma(d0 + h0, sc, t0);
+                t1 = fma(d1 + h1, sc, t1);
+            }
+        } else {
         for (uint blk = lane; blk < ks; blk += 16u) {
             uint p = load_w4(bank, w_row + blk);
             float sc = fp8_e4m3_pos(S[s_row + blk]);
@@ -172,6 +255,7 @@ void main() {
             t0 = fma(d0 + h0, sc, t0);
             t1 = fma(d1 + h1, sc, t1);
         }
+        }
         t0 = xor_reduce16(t0) * gs;
         t1 = xor_reduce16(t1) * gs;
         if (lane == 0u) {
@@ -180,6 +264,35 @@ void main() {
         }
     } else {
         float t0 = 0.0;
+        if (ks == 64u) {
+            uvec4 pv = uvec4(
+                load_w4(bank, w_row + lane),
+                load_w4(bank, w_row + lane + 16u),
+                load_w4(bank, w_row + lane + 32u),
+                load_w4(bank, w_row + lane + 48u)
+            );
+            vec4 sv = vec4(
+                fp8_e4m3_pos(S[s_row + lane]),
+                fp8_e4m3_pos(S[s_row + lane + 16u]),
+                fp8_e4m3_pos(S[s_row + lane + 32u]),
+                fp8_e4m3_pos(S[s_row + lane + 48u])
+            );
+            for (uint it = 0u; it < 4u; ++it) {
+                uint p = (it == 0u) ? pv.x : (it == 1u) ? pv.y : (it == 2u) ? pv.z : pv.w;
+                float sc = (it == 0u) ? sv.x : (it == 1u) ? sv.y : (it == 2u) ? sv.z : sv.w;
+                uint b2 = (lane + (it << 4u)) << 1u;
+
+                uvec4 xa0 = X8[x0 + b2];
+                float d0 = dot4_init(q2_val(p), q2_val(p >> 2u), q2_val(p >> 4u), q2_val(p >> 6u), xa0.xy);
+                d0 = dot4_acc(d0, q2_val(p >> 8u), q2_val(p >> 10u), q2_val(p >> 12u), q2_val(p >> 14u), xa0.zw);
+
+                uvec4 xb0 = X8[x0 + b2 + 1u];
+                float h0 = dot4_init(q2_val(p >> 16u), q2_val(p >> 18u), q2_val(p >> 20u), q2_val(p >> 22u), xb0.xy);
+                h0 = dot4_acc(h0, q2_val(p >> 24u), q2_val(p >> 26u), q2_val(p >> 28u), q2_val(p >> 30u), xb0.zw);
+
+                t0 = fma(d0 + h0, sc, t0);
+            }
+        } else {
         for (uint blk = lane; blk < ks; blk += 16u) {
             uint p = load_w4(bank, w_row + blk);
             float sc = fp8_e4m3_pos(S[s_row + blk]);
@@ -194,6 +307,7 @@ void main() {
             h0 = dot4_acc(h0, q2_val(p >> 24u), q2_val(p >> 26u), q2_val(p >> 28u), q2_val(p >> 30u), xb0.zw);
 
             t0 = fma(d0 + h0, sc, t0);
+        }
         }
         t0 = xor_reduce16(t0) * gs;
         if (lane == 0u) {

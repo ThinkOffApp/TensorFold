@@ -1,0 +1,83 @@
+#version 450
+#include "common.glsl"
+
+// HEAD1B stage 3: Argmax over the 512 rescored candidates per token, writing directly to b_am_out
+// with the exact same 64-uint32 stride layout as ARGMAX_P2.
+// Dispatch: (n_tok, 1, 1) with 256 threads/group.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer CandBuf { uint CAND[]; };  // [n_tok * n_cand]
+layout(set = 0, binding = 1) readonly buffer ResBuf { float RES[]; };   // [n_tok * n_cand]
+layout(set = 0, binding = 2) writeonly buffer OutBuf { uint OUT[]; };   // [n_tok * 64]
+
+layout(push_constant) uniform PC {
+    uint n_cand;
+} pc;
+
+shared float s_val[256];
+shared float s_val2[256];
+shared uint s_id[256];
+shared uint s_nf[256];
+
+bool better(float v_a, uint id_a, float v_b, uint id_b) {
+    return (v_a > v_b) || (v_a == v_b && id_a < id_b);
+}
+
+void main() {
+    uint tok = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = tok * pc.n_cand;
+
+    float bv = -3.4e38;
+    float bv2 = -3.4e38;
+    uint bi = 0xffffffffu;
+    uint nf = 0u;
+
+    for (uint i = tid; i < pc.n_cand; i += 256u) {
+        float v = RES[base + i];
+        uint id = CAND[base + i];
+        if (isnan(v) || isinf(v)) {
+            nf = 1u;
+        } else if (better(v, id, bv, bi)) {
+            bv2 = bv;
+            bv = v;
+            bi = id;
+        } else if (v > bv2) {
+            bv2 = v;
+        }
+    }
+
+    s_val[tid] = bv;
+    s_val2[tid] = bv2;
+    s_id[tid] = bi;
+    s_nf[tid] = nf;
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            s_nf[tid] |= s_nf[tid + s];
+            float va = s_val[tid];
+            float va2 = s_val2[tid];
+            uint ia = s_id[tid];
+            float vb = s_val[tid + s];
+            float vb2 = s_val2[tid + s];
+            uint ib = s_id[tid + s];
+            if (better(vb, ib, va, ia)) {
+                s_val[tid] = vb;
+                s_id[tid] = ib;
+                s_val2[tid] = max(va, vb2);
+            } else {
+                s_val2[tid] = max(va2, vb);
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        uint ob = tok * 64u;
+        OUT[ob + 0u] = s_id[0];
+        OUT[ob + 1u] = s_nf[0];
+        float margin = (s_val2[0] > -3.0e38) ? (s_val[0] - s_val2[0]) : 100.0;
+        OUT[ob + 2u] = floatBitsToUint(margin);
+    }
+}

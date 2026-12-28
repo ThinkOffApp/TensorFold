@@ -9,7 +9,25 @@ const inkling2_chat = @import("vk_inkling2_chat.zig");
 
 threadlocal var tls_anchor: u8 align(64) = 0;
 var stopped = std.atomic.Value(bool).init(false);
+const bg_want = &engine_mod.VkQwen4Engine.bg_want;
 var cached_engine: ?*engine_mod.VkQwen4Engine = null;
+
+extern "c" fn tf_vk_l0_engine_lock() void;
+extern "c" fn tf_vk_l0_engine_trylock() c_int;
+extern "c" fn tf_vk_l0_engine_unlock() void;
+
+export fn tf_vk_chat_background(on: c_int) void {
+    const want = (on != 0);
+    bg_want.store(want, .release);
+    if (want) {
+        if (tf_vk_l0_engine_trylock() == 0) {
+            defer tf_vk_l0_engine_unlock();
+            if (cached_engine) |eng| {
+                if (bg_want.load(.acquire)) eng.setBackground(true);
+            }
+        }
+    }
+}
 
 const Callback = *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void;
 
@@ -60,6 +78,20 @@ fn generateEntry(model: [*:0]const u8, prompt: []const u8, spans: []const templa
     const tls: *volatile u8 = &tls_anchor;
     tls.* = 1;
     stopped.store(false, .release);
+    tf_vk_l0_engine_lock();
+    defer {
+        if (cached_engine) |eng| eng.setBackground(bg_want.load(.acquire));
+        tf_vk_l0_engine_unlock();
+        // Close race where tf_vk_chat_background(1) flipped bg_want right after our check and before unlock:
+        if (bg_want.load(.acquire)) {
+            if (tf_vk_l0_engine_trylock() == 0) {
+                defer tf_vk_l0_engine_unlock();
+                if (cached_engine) |eng| {
+                    if (bg_want.load(.acquire)) eng.setBackground(true);
+                }
+            }
+        }
+    }
     run(std.mem.span(model), prompt, spans, callback, ctx) catch |err| {
         const name = @errorName(err);
         std.debug.print("VK_CHAT_ERROR {s}\n", .{name});
@@ -163,6 +195,8 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         break :blk created;
     };
     const t_loaded = nowNs();
+    eng.restore_failed_this_turn = false;
+    eng.setBackground(bg_want.load(.acquire));
 
     // Multi-turn KV/GDN prefix reuse: if the new prompt extends the exact stepped token history,
     // skip reset() and only prefill the new suffix tokens!
@@ -195,6 +229,10 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     // then step remaining ids[128..] with want_logits=true and write BF16 logits to TF_VK_TEACHER_LOGITS_OUT.
     if (std.c.getenv("TF_VK_TEACHER_IDS")) |ep_t| {
         if (std.c.getenv("TF_VK_TEACHER_LOGITS_OUT")) |ep_out| {
+            if (eng.head1b_mode == 1) {
+                std.debug.print("VK_TEACHER_GATE_ERROR disabled(head1b=1)\n", .{});
+                return error.Head1bNoFullLogits;
+            }
             var tids: [256]u32 = undefined;
             var tlen: usize = 0;
             var tit = std.mem.splitScalar(u8, std.mem.span(ep_t), ',');
@@ -238,16 +276,23 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     var drafts: [3]u32 = .{ 0, 0, 0 };
     var n_drafts: usize = 0;
     var sha = std.crypto.hash.sha2.Sha256.init(.{});
-    const do_sha: bool = blk: {
+    const want_sha: bool = blk: {
         if (std.c.getenv("TF_VK_LOGITS_SHA")) |ep| break :blk std.mem.span(ep).len > 0 and std.mem.span(ep)[0] == '1';
         break :blk false;
     };
+    // HEAD1B=1 skips writing the full 248K b_logits buffer, so hashing it would hash zeros.
+    const sha_disabled_head1b: bool = want_sha and eng.head1b_mode == 1;
+    const do_sha: bool = want_sha and !sha_disabled_head1b;
     // TF_VK_PAIR_TRACE=1: one line per emitted token with where its logits came from (s0/s1 of the pair pass, or
     // the single step) and the gap between the top two logits, to tell near-ties from real differences.
-    const do_trace: bool = blk: {
+    const want_trace: bool = blk: {
         if (std.c.getenv("TF_VK_PAIR_TRACE")) |ep| break :blk std.mem.span(ep).len > 0 and std.mem.span(ep)[0] == '1';
         break :blk false;
     };
+    if (want_trace and eng.head1b_mode == 1) {
+        std.debug.print("VK_PAIR_TRACE disabled(head1b=1)\n", .{});
+    }
+    const do_trace: bool = want_trace and eng.head1b_mode != 1;
 
     // Layer-major chunks (TF_VK_PREFILL_CHUNK) cover every prompt token except the final step, which
     // still goes through stepPair/step below for its logits; the chunk leaves the same state behind.
@@ -261,6 +306,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         const body_end = prefill_start + body;
         while (ck_i < body_end) {
             if (stopped.load(.acquire)) return;
+            eng.setBackground(bg_want.load(.acquire));
             const n = @min(chunk_max, body_end - ck_i);
             try eng.prefillChunk(ids[ck_i .. ck_i + n], ids[ck_i + n]);
             ck_i += n;
@@ -272,6 +318,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         var i: usize = ck_i;
         while (i < ids.len) {
             if (stopped.load(.acquire)) return;
+            eng.setBackground(bg_want.load(.acquire));
             if (i + 1 < ids.len) {
                 const is_last = (i + 2 == ids.len);
                 const pr = try eng.stepPair(ids[i], ids[i + 1], true, is_last);
@@ -298,6 +345,10 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
                 drafts[0] = try eng.mtpDraft(last_stream_idx, next_tok);
                 n_drafts = 1;
                 while (n_drafts < eng.mtp_depth and n_drafts + 1 < max_tokens and !isEos(drafts[n_drafts - 1], eos_im_end, eos_eot)) : (n_drafts += 1) {
+                    if (eng.mtp_adapt) {
+                        const thr = if (n_drafts == 1) eng.mtp_margin1 else eng.mtp_margin2;
+                        if (eng.last_draft_margin < thr) break;
+                    }
                     if (eng.mtp_pos >= eng.MAX_CTX) break;
                     drafts[n_drafts] = try eng.mtpDraftSelf(drafts[n_drafts - 1]);
                 }
@@ -312,6 +363,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     } else {
         for (ids[ck_i..], ck_i..) |pid, i| {
             if (stopped.load(.acquire)) return;
+            eng.setBackground(bg_want.load(.acquire));
             const is_last = (i + 1 == ids.len);
             next_tok = try eng.step(pid, is_last);
         }
@@ -342,6 +394,10 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     const acc0 = eng.mtp_accepted;
     const rej0 = eng.mtp_rejected;
 
+    var adapt_m2: usize = 0;
+    var adapt_m3: usize = 0;
+    var adapt_m4: usize = 0;
+    var adapt_skipped: usize = 0;
     if (eng.has_mtp and eng.mtp_depth > 1) {
         while (generated.items.len < max_tokens) {
             if (stopped.load(.acquire)) break;
@@ -372,6 +428,8 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             }
 
             if (m >= 2) {
+                eng.setBackground(bg_want.load(.acquire));
+                if (m == 2) adapt_m2 += 1 else if (m == 3) adapt_m3 += 1 else adapt_m4 += 1;
                 const pr = try eng.stepMulti(batch[0..m], true);
                 const logits_all = eng.b_logits.asU16();
                 if (do_sha) sha.update(std.mem.sliceAsBytes(logits_all[0..eng.VOCAB]));
@@ -396,6 +454,13 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
                     drafts[0] = try eng.mtpDraft(pr.n_acc, next_tok);
                     n_drafts = 1;
                     while (n_drafts < eng.mtp_depth and generated.items.len + 1 + n_drafts < max_tokens and !isEos(drafts[n_drafts - 1], eos_im_end, eos_eot)) : (n_drafts += 1) {
+                        if (eng.mtp_adapt) {
+                            const thr = if (n_drafts == 1) eng.mtp_margin1 else eng.mtp_margin2;
+                            if (eng.last_draft_margin < thr) {
+                                adapt_skipped += @intCast(eng.mtp_depth - n_drafts);
+                                break;
+                            }
+                        }
                         if (eng.mtp_pos >= eng.MAX_CTX) break;
                         drafts[n_drafts] = try eng.mtpDraftSelf(drafts[n_drafts - 1]);
                     }
@@ -405,6 +470,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
                     n_drafts = 0;
                 }
             } else {
+                eng.setBackground(bg_want.load(.acquire));
                 const pr = try eng.stepPair(next_tok, next_tok, false, true);
                 const logits_all = eng.b_logits.asU16();
                 if (do_sha) sha.update(std.mem.sliceAsBytes(logits_all[0..eng.VOCAB]));
@@ -414,6 +480,13 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
                     drafts[0] = try eng.mtpDraft(0, next_tok);
                     n_drafts = 1;
                     while (n_drafts < eng.mtp_depth and generated.items.len + 1 + n_drafts < max_tokens and !isEos(drafts[n_drafts - 1], eos_im_end, eos_eot)) : (n_drafts += 1) {
+                        if (eng.mtp_adapt) {
+                            const thr = if (n_drafts == 1) eng.mtp_margin1 else eng.mtp_margin2;
+                            if (eng.last_draft_margin < thr) {
+                                adapt_skipped += @intCast(eng.mtp_depth - n_drafts);
+                                break;
+                            }
+                        }
                         if (eng.mtp_pos >= eng.MAX_CTX) break;
                         drafts[n_drafts] = try eng.mtpDraftSelf(drafts[n_drafts - 1]);
                     }
@@ -443,6 +516,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             if (eng.pos + 2 >= eng.MAX_CTX) break;
 
             const can_spec = has_draft and !isEos(draft_tok, eos_im_end, eos_eot) and (generated.items.len + 1 < max_tokens);
+            eng.setBackground(bg_want.load(.acquire));
             const pr = if (can_spec)
                 try eng.stepPair(next_tok, draft_tok, null, true)
             else
@@ -502,6 +576,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             }
             if (step_idx + 1 == max_tokens) break;
             if (eng.pos + 1 >= eng.MAX_CTX) break;
+            eng.setBackground(bg_want.load(.acquire));
             next_tok = try eng.step(next_tok, true);
             if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
             if (do_trace) pairTrace(step_idx + 1, "single", eng.b_logits.asU16()[0..eng.VOCAB]);
@@ -511,6 +586,11 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         if (std.mem.span(ep).len > 0 and std.mem.span(ep)[0] == '1') std.debug.print("VK_CHAT_IDS {any}\n", .{generated.items});
     }
     const gen_n = generated.items.len;
+    if (eng.mtp_adapt and eng.mtp_depth > 1) {
+        std.debug.print("VK_MTP_ADAPT m2={d} m3={d} m4={d} skipped={d} thr={d:.2}/{d:.2}\n", .{
+            adapt_m2, adapt_m3, adapt_m4, adapt_skipped, eng.mtp_margin1, eng.mtp_margin2,
+        });
+    }
     const dec_ms = if (t_last > t_first) (t_last - t_first) / 1_000_000 else 0;
     const dec_tps: f64 = if (gen_n > 1 and dec_ms > 0) @as(f64, @floatFromInt(gen_n - 1)) * 1000.0 / @as(f64, @floatFromInt(dec_ms)) else 0.0;
     const t_acc = eng.mtp_accepted - acc0;
@@ -528,9 +608,18 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha={x}\n", .{
             gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, eng.ec.hits, eng.ec.misses, digest[0..8],
         });
+    } else if (sha_disabled_head1b) {
+        std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha=disabled(head1b=1)\n", .{
+            gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, eng.ec.hits, eng.ec.misses,
+        });
     } else {
         std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha=off\n", .{
             gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, eng.ec.hits, eng.ec.misses,
+        });
+    }
+    if (eng.ec.l40_hits + eng.ec.l40_misses > 0) {
+        std.debug.print("VK_CACHE_L40 pin={d} l40_hits={d} l40_misses={d} total_hits={d} total_misses={d} total_loads={d}\n", .{
+            @intFromBool(eng.ec.pin_l40), eng.ec.l40_hits, eng.ec.l40_misses, eng.ec.hits, eng.ec.misses, eng.ec.loads,
         });
     }
 }

@@ -1906,7 +1906,7 @@ pub fn main(init: std.process.Init) !void {
     const b_am_pv = try VkBuf.alloc(vk, m2_mult * 256 * 4);
     const b_am_pi = try VkBuf.alloc(vk, m2_mult * 256 * 4);
     const b_am_pnf = try VkBuf.alloc(vk, m2_mult * 256 * 4);
-    const b_am_out = try VkBuf.alloc(vk, if (m2_mode) 512 else 8);
+    const b_am_out = try VkBuf.alloc(vk, if (m2_mode) 512 else 16);
     const s_argmax_p1 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_ARGMAX_P1, &[_]i32{ b_logits.id, b_am_pv.id, b_am_pi.id, b_am_pnf.id }, 4);
     const s_argmax_p2 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_ARGMAX_P2, &[_]i32{ b_am_pv.id, b_am_pi.id, b_am_pnf.id, b_am_out.id }, 4);
     const s_route_topk = c.tf_vk_l0_make_set(vk, c.VK_PIPE_ROUTE_TOPK, &[_]i32{ b_rlog.id, b_picks.id, b_wts.id }, 3);

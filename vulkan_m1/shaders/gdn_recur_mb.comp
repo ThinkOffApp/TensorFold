@@ -67,52 +67,179 @@ void main() {
     bool use_sig = (pc.gate_sigmoid & 1u) != 0u;
     // 4-bank speculative verify mode (n_tok in {2, 3, 4}): exact sequential 1-token recurrence
     // (100% bit-exact across D=1, D=2, D=3 regardless of where draft rejections split the batch).
-    // Writes S_1 -> (cb+1)&3, S_2 -> (cb+2)&3, S_3 -> (cb+3)&3, S_4 -> cb.
+    // Fuses step+1's p_raw prediction into step's STATE write loop (cuts 8 STATE reads -> 5 and
+    // cuts 8 workgroup barriers -> 2) while preserving the exact j=0..127 IEEE-754 FMA order.
     if (mode_4bank) {
+        uint t0 = pc.tok_off;
+        uint f0 = t0 * ch;
+        sh_q0[d] = FRONT[f0 + kh * 128u + d];
+        sh_k0[d] = FRONT[f0 + pc.keys * 128u + kh * 128u + d];
+        if (pc.n_tok > 1u) {
+            uint f1 = (t0 + 1u) * ch;
+            sh_q1[d] = FRONT[f1 + kh * 128u + d];
+            sh_k1[d] = FRONT[f1 + pc.keys * 128u + kh * 128u + d];
+        }
+        if (pc.n_tok > 2u) {
+            uint f2 = (t0 + 2u) * ch;
+            sh_q2[d] = FRONT[f2 + kh * 128u + d];
+            sh_k2[d] = FRONT[f2 + pc.keys * 128u + kh * 128u + d];
+        }
+        if (pc.n_tok > 3u) {
+            uint f3 = (t0 + 3u) * ch;
+            sh_q3[d] = FRONT[f3 + kh * 128u + d];
+            sh_k3[d] = FRONT[f3 + pc.keys * 128u + kh * 128u + d];
+        }
+        barrier();
+
+        // Step 0 prediction (only Pass-1 read across all n_tok steps, 4x unrolled for memory ILP)
+        uint b0 = cb * bank_elems + head * 128u * 128u;
+        float p_raw = 0.0;
+        for (uint j = 0u; j < 128u; j += 4u) {
+            float s0 = STATE[b0 + j * 128u + d];
+            float s1 = STATE[b0 + (j + 1u) * 128u + d];
+            float s2 = STATE[b0 + (j + 2u) * 128u + d];
+            float s3 = STATE[b0 + (j + 3u) * 128u + d];
+            p_raw = fma(s0, sh_k0[j], p_raw);
+            p_raw = fma(s1, sh_k0[j + 1u], p_raw);
+            p_raw = fma(s2, sh_k0[j + 2u], p_raw);
+            p_raw = fma(s3, sh_k0[j + 3u], p_raw);
+        }
+
+        float yf0 = 0.0, yf1 = 0.0, yf2 = 0.0, yf3 = 0.0;
         for (uint step = 0u; step < pc.n_tok; ++step) {
-            uint t = pc.tok_off + step;
+            uint t = t0 + step;
             uint ft = t * ch;
             uint xt = t * pc.x_stride;
             uint src_base = ((cb + step) & 3u) * bank_elems + head * 128u * 128u;
             uint dst_base = ((cb + step + 1u) & 3u) * bank_elems + head * 128u * 128u;
-
-            sh_q0[d] = FRONT[ft + kh * 128u + d];
-            sh_k0[d] = FRONT[ft + pc.keys * 128u + kh * 128u + d];
-            barrier();
 
             float ap = bf(X[xt + ch + pc.values * 129u + head]) + dt;
             float sp = ap > 20.0 ? ap : log(1.0 + exp(ap));
             float decay = exp(-alog * sp);
             float beta = cut(tf_sigmoid(bf(X[xt + ch + pc.values * 128u + head])));
             float vd = cut(FRONT[ft + 2u * pc.keys * 128u + head * 128u + d]);
-
-            float p_raw = 0.0;
-            for (uint j = 0u; j < 128u; ++j) {
-                p_raw = fma(STATE[src_base + j * 128u + d], sh_k0[j], p_raw);
-            }
             float correction = (vd - p_raw * decay) * beta;
 
             float y = 0.0;
-            for (uint j = 0u; j < 128u; ++j) {
-                uint off = j * 128u + d;
-                float s_next = fma(STATE[src_base + off], decay, sh_k0[j] * correction);
-                STATE[dst_base + off] = s_next;
-                y = fma(s_next, sh_q0[j], y);
+            float p_next = 0.0;
+            if (step == 0u) {
+                if (pc.n_tok > 1u) {
+                    for (uint j = 0u; j < 128u; j += 4u) {
+                        uint o0 = j * 128u + d, o1 = o0 + 128u, o2 = o0 + 256u, o3 = o0 + 384u;
+                        float r0 = STATE[src_base + o0], r1 = STATE[src_base + o1], r2 = STATE[src_base + o2], r3 = STATE[src_base + o3];
+                        float n0 = fma(r0, decay, sh_k0[j] * correction);
+                        float n1 = fma(r1, decay, sh_k0[j + 1u] * correction);
+                        float n2 = fma(r2, decay, sh_k0[j + 2u] * correction);
+                        float n3 = fma(r3, decay, sh_k0[j + 3u] * correction);
+                        STATE[dst_base + o0] = n0; STATE[dst_base + o1] = n1; STATE[dst_base + o2] = n2; STATE[dst_base + o3] = n3;
+                        y = fma(n0, sh_q0[j], y);      p_next = fma(n0, sh_k1[j], p_next);
+                        y = fma(n1, sh_q0[j + 1u], y); p_next = fma(n1, sh_k1[j + 1u], p_next);
+                        y = fma(n2, sh_q0[j + 2u], y); p_next = fma(n2, sh_k1[j + 2u], p_next);
+                        y = fma(n3, sh_q0[j + 3u], y); p_next = fma(n3, sh_k1[j + 3u], p_next);
+                    }
+                } else {
+                    for (uint j = 0u; j < 128u; j += 4u) {
+                        uint o0 = j * 128u + d, o1 = o0 + 128u, o2 = o0 + 256u, o3 = o0 + 384u;
+                        float r0 = STATE[src_base + o0], r1 = STATE[src_base + o1], r2 = STATE[src_base + o2], r3 = STATE[src_base + o3];
+                        float n0 = fma(r0, decay, sh_k0[j] * correction);
+                        float n1 = fma(r1, decay, sh_k0[j + 1u] * correction);
+                        float n2 = fma(r2, decay, sh_k0[j + 2u] * correction);
+                        float n3 = fma(r3, decay, sh_k0[j + 3u] * correction);
+                        STATE[dst_base + o0] = n0; STATE[dst_base + o1] = n1; STATE[dst_base + o2] = n2; STATE[dst_base + o3] = n3;
+                        y = fma(n0, sh_q0[j], y); y = fma(n1, sh_q0[j + 1u], y); y = fma(n2, sh_q0[j + 2u], y); y = fma(n3, sh_q0[j + 3u], y);
+                    }
+                }
+            } else if (step == 1u) {
+                if (pc.n_tok > 2u) {
+                    for (uint j = 0u; j < 128u; j += 4u) {
+                        uint o0 = j * 128u + d, o1 = o0 + 128u, o2 = o0 + 256u, o3 = o0 + 384u;
+                        float r0 = STATE[src_base + o0], r1 = STATE[src_base + o1], r2 = STATE[src_base + o2], r3 = STATE[src_base + o3];
+                        float n0 = fma(r0, decay, sh_k1[j] * correction);
+                        float n1 = fma(r1, decay, sh_k1[j + 1u] * correction);
+                        float n2 = fma(r2, decay, sh_k1[j + 2u] * correction);
+                        float n3 = fma(r3, decay, sh_k1[j + 3u] * correction);
+                        STATE[dst_base + o0] = n0; STATE[dst_base + o1] = n1; STATE[dst_base + o2] = n2; STATE[dst_base + o3] = n3;
+                        y = fma(n0, sh_q1[j], y);      p_next = fma(n0, sh_k2[j], p_next);
+                        y = fma(n1, sh_q1[j + 1u], y); p_next = fma(n1, sh_k2[j + 1u], p_next);
+                        y = fma(n2, sh_q1[j + 2u], y); p_next = fma(n2, sh_k2[j + 2u], p_next);
+                        y = fma(n3, sh_q1[j + 3u], y); p_next = fma(n3, sh_k2[j + 3u], p_next);
+                    }
+                } else {
+                    for (uint j = 0u; j < 128u; j += 4u) {
+                        uint o0 = j * 128u + d, o1 = o0 + 128u, o2 = o0 + 256u, o3 = o0 + 384u;
+                        float r0 = STATE[src_base + o0], r1 = STATE[src_base + o1], r2 = STATE[src_base + o2], r3 = STATE[src_base + o3];
+                        float n0 = fma(r0, decay, sh_k1[j] * correction);
+                        float n1 = fma(r1, decay, sh_k1[j + 1u] * correction);
+                        float n2 = fma(r2, decay, sh_k1[j + 2u] * correction);
+                        float n3 = fma(r3, decay, sh_k1[j + 3u] * correction);
+                        STATE[dst_base + o0] = n0; STATE[dst_base + o1] = n1; STATE[dst_base + o2] = n2; STATE[dst_base + o3] = n3;
+                        y = fma(n0, sh_q1[j], y); y = fma(n1, sh_q1[j + 1u], y); y = fma(n2, sh_q1[j + 2u], y); y = fma(n3, sh_q1[j + 3u], y);
+                    }
+                }
+            } else if (step == 2u) {
+                if (pc.n_tok > 3u) {
+                    for (uint j = 0u; j < 128u; j += 4u) {
+                        uint o0 = j * 128u + d, o1 = o0 + 128u, o2 = o0 + 256u, o3 = o0 + 384u;
+                        float r0 = STATE[src_base + o0], r1 = STATE[src_base + o1], r2 = STATE[src_base + o2], r3 = STATE[src_base + o3];
+                        float n0 = fma(r0, decay, sh_k2[j] * correction);
+                        float n1 = fma(r1, decay, sh_k2[j + 1u] * correction);
+                        float n2 = fma(r2, decay, sh_k2[j + 2u] * correction);
+                        float n3 = fma(r3, decay, sh_k2[j + 3u] * correction);
+                        STATE[dst_base + o0] = n0; STATE[dst_base + o1] = n1; STATE[dst_base + o2] = n2; STATE[dst_base + o3] = n3;
+                        y = fma(n0, sh_q2[j], y);      p_next = fma(n0, sh_k3[j], p_next);
+                        y = fma(n1, sh_q2[j + 1u], y); p_next = fma(n1, sh_k3[j + 1u], p_next);
+                        y = fma(n2, sh_q2[j + 2u], y); p_next = fma(n2, sh_k3[j + 2u], p_next);
+                        y = fma(n3, sh_q2[j + 3u], y); p_next = fma(n3, sh_k3[j + 3u], p_next);
+                    }
+                } else {
+                    for (uint j = 0u; j < 128u; j += 4u) {
+                        uint o0 = j * 128u + d, o1 = o0 + 128u, o2 = o0 + 256u, o3 = o0 + 384u;
+                        float r0 = STATE[src_base + o0], r1 = STATE[src_base + o1], r2 = STATE[src_base + o2], r3 = STATE[src_base + o3];
+                        float n0 = fma(r0, decay, sh_k2[j] * correction);
+                        float n1 = fma(r1, decay, sh_k2[j + 1u] * correction);
+                        float n2 = fma(r2, decay, sh_k2[j + 2u] * correction);
+                        float n3 = fma(r3, decay, sh_k2[j + 3u] * correction);
+                        STATE[dst_base + o0] = n0; STATE[dst_base + o1] = n1; STATE[dst_base + o2] = n2; STATE[dst_base + o3] = n3;
+                        y = fma(n0, sh_q2[j], y); y = fma(n1, sh_q2[j + 1u], y); y = fma(n2, sh_q2[j + 2u], y); y = fma(n3, sh_q2[j + 3u], y);
+                    }
+                }
+            } else {
+                for (uint j = 0u; j < 128u; j += 4u) {
+                    uint o0 = j * 128u + d, o1 = o0 + 128u, o2 = o0 + 256u, o3 = o0 + 384u;
+                    float r0 = STATE[src_base + o0], r1 = STATE[src_base + o1], r2 = STATE[src_base + o2], r3 = STATE[src_base + o3];
+                    float n0 = fma(r0, decay, sh_k3[j] * correction);
+                    float n1 = fma(r1, decay, sh_k3[j + 1u] * correction);
+                    float n2 = fma(r2, decay, sh_k3[j + 2u] * correction);
+                    float n3 = fma(r3, decay, sh_k3[j + 3u] * correction);
+                    STATE[dst_base + o0] = n0; STATE[dst_base + o1] = n1; STATE[dst_base + o2] = n2; STATE[dst_base + o3] = n3;
+                    y = fma(n0, sh_q3[j], y); y = fma(n1, sh_q3[j + 1u], y); y = fma(n2, sh_q3[j + 2u], y); y = fma(n3, sh_q3[j + 3u], y);
+                }
             }
+            p_raw = p_next;
 
             float yf = bf(to_bf16(y));
-            sh_ys0[d] = yf * yf;
-            barrier();
+            if (step == 0u) { yf0 = yf; sh_ys0[d] = yf * yf; }
+            else if (step == 1u) { yf1 = yf; sh_ys1[d] = yf * yf; }
+            else if (step == 2u) { yf2 = yf; sh_ys2[d] = yf * yf; }
+            else { yf3 = yf; sh_ys3[d] = yf * yf; }
+        }
+        barrier();
 
+        for (uint step = 0u; step < pc.n_tok; ++step) {
+            uint t = t0 + step;
+            uint xt = t * pc.x_stride;
             float ss = 0.0;
-            for (uint j = 0u; j < 128u; ++j) ss += sh_ys0[j];
+            float yfs = yf0;
+            if (step == 0u) { for (uint j = 0u; j < 128u; ++j) ss += sh_ys0[j]; }
+            else if (step == 1u) { yfs = yf1; for (uint j = 0u; j < 128u; ++j) ss += sh_ys1[j]; }
+            else if (step == 2u) { yfs = yf2; for (uint j = 0u; j < 128u; ++j) ss += sh_ys2[j]; }
+            else { yfs = yf3; for (uint j = 0u; j < 128u; ++j) ss += sh_ys3[j]; }
             float inv = 1.0 / sqrt(ss / 128.0 + pc.eps);
-            float w = cut(yf * inv) * norm_d;
+            float w = cut(yfs * inv) * norm_d;
             if (pc.norm_mid_bf16 != 0u) w = cut(w);
             float z = bf(X[xt + ch + head * 128u + d]);
             float g = use_sig ? tf_sigmoid(z) : tf_silu(z);
             OUT[t * out_stride + head * 128u + d] = to_bf16(w * g);
-            barrier();
         }
         return;
     }

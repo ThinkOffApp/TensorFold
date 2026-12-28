@@ -57,30 +57,48 @@ void main() {
     uint w_row = c0 * K8;
     uint g_row = c0 * G;
 
-    for (uint g2 = 0u; g2 < G2; ++g2) {
-        uint x_idx = (g2 << 6u) + (lane << 2u);
-        uint x01 = X2[x_idx];     uint x23 = X2[x_idx + 1u];
-        uint x45 = X2[x_idx + 2u]; uint x67 = X2[x_idx + 3u];
-        float a0 = uintBitsToFloat((x01 & 0xffffu) << 16u); float a1 = uintBitsToFloat(x01 & 0xffff0000u);
-        float a2 = uintBitsToFloat((x23 & 0xffffu) << 16u); float a3 = uintBitsToFloat(x23 & 0xffff0000u);
-        float a4 = uintBitsToFloat((x45 & 0xffffu) << 16u); float a5 = uintBitsToFloat(x45 & 0xffff0000u);
-        float a6 = uintBitsToFloat((x67 & 0xffffu) << 16u); float a7 = uintBitsToFloat(x67 & 0xffff0000u);
-        float asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+    if (G2 > 0u) {
+        uint w_cur = W8[w_row + lane];
+        uint gi_cur = g_row + half_g;
+        float sc_cur = bf(SC[gi_cur]);
+        float bi_cur = bf(BI[gi_cur]);
 
-        uint y01 = X2[K2 + x_idx];     uint y23 = X2[K2 + x_idx + 1u];
-        uint y45 = X2[K2 + x_idx + 2u]; uint y67 = X2[K2 + x_idx + 3u];
-        float b0 = uintBitsToFloat((y01 & 0xffffu) << 16u); float b1 = uintBitsToFloat(y01 & 0xffff0000u);
-        float b2 = uintBitsToFloat((y23 & 0xffffu) << 16u); float b3 = uintBitsToFloat(y23 & 0xffff0000u);
-        float b4 = uintBitsToFloat((y45 & 0xffffu) << 16u); float b5 = uintBitsToFloat(y45 & 0xffff0000u);
-        float b6 = uintBitsToFloat((y67 & 0xffffu) << 16u); float b7 = uintBitsToFloat(y67 & 0xffff0000u);
-        float bsum = ((b0 + b1) + (b2 + b3)) + ((b4 + b5) + (b6 + b7));
+        for (uint g2 = 0u; g2 < G2; ++g2) {
+            uint x_idx = (g2 << 6u) + (lane << 2u);
+            uint x01 = X2[x_idx];     uint x23 = X2[x_idx + 1u];
+            uint x45 = X2[x_idx + 2u]; uint x67 = X2[x_idx + 3u];
+            uint y01 = X2[K2 + x_idx];     uint y23 = X2[K2 + x_idx + 1u];
+            uint y45 = X2[K2 + x_idx + 2u]; uint y67 = X2[K2 + x_idx + 3u];
 
-        uint gi0 = g_row + (g2 << 1u) + half_g;
-        uint w = W8[w_row + (g2 << 4u) + lane];
-        float sc = bf(SC[gi0]);
-        float bi = bf(BI[gi0]);
-        t0 += dot8_q4(w, sc, bi, asum, a0, a1, a2, a3, a4, a5, a6, a7);
-        u0 += dot8_q4(w, sc, bi, bsum, b0, b1, b2, b3, b4, b5, b6, b7);
+            uint w_next = 0u;
+            float sc_next = 0.0, bi_next = 0.0;
+            if (g2 + 1u < G2) {
+                uint g2n = g2 + 1u;
+                uint gi_n = g_row + (g2n << 1u) + half_g;
+                w_next = W8[w_row + (g2n << 4u) + lane];
+                sc_next = bf(SC[gi_n]);
+                bi_next = bf(BI[gi_n]);
+            }
+
+            float a0 = uintBitsToFloat((x01 & 0xffffu) << 16u); float a1 = uintBitsToFloat(x01 & 0xffff0000u);
+            float a2 = uintBitsToFloat((x23 & 0xffffu) << 16u); float a3 = uintBitsToFloat(x23 & 0xffff0000u);
+            float a4 = uintBitsToFloat((x45 & 0xffffu) << 16u); float a5 = uintBitsToFloat(x45 & 0xffff0000u);
+            float a6 = uintBitsToFloat((x67 & 0xffffu) << 16u); float a7 = uintBitsToFloat(x67 & 0xffff0000u);
+            float asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+
+            float b0 = uintBitsToFloat((y01 & 0xffffu) << 16u); float b1 = uintBitsToFloat(y01 & 0xffff0000u);
+            float b2 = uintBitsToFloat((y23 & 0xffffu) << 16u); float b3 = uintBitsToFloat(y23 & 0xffff0000u);
+            float b4 = uintBitsToFloat((y45 & 0xffffu) << 16u); float b5 = uintBitsToFloat(y45 & 0xffff0000u);
+            float b6 = uintBitsToFloat((y67 & 0xffffu) << 16u); float b7 = uintBitsToFloat(y67 & 0xffff0000u);
+            float bsum = ((b0 + b1) + (b2 + b3)) + ((b4 + b5) + (b6 + b7));
+
+            t0 += dot8_q4(w_cur, sc_cur, bi_cur, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+            u0 += dot8_q4(w_cur, sc_cur, bi_cur, bsum, b0, b1, b2, b3, b4, b5, b6, b7);
+
+            w_cur = w_next;
+            sc_cur = sc_next;
+            bi_cur = bi_next;
+        }
     }
 
     t0 = xor_reduce16(t0);

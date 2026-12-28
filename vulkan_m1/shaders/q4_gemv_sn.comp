@@ -6,7 +6,7 @@
 // Dispatch: ((N + 3) / 4, 1, 1) with 64 threads/group.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer XBuf { uint X2[]; };
+layout(set = 0, binding = 0) readonly buffer XBuf { uvec4 X8[]; };
 layout(set = 0, binding = 1) readonly buffer WBuf { uint W8[]; };
 layout(set = 0, binding = 2) readonly buffer SBuf { uint16_t SC[]; };
 layout(set = 0, binding = 3) readonly buffer BBuf { uint16_t BI[]; };
@@ -57,17 +57,18 @@ void main() {
     uint g_row = c0 * G;
 
     for (uint g2 = 0u; g2 < G2; ++g2) {
-        uint x_idx = (g2 << 6u) + (lane << 2u);
-        uint x01 = X2[x_idx];     uint x23 = X2[x_idx + 1u];
-        uint x45 = X2[x_idx + 2u]; uint x67 = X2[x_idx + 3u];
-        float a0 = uintBitsToFloat((x01 & 0xffffu) << 16u); float a1 = uintBitsToFloat(x01 & 0xffff0000u);
-        float a2 = uintBitsToFloat((x23 & 0xffffu) << 16u); float a3 = uintBitsToFloat(x23 & 0xffff0000u);
-        float a4 = uintBitsToFloat((x45 & 0xffffu) << 16u); float a5 = uintBitsToFloat(x45 & 0xffff0000u);
-        float a6 = uintBitsToFloat((x67 & 0xffffu) << 16u); float a7 = uintBitsToFloat(x67 & 0xffff0000u);
+        uint w_off = (g2 << 4u) + lane;
+        uint gi0 = g_row + (g2 << 1u) + half_g;
+        uint w0 = W8[w_row + w_off];
+        float sc0 = bf(SC[gi0]), bi0 = bf(BI[gi0]);
+        uvec4 xv = X8[w_off];
+        float a0 = uintBitsToFloat((xv.x & 0xffffu) << 16u); float a1 = uintBitsToFloat(xv.x & 0xffff0000u);
+        float a2 = uintBitsToFloat((xv.y & 0xffffu) << 16u); float a3 = uintBitsToFloat(xv.y & 0xffff0000u);
+        float a4 = uintBitsToFloat((xv.z & 0xffffu) << 16u); float a5 = uintBitsToFloat(xv.z & 0xffff0000u);
+        float a6 = uintBitsToFloat((xv.w & 0xffffu) << 16u); float a7 = uintBitsToFloat(xv.w & 0xffff0000u);
         float asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
 
-        uint gi0 = g_row + (g2 << 1u) + half_g;
-        t0 += dot8_q4(W8[w_row + (g2 << 4u) + lane], bf(SC[gi0]), bf(BI[gi0]), asum, a0, a1, a2, a3, a4, a5, a6, a7);
+        t0 += dot8_q4(w0, sc0, bi0, asum, a0, a1, a2, a3, a4, a5, a6, a7);
     }
 
     t0 = xor_reduce16(t0);

@@ -3,9 +3,7 @@
 #include "common.glsl"
 
 // Batched QSA causal prefill attention (4 query tokens per workgroup, 4x KV reuse) + sigmoid output gate.
-// 100% bit-exact binary-tree reduction order with qsa_attn.comp:
-//   s=128,64 in shared vec4[256] + s=32,16,8,4,2,1 via subgroupShuffleXor in subgroup 0 (when sg>=64)
-//   -> 3 barriers per KV token shared across 4 query tokens (0.75 barriers/query token vs 10 in qsa_attn.comp).
+// Bit-exact with qsa_attn.comp (same tree of additions); 2 barriers per 64 KV tokens with subgroups of 64 or more.
 // Dispatch: (NQ, (n_tok + 3) / 4, 1) with 256 threads/group (1 thread per head_dim d=0..255).
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -26,8 +24,8 @@ layout(push_constant) uniform PC {
     uint tok_off; // starting token offset in Q, P, OUT
 } pc;
 
+const uint BT = 64u;
 shared vec4 sh_dot[256];
-shared vec4 sh_res;
 
 void main() {
     uint d = gl_LocalInvocationID.x; // 0..255
@@ -64,75 +62,152 @@ void main() {
     uint p2_lim = pc.pos0 + t2;
     uint p3_lim = pc.pos0 + t3;
     uint ntok_max = pc.pos0 + t0 + cnt; // exclusive upper bound
-    bool fast_sg64 = (gl_SubgroupSize >= 64u);
-
-    for (uint t = 0u; t < ntok_max; ++t) {
-        uint kv_idx = (t * pc.nkv + kvh) * pc.hd + d;
-        float kv = bf(KC[kv_idx]);
-        sh_dot[d] = qv * kv;
-        barrier();
-
-        if (d < 128u) sh_dot[d] += sh_dot[d + 128u];
-        barrier();
-
-        if (fast_sg64) {
-            if (d < 64u) {
-                vec4 v = sh_dot[d] + sh_dot[d + 64u];
+    if (gl_SubgroupSize >= 64u) {
+        // The scores of BT = 64 KV tokens between two barriers (4 blocks of 64 lanes, 16 tokens each), then the softmax
+        // recurrence over them without barriers. Same order of additions, so bit-identical to one token at a time.
+        uint lane = d & 63u, block = d >> 6u;
+        vec4 q[4];
+        for (uint i = 0u; i < 4u; ++i) {
+            uint h = head * pc.hd + lane + i * 64u;
+            q[i] = vec4(bf(Q[g0 * q_stride + h]),
+                        (cnt > 1u) ? bf(Q[g1 * q_stride + h]) : 0.0,
+                        (cnt > 2u) ? bf(Q[g2 * q_stride + h]) : 0.0,
+                        (cnt > 3u) ? bf(Q[g3 * q_stride + h]) : 0.0);
+        }
+        uint v_step = pc.nkv * pc.hd;
+        for (uint base = 0u; base < ntok_max; base += BT) {
+            for (uint j = 0u; j < 16u; ++j) {
+                uint slot = block * 16u + j;
+                uint k0 = (min(base + slot, ntok_max - 1u) * pc.nkv + kvh) * pc.hd + lane;
+                precise vec4 pa = q[0] * bf(KC[k0]);
+                precise vec4 pb = q[1] * bf(KC[k0 + 64u]);
+                precise vec4 pc_ = q[2] * bf(KC[k0 + 128u]);
+                precise vec4 pd = q[3] * bf(KC[k0 + 192u]);
+                precise vec4 s0 = pa + pc_;
+                precise vec4 s1 = pb + pd;
+                precise vec4 v = s0 + s1;
                 v += subgroupShuffleXor(v, 32u);
                 v += subgroupShuffleXor(v, 16u);
                 v += subgroupShuffleXor(v, 8u);
                 v += subgroupShuffleXor(v, 4u);
                 v += subgroupShuffleXor(v, 2u);
                 v += subgroupShuffleXor(v, 1u);
-                if (d == 0u) sh_res = v;
+                if (lane == 0u) sh_dot[slot] = v;
             }
             barrier();
-        } else {
-            for (uint s = 64u; s > 0u; s >>= 1u) {
+            uint n = min(BT, ntok_max - base);
+            uint v_base = (base * pc.nkv + kvh) * pc.hd + d;
+            if (cnt == 4u && base + BT <= p0_lim + 1u) {
+                vec4 mv = vec4(m0, m1, m2, m3);
+                vec4 lv = vec4(l0, l1, l2, l3);
+                vec4 av = vec4(acc0, acc1, acc2, acc3);
+                for (uint i = 0u; i < BT; ++i) {
+                    vec4 sc = sh_dot[i] * pc.scale;
+                    float vv = bf(VC[v_base + i * v_step]);
+                    vec4 mn = max(mv, sc);
+                    vec4 al = exp(mv - mn);
+                    vec4 p = exp(sc - mn);
+                    av = fma(av, al, p * vv);
+                    lv = fma(lv, al, p);
+                    mv = mn;
+                }
+                m0 = mv.x; m1 = mv.y; m2 = mv.z; m3 = mv.w;
+                l0 = lv.x; l1 = lv.y; l2 = lv.z; l3 = lv.w;
+                acc0 = av.x; acc1 = av.y; acc2 = av.z; acc3 = av.w;
+            } else {
+                for (uint i = 0u; i < n; ++i) {
+                    uint t = base + i;
+                    vec4 dots = sh_dot[i];
+                    float vv = bf(VC[v_base + i * v_step]);
+                    if (t <= p0_lim) {
+                        float sc = dots.x * pc.scale;
+                        float mn = max(m0, sc);
+                        float al = exp(m0 - mn);
+                        float p = exp(sc - mn);
+                        acc0 = fma(acc0, al, p * vv);
+                        l0 = fma(l0, al, p);
+                        m0 = mn;
+                    }
+                    if (cnt > 1u && t <= p1_lim) {
+                        float sc = dots.y * pc.scale;
+                        float mn = max(m1, sc);
+                        float al = exp(m1 - mn);
+                        float p = exp(sc - mn);
+                        acc1 = fma(acc1, al, p * vv);
+                        l1 = fma(l1, al, p);
+                        m1 = mn;
+                    }
+                    if (cnt > 2u && t <= p2_lim) {
+                        float sc = dots.z * pc.scale;
+                        float mn = max(m2, sc);
+                        float al = exp(m2 - mn);
+                        float p = exp(sc - mn);
+                        acc2 = fma(acc2, al, p * vv);
+                        l2 = fma(l2, al, p);
+                        m2 = mn;
+                    }
+                    if (cnt > 3u && t <= p3_lim) {
+                        float sc = dots.w * pc.scale;
+                        float mn = max(m3, sc);
+                        float al = exp(m3 - mn);
+                        float p = exp(sc - mn);
+                        acc3 = fma(acc3, al, p * vv);
+                        l3 = fma(l3, al, p);
+                        m3 = mn;
+                    }
+                }
+            }
+            barrier();
+        }
+    } else {
+        for (uint t = 0u; t < ntok_max; ++t) {
+            uint kv_idx = (t * pc.nkv + kvh) * pc.hd + d;
+            float kv = bf(KC[kv_idx]);
+            sh_dot[d] = qv * kv;
+            barrier();
+            for (uint s = 128u; s > 0u; s >>= 1u) {
                 if (d < s) sh_dot[d] += sh_dot[d + s];
                 barrier();
             }
-            if (d == 0u) sh_res = sh_dot[0];
+            vec4 dots = sh_dot[0];
             barrier();
-        }
-
-        vec4 dots = sh_res;
-        float vv = bf(VC[kv_idx]);
-        if (t <= p0_lim) {
-            float sc = dots.x * pc.scale;
-            float mn = max(m0, sc);
-            float al = exp(m0 - mn);
-            float p = exp(sc - mn);
-            acc0 = fma(acc0, al, p * vv);
-            l0 = fma(l0, al, p);
-            m0 = mn;
-        }
-        if (cnt > 1u && t <= p1_lim) {
-            float sc = dots.y * pc.scale;
-            float mn = max(m1, sc);
-            float al = exp(m1 - mn);
-            float p = exp(sc - mn);
-            acc1 = fma(acc1, al, p * vv);
-            l1 = fma(l1, al, p);
-            m1 = mn;
-        }
-        if (cnt > 2u && t <= p2_lim) {
-            float sc = dots.z * pc.scale;
-            float mn = max(m2, sc);
-            float al = exp(m2 - mn);
-            float p = exp(sc - mn);
-            acc2 = fma(acc2, al, p * vv);
-            l2 = fma(l2, al, p);
-            m2 = mn;
-        }
-        if (cnt > 3u && t <= p3_lim) {
-            float sc = dots.w * pc.scale;
-            float mn = max(m3, sc);
-            float al = exp(m3 - mn);
-            float p = exp(sc - mn);
-            acc3 = fma(acc3, al, p * vv);
-            l3 = fma(l3, al, p);
-            m3 = mn;
+            float vv = bf(VC[kv_idx]);
+            if (t <= p0_lim) {
+                float sc = dots.x * pc.scale;
+                float mn = max(m0, sc);
+                float al = exp(m0 - mn);
+                float p = exp(sc - mn);
+                acc0 = fma(acc0, al, p * vv);
+                l0 = fma(l0, al, p);
+                m0 = mn;
+            }
+            if (cnt > 1u && t <= p1_lim) {
+                float sc = dots.y * pc.scale;
+                float mn = max(m1, sc);
+                float al = exp(m1 - mn);
+                float p = exp(sc - mn);
+                acc1 = fma(acc1, al, p * vv);
+                l1 = fma(l1, al, p);
+                m1 = mn;
+            }
+            if (cnt > 2u && t <= p2_lim) {
+                float sc = dots.z * pc.scale;
+                float mn = max(m2, sc);
+                float al = exp(m2 - mn);
+                float p = exp(sc - mn);
+                acc2 = fma(acc2, al, p * vv);
+                l2 = fma(l2, al, p);
+                m2 = mn;
+            }
+            if (cnt > 3u && t <= p3_lim) {
+                float sc = dots.w * pc.scale;
+                float mn = max(m3, sc);
+                float al = exp(m3 - mn);
+                float p = exp(sc - mn);
+                acc3 = fma(acc3, al, p * vv);
+                l3 = fma(l3, al, p);
+                m3 = mn;
+            }
         }
     }
 

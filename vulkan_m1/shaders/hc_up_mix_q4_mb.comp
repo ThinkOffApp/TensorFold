@@ -6,7 +6,7 @@
 // Dispatch: ((hidden + 3) / 4, (n_tok + 3) / 4, 1) with 64 threads/group.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer LowBuf { uint LOW2[]; };
+layout(set = 0, binding = 0) readonly buffer LowBuf { uvec4 LOW8[]; };
 layout(set = 0, binding = 1) readonly buffer WBuf { uint W8[]; };
 layout(set = 0, binding = 2) readonly buffer SBuf { uint16_t SC[]; };
 layout(set = 0, binding = 3) readonly buffer BBuf { uint16_t BI[]; };
@@ -21,7 +21,7 @@ layout(push_constant) uniform PC {
     uint tok_off;
 } pc;
 
-float xor_reduce16(float v) {
+vec4 xor_reduce16(vec4 v) {
     v += subgroupShuffleXor(v, 8u);
     v += subgroupShuffleXor(v, 4u);
     v += subgroupShuffleXor(v, 2u);
@@ -29,19 +29,22 @@ float xor_reduce16(float v) {
     return v;
 }
 
-float dot8_q4(uint w8, float sc, float bi, float asum,
-              float a0, float a1, float a2, float a3,
-              float a4, float a5, float a6, float a7) {
-    float s = float(w8 & 15u) * a0;
-    s = fma(float((w8 >> 4u) & 15u), a1, s);
-    s = fma(float((w8 >> 8u) & 15u), a2, s);
-    s = fma(float((w8 >> 12u) & 15u), a3, s);
-    s = fma(float((w8 >> 16u) & 15u), a4, s);
-    s = fma(float((w8 >> 20u) & 15u), a5, s);
-    s = fma(float((w8 >> 24u) & 15u), a6, s);
-    s = fma(float(w8 >> 28u), a7, s);
-    return fma(s, sc, bi * asum);
+vec4 dot8_q4(uint w8, float sc, float bi, vec4 asum,
+             vec4 a0, vec4 a1, vec4 a2, vec4 a3,
+             vec4 a4, vec4 a5, vec4 a6, vec4 a7) {
+    vec4 s = float(w8 & 15u) * a0;
+    s = fma(vec4(float((w8 >> 4u) & 15u)), a1, s);
+    s = fma(vec4(float((w8 >> 8u) & 15u)), a2, s);
+    s = fma(vec4(float((w8 >> 12u) & 15u)), a3, s);
+    s = fma(vec4(float((w8 >> 16u) & 15u)), a4, s);
+    s = fma(vec4(float((w8 >> 20u) & 15u)), a5, s);
+    s = fma(vec4(float((w8 >> 24u) & 15u)), a6, s);
+    s = fma(vec4(float(w8 >> 28u)), a7, s);
+    return fma(s, vec4(sc), bi * asum);
 }
+
+vec4 lo4(uvec4 x) { return uintBitsToFloat((x & 0xffffu) << 16u); }
+vec4 hi4(uvec4 x) { return uintBitsToFloat(x & 0xffff0000u); }
 
 void main() {
     uint sub = gl_LocalInvocationID.x >> 4u;  // 0..3
@@ -52,19 +55,14 @@ void main() {
 
     uint n_loc = min(4u, pc.n_tok - loc0);
     uint tok0 = pc.tok_off + loc0;
-    uint K2 = pc.k >> 1u;
     uint K8 = pc.k >> 3u;
     uint G = pc.k >> 6u;
     uint G2 = pc.k >> 7u;
     uint half_g = lane >> 3u;
     uint W = pc.streams * pc.hidden;
-    uint low_b[4];
-    for (uint m = 0u; m < 4u; ++m) {
-        low_b[m] = (tok0 + min(m, n_loc - 1u)) * K2;
-    }
+    uvec4 low_b = (uvec4(tok0) + min(uvec4(0u, 1u, 2u, 3u), uvec4(n_loc - 1u))) * K8;
 
-    float t0[4]; float t1[4]; float t2[4]; float t3[4];
-    for (uint m = 0u; m < 4u; ++m) { t0[m] = 0.0; t1[m] = 0.0; t2[m] = 0.0; t3[m] = 0.0; }
+    vec4 t0 = vec4(0.0), t1 = vec4(0.0), t2 = vec4(0.0), t3 = vec4(0.0);
     uint c0 = j;
     uint c1 = pc.hidden + j;
     uint c2 = 2u * pc.hidden + j;
@@ -72,7 +70,6 @@ void main() {
 
     for (uint g2 = 0u; g2 < G2; ++g2) {
         uint g = (g2 << 1u) + half_g;
-        uint x_idx = (g2 << 6u) + (lane << 2u);
         uint w_off = (g2 << 4u) + lane;
 
         uint gi0 = c0 * G + g;
@@ -84,38 +81,38 @@ void main() {
         uint gi3 = c3 * G + g;
         uint w3 = W8[c3 * K8 + w_off]; float sc3 = bf(SC[gi3]), bi3 = bf(BI[gi3]);
 
-        for (uint m = 0u; m < 4u; ++m) {
-            if (m >= n_loc) break;
-            uint lb = low_b[m] + x_idx;
-            uint x01 = LOW2[lb],      x23 = LOW2[lb + 1u];
-            uint x45 = LOW2[lb + 2u], x67 = LOW2[lb + 3u];
-            float a0 = uintBitsToFloat((x01 & 0xffffu) << 16u), a1 = uintBitsToFloat(x01 & 0xffff0000u);
-            float a2 = uintBitsToFloat((x23 & 0xffffu) << 16u), a3 = uintBitsToFloat(x23 & 0xffff0000u);
-            float a4 = uintBitsToFloat((x45 & 0xffffu) << 16u), a5 = uintBitsToFloat(x45 & 0xffff0000u);
-            float a6 = uintBitsToFloat((x67 & 0xffffu) << 16u), a7 = uintBitsToFloat(x67 & 0xffff0000u);
-            float asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+        uvec4 m0 = LOW8[low_b.x + w_off];
+        uvec4 m1 = LOW8[low_b.y + w_off];
+        uvec4 m2 = LOW8[low_b.z + w_off];
+        uvec4 m3 = LOW8[low_b.w + w_off];
+        uvec4 x01 = uvec4(m0.x, m1.x, m2.x, m3.x);
+        uvec4 x23 = uvec4(m0.y, m1.y, m2.y, m3.y);
+        uvec4 x45 = uvec4(m0.z, m1.z, m2.z, m3.z);
+        uvec4 x67 = uvec4(m0.w, m1.w, m2.w, m3.w);
 
-            t0[m] += dot8_q4(w0, sc0, bi0, asum, a0, a1, a2, a3, a4, a5, a6, a7);
-            t1[m] += dot8_q4(w1, sc1, bi1, asum, a0, a1, a2, a3, a4, a5, a6, a7);
-            t2[m] += dot8_q4(w2, sc2, bi2, asum, a0, a1, a2, a3, a4, a5, a6, a7);
-            t3[m] += dot8_q4(w3, sc3, bi3, asum, a0, a1, a2, a3, a4, a5, a6, a7);
-        }
+        vec4 a0 = lo4(x01), a1 = hi4(x01), a2 = lo4(x23), a3 = hi4(x23);
+        vec4 a4 = lo4(x45), a5 = hi4(x45), a6 = lo4(x67), a7 = hi4(x67);
+        vec4 asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+
+        t0 += dot8_q4(w0, sc0, bi0, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+        t1 += dot8_q4(w1, sc1, bi1, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+        t2 += dot8_q4(w2, sc2, bi2, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+        t3 += dot8_q4(w3, sc3, bi3, asum, a0, a1, a2, a3, a4, a5, a6, a7);
     }
 
-    for (uint m = 0u; m < 4u; ++m) {
-        if (m >= n_loc) break;
-        float r0 = xor_reduce16(t0[m]);
-        float r1 = xor_reduce16(t1[m]);
-        float r2 = xor_reduce16(t2[m]);
-        float r3 = xor_reduce16(t3[m]);
-        if (lane == 0u) {
+    vec4 r0 = xor_reduce16(t0);
+    vec4 r1 = xor_reduce16(t1);
+    vec4 r2 = xor_reduce16(t2);
+    vec4 r3 = xor_reduce16(t3);
+    if (lane == 0u) {
+        for (uint m = 0u; m < n_loc; ++m) {
             uint tm = tok0 + m;
             uint nb = tm * W;
             float s = 0.0;
-            s += cut(cut(tf_sigmoid(bf(to_bf16(r0)))) * bf(NORMED[nb + c0]));
-            s += cut(cut(tf_sigmoid(bf(to_bf16(r1)))) * bf(NORMED[nb + c1]));
-            s += cut(cut(tf_sigmoid(bf(to_bf16(r2)))) * bf(NORMED[nb + c2]));
-            s += cut(cut(tf_sigmoid(bf(to_bf16(r3)))) * bf(NORMED[nb + c3]));
+            s += cut(cut(tf_sigmoid(bf(to_bf16(r0[m])))) * bf(NORMED[nb + c0]));
+            s += cut(cut(tf_sigmoid(bf(to_bf16(r1[m])))) * bf(NORMED[nb + c1]));
+            s += cut(cut(tf_sigmoid(bf(to_bf16(r2[m])))) * bf(NORMED[nb + c2]));
+            s += cut(cut(tf_sigmoid(bf(to_bf16(r3[m])))) * bf(NORMED[nb + c3]));
             MIXED[tm * pc.hidden + j] = to_bf16(s / float(pc.streams));
         }
     }

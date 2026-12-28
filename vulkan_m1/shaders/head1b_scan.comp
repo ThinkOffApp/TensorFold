@@ -1,0 +1,188 @@
+#version 450
+#include "common.glsl"
+
+// HEAD1B stage 1: 1-bit Hadamard shortlist scan across full VOCAB (248,320 rows, 60.6 MiB).
+// Each workgroup (256 WGs x 64 threads) scans a stripe of rows and emits its top-2 candidates per token
+// -> 512 candidate vocab IDs per token with ZERO global sorting.
+// - n_tok == 1: keeps the 16 uint32 bit-planes in registers (zero shared-mem reads, zero pre-loop barrier).
+// - n_tok >= 2: stages all active tokens' bit-planes in scalar shared uint sh_hx[4][256] (avoids 64-VGPR
+//   scratch spills and avoids Adreno 750/840 shared-uvec4 miscompiles).
+// Dispatch: (256, 1, 1) with 64 threads/group (4 sub-warps x 16 lanes, 1 uvec4 = 128 bits/lane -> 2048 bits/row in 1 shot).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer HxBuf { uint HX[]; };       // [n_tok * 260]
+layout(set = 0, binding = 1) readonly buffer W1bBuf { uvec4 W1B[]; };    // [vocab * 16]
+layout(set = 0, binding = 2) readonly buffer ScBuf { uint16_t SC[]; };   // [vocab] bf16 row alpha
+layout(set = 0, binding = 3) writeonly buffer CandBuf { uint CAND[]; };  // [n_tok * 512]
+
+layout(push_constant) uniform PC {
+    uint vocab;
+    uint n_tok;
+} pc;
+
+int xor_reduce16_i(int v) {
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+int pop4(uvec4 v) {
+    return bitCount(v.x) + bitCount(v.y) + bitCount(v.z) + bitCount(v.w);
+}
+
+shared float sh_v[4][8];
+shared uint sh_id[4][8];
+shared uint sh_hx[4][256];
+shared int sh_cterm[4];
+
+uvec4 ld_sh(uint t, uint base) {
+    return uvec4(sh_hx[t][base], sh_hx[t][base + 1u], sh_hx[t][base + 2u], sh_hx[t][base + 3u]);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sub = tid >> 4u;    // 0..3
+    uint lane = tid & 15u;   // 0..15
+    uint wg = gl_WorkGroupID.x;
+    uint nt = min(pc.n_tok, 4u);
+    uint l4 = lane * 4u;
+
+    if (nt == 1u) {
+        uvec4 sb0 = uvec4(HX[l4],        HX[l4 + 1u],        HX[l4 + 2u],        HX[l4 + 3u]);
+        uvec4 sb1 = uvec4(HX[64u + l4],  HX[64u + l4 + 1u],  HX[64u + l4 + 2u],  HX[64u + l4 + 3u]);
+        uvec4 sb2 = uvec4(HX[128u + l4], HX[128u + l4 + 1u], HX[128u + l4 + 2u], HX[128u + l4 + 3u]);
+        uvec4 sb3 = uvec4(HX[192u + l4], HX[192u + l4 + 1u], HX[192u + l4 + 2u], HX[192u + l4 + 3u]);
+        int ct0 = int(HX[256u]);
+        float best0 = -3.4e38, best1 = -3.4e38;
+        uint id0 = 0u, id1 = 0u;
+        for (uint row = wg + sub * 256u; row < pc.vocab; row += 1024u) {
+            uvec4 w = W1B[row * 16u + lane];
+            int cu8 = pop4(w) << 3;
+            float alpha = bf(SC[row]);
+            int raw = (pop4(w & sb0) + (pop4(w & sb1) << 1)
+                     + (pop4(w & sb2) << 2) + (pop4(w & sb3) << 3)) - cu8;
+            raw = xor_reduce16_i(raw);
+            if (lane == 0u) {
+                float sc = alpha * float((raw << 1) - ct0);
+                if (sc > best0) { best1 = best0; id1 = id0; best0 = sc; id0 = row; }
+                else if (sc > best1) { best1 = sc; id1 = row; }
+            }
+        }
+        if (lane == 0u) {
+            sh_v[0][sub * 2u] = best0; sh_id[0][sub * 2u] = id0;
+            sh_v[0][sub * 2u + 1u] = best1; sh_id[0][sub * 2u + 1u] = id1;
+        }
+        barrier();
+        if (tid == 0u) {
+            float g0 = -3.4e38, g1 = -3.4e38;
+            uint gid0 = 0u, gid1 = 0u;
+            for (uint i = 0u; i < 8u; ++i) {
+                float v = sh_v[0][i];
+                uint id = sh_id[0][i];
+                if (v > g0) { g1 = g0; gid1 = gid0; g0 = v; gid0 = id; }
+                else if (v > g1) { g1 = v; gid1 = id; }
+            }
+            CAND[wg * 2u + 0u] = gid0;
+            CAND[wg * 2u + 1u] = gid1;
+        }
+        return;
+    }
+
+    for (uint t = 0u; t < nt; ++t) {
+        uint hb = t * 260u;
+        sh_hx[t][tid]        = HX[hb + tid];
+        sh_hx[t][tid + 64u]  = HX[hb + tid + 64u];
+        sh_hx[t][tid + 128u] = HX[hb + tid + 128u];
+        sh_hx[t][tid + 192u] = HX[hb + tid + 192u];
+        if (tid == 0u) sh_cterm[t] = int(HX[hb + 256u]);
+    }
+    barrier();
+
+    float best0_0 = -3.4e38, best1_0 = -3.4e38; uint id0_0 = 0u, id1_0 = 0u;
+    float best0_1 = -3.4e38, best1_1 = -3.4e38; uint id0_1 = 0u, id1_1 = 0u;
+    float best0_2 = -3.4e38, best1_2 = -3.4e38; uint id0_2 = 0u, id1_2 = 0u;
+    float best0_3 = -3.4e38, best1_3 = -3.4e38; uint id0_3 = 0u, id1_3 = 0u;
+    int ct0 = sh_cterm[0];
+    int ct1 = (nt > 1u) ? sh_cterm[1] : 0;
+    int ct2 = (nt > 2u) ? sh_cterm[2] : 0;
+    int ct3 = (nt > 3u) ? sh_cterm[3] : 0;
+
+    for (uint row = wg + sub * 256u; row < pc.vocab; row += 1024u) {
+        uvec4 w = W1B[row * 16u + lane];
+        int cu8 = pop4(w) << 3;
+        float alpha = bf(SC[row]);
+        {
+            int raw = (pop4(w & ld_sh(0u, l4)) + (pop4(w & ld_sh(0u, 64u + l4)) << 1)
+                     + (pop4(w & ld_sh(0u, 128u + l4)) << 2) + (pop4(w & ld_sh(0u, 192u + l4)) << 3)) - cu8;
+            raw = xor_reduce16_i(raw);
+            if (lane == 0u) {
+                float sc = alpha * float((raw << 1) - ct0);
+                if (sc > best0_0) { best1_0 = best0_0; id1_0 = id0_0; best0_0 = sc; id0_0 = row; }
+                else if (sc > best1_0) { best1_0 = sc; id1_0 = row; }
+            }
+        }
+        if (nt > 1u) {
+            int raw = (pop4(w & ld_sh(1u, l4)) + (pop4(w & ld_sh(1u, 64u + l4)) << 1)
+                     + (pop4(w & ld_sh(1u, 128u + l4)) << 2) + (pop4(w & ld_sh(1u, 192u + l4)) << 3)) - cu8;
+            raw = xor_reduce16_i(raw);
+            if (lane == 0u) {
+                float sc = alpha * float((raw << 1) - ct1);
+                if (sc > best0_1) { best1_1 = best0_1; id1_1 = id0_1; best0_1 = sc; id0_1 = row; }
+                else if (sc > best1_1) { best1_1 = sc; id1_1 = row; }
+            }
+        }
+        if (nt > 2u) {
+            int raw = (pop4(w & ld_sh(2u, l4)) + (pop4(w & ld_sh(2u, 64u + l4)) << 1)
+                     + (pop4(w & ld_sh(2u, 128u + l4)) << 2) + (pop4(w & ld_sh(2u, 192u + l4)) << 3)) - cu8;
+            raw = xor_reduce16_i(raw);
+            if (lane == 0u) {
+                float sc = alpha * float((raw << 1) - ct2);
+                if (sc > best0_2) { best1_2 = best0_2; id1_2 = id0_2; best0_2 = sc; id0_2 = row; }
+                else if (sc > best1_2) { best1_2 = sc; id1_2 = row; }
+            }
+        }
+        if (nt > 3u) {
+            int raw = (pop4(w & ld_sh(3u, l4)) + (pop4(w & ld_sh(3u, 64u + l4)) << 1)
+                     + (pop4(w & ld_sh(3u, 128u + l4)) << 2) + (pop4(w & ld_sh(3u, 192u + l4)) << 3)) - cu8;
+            raw = xor_reduce16_i(raw);
+            if (lane == 0u) {
+                float sc = alpha * float((raw << 1) - ct3);
+                if (sc > best0_3) { best1_3 = best0_3; id1_3 = id0_3; best0_3 = sc; id0_3 = row; }
+                else if (sc > best1_3) { best1_3 = sc; id1_3 = row; }
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        sh_v[0][sub * 2u] = best0_0; sh_id[0][sub * 2u] = id0_0;
+        sh_v[0][sub * 2u + 1u] = best1_0; sh_id[0][sub * 2u + 1u] = id1_0;
+        if (nt > 1u) {
+            sh_v[1][sub * 2u] = best0_1; sh_id[1][sub * 2u] = id0_1;
+            sh_v[1][sub * 2u + 1u] = best1_1; sh_id[1][sub * 2u + 1u] = id1_1;
+        }
+        if (nt > 2u) {
+            sh_v[2][sub * 2u] = best0_2; sh_id[2][sub * 2u] = id0_2;
+            sh_v[2][sub * 2u + 1u] = best1_2; sh_id[2][sub * 2u + 1u] = id1_2;
+        }
+        if (nt > 3u) {
+            sh_v[3][sub * 2u] = best0_3; sh_id[3][sub * 2u] = id0_3;
+            sh_v[3][sub * 2u + 1u] = best1_3; sh_id[3][sub * 2u + 1u] = id1_3;
+        }
+    }
+    barrier();
+
+    if (tid < nt) {
+        float g0 = -3.4e38, g1 = -3.4e38;
+        uint gid0 = 0u, gid1 = 0u;
+        for (uint i = 0u; i < 8u; ++i) {
+            float v = sh_v[tid][i];
+            uint id = sh_id[tid][i];
+            if (v > g0) { g1 = g0; gid1 = gid0; g0 = v; gid0 = id; }
+            else if (v > g1) { g1 = v; gid1 = id; }
+        }
+        CAND[tid * 512u + wg * 2u + 0u] = gid0;
+        CAND[tid * 512u + wg * 2u + 1u] = gid1;
+    }
+}

@@ -6,7 +6,7 @@
 // Dispatch: ((N + 3) / 4, (n_tok + 3) / 4, 1) with 64 threads/group (4 sub-warps x 16 lanes).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer XBuf { uint X2[]; };
+layout(set = 0, binding = 0) readonly buffer XBuf { uvec4 X8[]; };
 layout(set = 0, binding = 1) readonly buffer WgBuf { uint WG8[]; };
 layout(set = 0, binding = 2) readonly buffer SgBuf { uint16_t SG[]; };
 layout(set = 0, binding = 3) readonly buffer BgBuf { uint16_t BG[]; };
@@ -21,7 +21,7 @@ layout(push_constant) uniform PC {
     uint n_tok;
 } pc;
 
-float xor_reduce16(float v) {
+vec4 xor_reduce16(vec4 v) {
     v += subgroupShuffleXor(v, 8u);
     v += subgroupShuffleXor(v, 4u);
     v += subgroupShuffleXor(v, 2u);
@@ -29,19 +29,22 @@ float xor_reduce16(float v) {
     return v;
 }
 
-float dot8_q4(uint w8, float sc, float bi, float asum,
-              float a0, float a1, float a2, float a3,
-              float a4, float a5, float a6, float a7) {
-    float s = float(w8 & 15u) * a0;
-    s = fma(float((w8 >> 4u) & 15u), a1, s);
-    s = fma(float((w8 >> 8u) & 15u), a2, s);
-    s = fma(float((w8 >> 12u) & 15u), a3, s);
-    s = fma(float((w8 >> 16u) & 15u), a4, s);
-    s = fma(float((w8 >> 20u) & 15u), a5, s);
-    s = fma(float((w8 >> 24u) & 15u), a6, s);
-    s = fma(float(w8 >> 28u), a7, s);
-    return fma(s, sc, bi * asum);
+vec4 dot8_q4(uint w8, float sc, float bi, vec4 asum,
+             vec4 a0, vec4 a1, vec4 a2, vec4 a3,
+             vec4 a4, vec4 a5, vec4 a6, vec4 a7) {
+    vec4 s = float(w8 & 15u) * a0;
+    s = fma(vec4(float((w8 >> 4u) & 15u)), a1, s);
+    s = fma(vec4(float((w8 >> 8u) & 15u)), a2, s);
+    s = fma(vec4(float((w8 >> 12u) & 15u)), a3, s);
+    s = fma(vec4(float((w8 >> 16u) & 15u)), a4, s);
+    s = fma(vec4(float((w8 >> 20u) & 15u)), a5, s);
+    s = fma(vec4(float((w8 >> 24u) & 15u)), a6, s);
+    s = fma(vec4(float(w8 >> 28u)), a7, s);
+    return fma(s, vec4(sc), bi * asum);
 }
+
+vec4 lo4(uvec4 x) { return uintBitsToFloat((x & 0xffffu) << 16u); }
+vec4 hi4(uvec4 x) { return uintBitsToFloat(x & 0xffff0000u); }
 
 void main() {
     uint sub = gl_LocalInvocationID.x >> 4u;
@@ -51,7 +54,6 @@ void main() {
     if (c0 >= pc.n || tok0 >= pc.n_tok) return;
 
     uint cnt = min(4u, pc.n_tok - tok0);
-    uint K2 = pc.k >> 1u;
     uint K8 = pc.k >> 3u;
     uint G = pc.k >> 6u;
     uint G2 = pc.k >> 7u;
@@ -59,78 +61,43 @@ void main() {
 
     uint w_row = c0 * K8;
     uint g_row = c0 * G;
-    uint xb0 = tok0 * K2;
-    uint xb1 = (tok0 + 1u) * K2;
-    uint xb2 = (tok0 + 2u) * K2;
-    uint xb3 = (tok0 + 3u) * K2;
+    uvec4 xb = (uvec4(tok0) + min(uvec4(0u, 1u, 2u, 3u), uvec4(cnt - 1u))) * K8;
 
-    float tg0 = 0.0, tu0 = 0.0;
-    float tg1 = 0.0, tu1 = 0.0;
-    float tg2 = 0.0, tu2 = 0.0;
-    float tg3 = 0.0, tu3 = 0.0;
+    vec4 tg = vec4(0.0);
+    vec4 tu = vec4(0.0);
 
     for (uint g2 = 0u; g2 < G2; ++g2) {
-        uint x_idx = (g2 << 6u) + (lane << 2u);
-        uint w_off = w_row + (g2 << 4u) + lane;
+        uint x_idx = (g2 << 4u) + lane;
         uint gi = g_row + (g2 << 1u) + half_g;
-        uint wg = WG8[w_off]; float scg = bf(SG[gi]), big = bf(BG[gi]);
-        uint wu = WU8[w_off]; float scu = bf(SU[gi]), biu = bf(BU[gi]);
+        uint wg_cur = WG8[w_row + x_idx];
+        uint wu_cur = WU8[w_row + x_idx];
+        float scg_cur = bf(SG[gi]), big_cur = bf(BG[gi]);
+        float scu_cur = bf(SU[gi]), biu_cur = bf(BU[gi]);
 
-        {
-            uint x01 = X2[xb0 + x_idx];      uint x23 = X2[xb0 + x_idx + 1u];
-            uint x45 = X2[xb0 + x_idx + 2u]; uint x67 = X2[xb0 + x_idx + 3u];
-            float a0 = uintBitsToFloat((x01 & 0xffffu) << 16u); float a1 = uintBitsToFloat(x01 & 0xffff0000u);
-            float a2 = uintBitsToFloat((x23 & 0xffffu) << 16u); float a3 = uintBitsToFloat(x23 & 0xffff0000u);
-            float a4 = uintBitsToFloat((x45 & 0xffffu) << 16u); float a5 = uintBitsToFloat(x45 & 0xffff0000u);
-            float a6 = uintBitsToFloat((x67 & 0xffffu) << 16u); float a7 = uintBitsToFloat(x67 & 0xffff0000u);
-            float asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
-            tg0 += dot8_q4(wg, scg, big, asum, a0, a1, a2, a3, a4, a5, a6, a7);
-            tu0 += dot8_q4(wu, scu, biu, asum, a0, a1, a2, a3, a4, a5, a6, a7);
-        }
-        if (cnt > 1u) {
-            uint x01 = X2[xb1 + x_idx];      uint x23 = X2[xb1 + x_idx + 1u];
-            uint x45 = X2[xb1 + x_idx + 2u]; uint x67 = X2[xb1 + x_idx + 3u];
-            float a0 = uintBitsToFloat((x01 & 0xffffu) << 16u); float a1 = uintBitsToFloat(x01 & 0xffff0000u);
-            float a2 = uintBitsToFloat((x23 & 0xffffu) << 16u); float a3 = uintBitsToFloat(x23 & 0xffff0000u);
-            float a4 = uintBitsToFloat((x45 & 0xffffu) << 16u); float a5 = uintBitsToFloat(x45 & 0xffff0000u);
-            float a6 = uintBitsToFloat((x67 & 0xffffu) << 16u); float a7 = uintBitsToFloat(x67 & 0xffff0000u);
-            float asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
-            tg1 += dot8_q4(wg, scg, big, asum, a0, a1, a2, a3, a4, a5, a6, a7);
-            tu1 += dot8_q4(wu, scu, biu, asum, a0, a1, a2, a3, a4, a5, a6, a7);
-        }
-        if (cnt > 2u) {
-            uint x01 = X2[xb2 + x_idx];      uint x23 = X2[xb2 + x_idx + 1u];
-            uint x45 = X2[xb2 + x_idx + 2u]; uint x67 = X2[xb2 + x_idx + 3u];
-            float a0 = uintBitsToFloat((x01 & 0xffffu) << 16u); float a1 = uintBitsToFloat(x01 & 0xffff0000u);
-            float a2 = uintBitsToFloat((x23 & 0xffffu) << 16u); float a3 = uintBitsToFloat(x23 & 0xffff0000u);
-            float a4 = uintBitsToFloat((x45 & 0xffffu) << 16u); float a5 = uintBitsToFloat(x45 & 0xffff0000u);
-            float a6 = uintBitsToFloat((x67 & 0xffffu) << 16u); float a7 = uintBitsToFloat(x67 & 0xffff0000u);
-            float asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
-            tg2 += dot8_q4(wg, scg, big, asum, a0, a1, a2, a3, a4, a5, a6, a7);
-            tu2 += dot8_q4(wu, scu, biu, asum, a0, a1, a2, a3, a4, a5, a6, a7);
-        }
-        if (cnt > 3u) {
-            uint x01 = X2[xb3 + x_idx];      uint x23 = X2[xb3 + x_idx + 1u];
-            uint x45 = X2[xb3 + x_idx + 2u]; uint x67 = X2[xb3 + x_idx + 3u];
-            float a0 = uintBitsToFloat((x01 & 0xffffu) << 16u); float a1 = uintBitsToFloat(x01 & 0xffff0000u);
-            float a2 = uintBitsToFloat((x23 & 0xffffu) << 16u); float a3 = uintBitsToFloat(x23 & 0xffff0000u);
-            float a4 = uintBitsToFloat((x45 & 0xffffu) << 16u); float a5 = uintBitsToFloat(x45 & 0xffff0000u);
-            float a6 = uintBitsToFloat((x67 & 0xffffu) << 16u); float a7 = uintBitsToFloat(x67 & 0xffff0000u);
-            float asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
-            tg3 += dot8_q4(wg, scg, big, asum, a0, a1, a2, a3, a4, a5, a6, a7);
-            tu3 += dot8_q4(wu, scu, biu, asum, a0, a1, a2, a3, a4, a5, a6, a7);
-        }
+        uvec4 m0 = X8[xb.x + x_idx];
+        uvec4 m1 = X8[xb.y + x_idx];
+        uvec4 m2 = X8[xb.z + x_idx];
+        uvec4 m3 = X8[xb.w + x_idx];
+        uvec4 x01 = uvec4(m0.x, m1.x, m2.x, m3.x);
+        uvec4 x23 = uvec4(m0.y, m1.y, m2.y, m3.y);
+        uvec4 x45 = uvec4(m0.z, m1.z, m2.z, m3.z);
+        uvec4 x67 = uvec4(m0.w, m1.w, m2.w, m3.w);
+
+        vec4 a0 = lo4(x01), a1 = hi4(x01), a2 = lo4(x23), a3 = hi4(x23);
+        vec4 a4 = lo4(x45), a5 = hi4(x45), a6 = lo4(x67), a7 = hi4(x67);
+        vec4 asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+
+        tg += dot8_q4(wg_cur, scg_cur, big_cur, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+        tu += dot8_q4(wu_cur, scu_cur, biu_cur, asum, a0, a1, a2, a3, a4, a5, a6, a7);
     }
 
-    tg0 = xor_reduce16(tg0); tu0 = xor_reduce16(tu0);
-    if (cnt > 1u) { tg1 = xor_reduce16(tg1); tu1 = xor_reduce16(tu1); }
-    if (cnt > 2u) { tg2 = xor_reduce16(tg2); tu2 = xor_reduce16(tu2); }
-    if (cnt > 3u) { tg3 = xor_reduce16(tg3); tu3 = xor_reduce16(tu3); }
+    tg = xor_reduce16(tg);
+    tu = xor_reduce16(tu);
 
     if (lane == 0u) {
-        Y[tok0 * pc.n + c0] = to_bf16(cut(tf_silu(bf(to_bf16(tg0)))) * bf(to_bf16(tu0)));
-        if (cnt > 1u) Y[(tok0 + 1u) * pc.n + c0] = to_bf16(cut(tf_silu(bf(to_bf16(tg1)))) * bf(to_bf16(tu1)));
-        if (cnt > 2u) Y[(tok0 + 2u) * pc.n + c0] = to_bf16(cut(tf_silu(bf(to_bf16(tg2)))) * bf(to_bf16(tu2)));
-        if (cnt > 3u) Y[(tok0 + 3u) * pc.n + c0] = to_bf16(cut(tf_silu(bf(to_bf16(tg3)))) * bf(to_bf16(tu3)));
+        Y[tok0 * pc.n + c0] = to_bf16(cut(tf_silu(bf(to_bf16(tg.x)))) * bf(to_bf16(tu.x)));
+        if (cnt > 1u) Y[(tok0 + 1u) * pc.n + c0] = to_bf16(cut(tf_silu(bf(to_bf16(tg.y)))) * bf(to_bf16(tu.y)));
+        if (cnt > 2u) Y[(tok0 + 2u) * pc.n + c0] = to_bf16(cut(tf_silu(bf(to_bf16(tg.z)))) * bf(to_bf16(tu.z)));
+        if (cnt > 3u) Y[(tok0 + 3u) * pc.n + c0] = to_bf16(cut(tf_silu(bf(to_bf16(tg.w)))) * bf(to_bf16(tu.w)));
     }
 }

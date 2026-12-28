@@ -1,0 +1,101 @@
+#version 450
+#include "common.glsl"
+
+// HEAD1B stage 0: FWHT-2048 of b_mixed[tok] + 4-bit bit-plane packing.
+// Dispatch: (n_tok, 1, 1) with 256 threads/group. Requires D == 2048.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uvec4 X8[]; };   // [n_tok * 256] (bf16 packed)
+layout(set = 0, binding = 1) writeonly buffer HxBuf { uint HX[]; };  // [n_tok * 260] (4x64 planes + const + 3 pad)
+
+layout(push_constant) uniform PC {
+    uint d;
+    uint n_tok;
+} pc;
+
+shared float sh[2048];
+shared float s_max[256];
+shared int s_pop[64];
+
+void main() {
+    uint tok = gl_WorkGroupID.x;
+    if (tok >= pc.n_tok) return;
+    uint tid = gl_LocalInvocationID.x;
+
+    // 1. Load 2048 bf16 values into shared memory (8 values per thread via 128-bit uvec4)
+    uvec4 v = X8[tok * 256u + tid];
+    uint base_i = tid * 8u;
+    sh[base_i + 0u] = uintBitsToFloat((v.x & 0xffffu) << 16u);
+    sh[base_i + 1u] = uintBitsToFloat(v.x & 0xffff0000u);
+    sh[base_i + 2u] = uintBitsToFloat((v.y & 0xffffu) << 16u);
+    sh[base_i + 3u] = uintBitsToFloat(v.y & 0xffff0000u);
+    sh[base_i + 4u] = uintBitsToFloat((v.z & 0xffffu) << 16u);
+    sh[base_i + 5u] = uintBitsToFloat(v.z & 0xffff0000u);
+    sh[base_i + 6u] = uintBitsToFloat((v.w & 0xffffu) << 16u);
+    sh[base_i + 7u] = uintBitsToFloat(v.w & 0xffff0000u);
+    barrier();
+
+    // 2. 11-stage in-place FWHT-2048 (unnormalized; constant scale cancels in argmax/top-K)
+    for (uint h = 1u; h < 2048u; h <<= 1u) {
+        uint h2 = h << 1u;
+        uint mask = h - 1u;
+        for (uint j = 0u; j < 4u; ++j) {
+            uint pair = tid + j * 256u;
+            uint blk = pair / h;
+            uint idx = pair & mask;
+            uint i0 = blk * h2 + idx;
+            uint i1 = i0 + h;
+            float a = sh[i0];
+            float b = sh[i1];
+            sh[i0] = a + b;
+            sh[i1] = a - b;
+        }
+        barrier();
+    }
+
+    // 3. Find max |sh| across 2048 elements
+    float m = 0.0;
+    for (uint j = 0u; j < 8u; ++j) {
+        m = max(m, abs(sh[base_i + j]));
+    }
+    s_max[tid] = m;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) s_max[tid] = max(s_max[tid], s_max[tid + s]);
+        barrier();
+    }
+    float max_abs = s_max[0];
+    float inv_scale = (max_abs > 0.0) ? (7.0 / max_abs) : 0.0;
+
+    // 4. Quantize to signed 4-bit q in [-7, +7], shift q_u = q + 8 in [1, 15], pack 4 bit-planes
+    uint out_base = tok * 260u;
+    if (tid < 64u) {
+        uint p0 = 0u, p1 = 0u, p2 = 0u, p3 = 0u;
+        uint off = tid * 32u;
+        for (uint b = 0u; b < 32u; ++b) {
+            float val = sh[off + b] * inv_scale;
+            int q = clamp(int(roundEven(val)), -7, 7);
+            uint qu = uint(q + 8);
+            uint bit = 1u << b;
+            if ((qu & 1u) != 0u) p0 |= bit;
+            if ((qu & 2u) != 0u) p1 |= bit;
+            if ((qu & 4u) != 0u) p2 |= bit;
+            if ((qu & 8u) != 0u) p3 |= bit;
+        }
+        HX[out_base + tid] = p0;
+        HX[out_base + 64u + tid] = p1;
+        HX[out_base + 128u + tid] = p2;
+        HX[out_base + 192u + tid] = p3;
+        s_pop[tid] = bitCount(p0) + (bitCount(p1) << 1) + (bitCount(p2) << 2) + (bitCount(p3) << 3);
+    }
+    barrier();
+
+    if (tid == 0u) {
+        int tot = 0;
+        for (uint i = 0u; i < 64u; ++i) tot += s_pop[i];
+        HX[out_base + 256u] = uint(tot - 8 * 2048);
+        HX[out_base + 257u] = 0u;
+        HX[out_base + 258u] = 0u;
+        HX[out_base + 259u] = 0u;
+    }
+}

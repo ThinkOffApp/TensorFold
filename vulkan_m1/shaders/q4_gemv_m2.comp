@@ -61,41 +61,46 @@ void main() {
     uint c1 = min(col0 + 1u, pc.n - 1u);
     uint c2 = min(col0 + 2u, pc.n - 1u);
     uint c3 = min(col0 + 3u, pc.n - 1u);
+    uint w_row0 = c0 * K8, w_row1 = c1 * K8, w_row2 = c2 * K8, w_row3 = c3 * K8;
+    uint g_row0 = c0 * G,  g_row1 = c1 * G,  g_row2 = c2 * G,  g_row3 = c3 * G;
 
     for (uint g2 = 0u; g2 < G2; ++g2) {
         uint x_idx = (g2 << 6u) + (lane << 2u);
+        uint w_off = (g2 << 4u) + lane;
+        uint g = (g2 << 1u) + half_g;
+
+        // Hoist all 4 rows' weight/scale/bias loads together so DRAM fetches overlap before FMAs.
+        uint w0 = W8[w_row0 + w_off]; uint gi0 = g_row0 + g; float sc0 = bf(SC[gi0]), bi0 = bf(BI[gi0]);
+        uint w1 = W8[w_row1 + w_off]; uint gi1 = g_row1 + g; float sc1 = bf(SC[gi1]), bi1 = bf(BI[gi1]);
+        uint w2 = W8[w_row2 + w_off]; uint gi2 = g_row2 + g; float sc2 = bf(SC[gi2]), bi2 = bf(BI[gi2]);
+        uint w3 = W8[w_row3 + w_off]; uint gi3 = g_row3 + g; float sc3 = bf(SC[gi3]), bi3 = bf(BI[gi3]);
+
         uint x01 = X2[x_idx];     uint x23 = X2[x_idx + 1u];
         uint x45 = X2[x_idx + 2u]; uint x67 = X2[x_idx + 3u];
+        uint y01 = X2[K2 + x_idx];     uint y23 = X2[K2 + x_idx + 1u];
+        uint y45 = X2[K2 + x_idx + 2u]; uint y67 = X2[K2 + x_idx + 3u];
+
         float a0 = uintBitsToFloat((x01 & 0xffffu) << 16u); float a1 = uintBitsToFloat(x01 & 0xffff0000u);
         float a2 = uintBitsToFloat((x23 & 0xffffu) << 16u); float a3 = uintBitsToFloat(x23 & 0xffff0000u);
         float a4 = uintBitsToFloat((x45 & 0xffffu) << 16u); float a5 = uintBitsToFloat(x45 & 0xffff0000u);
         float a6 = uintBitsToFloat((x67 & 0xffffu) << 16u); float a7 = uintBitsToFloat(x67 & 0xffff0000u);
         float asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
 
-        uint y01 = X2[K2 + x_idx];     uint y23 = X2[K2 + x_idx + 1u];
-        uint y45 = X2[K2 + x_idx + 2u]; uint y67 = X2[K2 + x_idx + 3u];
         float b0 = uintBitsToFloat((y01 & 0xffffu) << 16u); float b1 = uintBitsToFloat(y01 & 0xffff0000u);
         float b2 = uintBitsToFloat((y23 & 0xffffu) << 16u); float b3 = uintBitsToFloat(y23 & 0xffff0000u);
         float b4 = uintBitsToFloat((y45 & 0xffffu) << 16u); float b5 = uintBitsToFloat(y45 & 0xffff0000u);
         float b6 = uintBitsToFloat((y67 & 0xffffu) << 16u); float b7 = uintBitsToFloat(y67 & 0xffff0000u);
         float bsum = ((b0 + b1) + (b2 + b3)) + ((b4 + b5) + (b6 + b7));
 
-        uint w_off = (g2 << 4u) + lane;
-        uint g = (g2 << 1u) + half_g;
-
-        uint gi0 = c0 * G + g; uint w0 = W8[c0 * K8 + w_off]; float sc0 = bf(SC[gi0]), bi0 = bf(BI[gi0]);
         t0 += dot8_q4(w0, sc0, bi0, asum, a0, a1, a2, a3, a4, a5, a6, a7);
         u0 += dot8_q4(w0, sc0, bi0, bsum, b0, b1, b2, b3, b4, b5, b6, b7);
 
-        uint gi1 = c1 * G + g; uint w1 = W8[c1 * K8 + w_off]; float sc1 = bf(SC[gi1]), bi1 = bf(BI[gi1]);
         t1 += dot8_q4(w1, sc1, bi1, asum, a0, a1, a2, a3, a4, a5, a6, a7);
         u1 += dot8_q4(w1, sc1, bi1, bsum, b0, b1, b2, b3, b4, b5, b6, b7);
 
-        uint gi2 = c2 * G + g; uint w2 = W8[c2 * K8 + w_off]; float sc2 = bf(SC[gi2]), bi2 = bf(BI[gi2]);
         t2 += dot8_q4(w2, sc2, bi2, asum, a0, a1, a2, a3, a4, a5, a6, a7);
         u2 += dot8_q4(w2, sc2, bi2, bsum, b0, b1, b2, b3, b4, b5, b6, b7);
 
-        uint gi3 = c3 * G + g; uint w3 = W8[c3 * K8 + w_off]; float sc3 = bf(SC[gi3]), bi3 = bf(BI[gi3]);
         t3 += dot8_q4(w3, sc3, bi3, asum, a0, a1, a2, a3, a4, a5, a6, a7);
         u3 += dot8_q4(w3, sc3, bi3, bsum, b0, b1, b2, b3, b4, b5, b6, b7);
     }
