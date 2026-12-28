@@ -81,6 +81,8 @@ void main() {
         uint g_off = (g2 << 1u) + half_g;
         uint w_off = (g2 << 5u) + (lane << 1u);
 
+        // Tail rows already clamp to the final valid weight row. Keep accumulation
+        // and subgroup shuffles uniform, then mask only the output stores.
         uvec2 w0 = word2(c0 * K4 + w_off); uint gi0 = c0 * G + g_off; float sc0 = bf(SC[gi0]), bi0 = bf(BI[gi0]);
         uvec2 w1 = word2(c1 * K4 + w_off); uint gi1 = c1 * G + g_off; float sc1 = bf(SC[gi1]), bi1 = bf(BI[gi1]);
         uvec2 w2 = word2(c2 * K4 + w_off); uint gi2 = c2 * G + g_off; float sc2 = bf(SC[gi2]), bi2 = bf(BI[gi2]);
@@ -98,18 +100,18 @@ void main() {
             float asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
 
             t0[m] += dot8_q8(w0, sc0, bi0, asum, a0, a1, a2, a3, a4, a5, a6, a7);
-            if (n_rows > 1u) t1[m] += dot8_q8(w1, sc1, bi1, asum, a0, a1, a2, a3, a4, a5, a6, a7);
-            if (n_rows > 2u) t2[m] += dot8_q8(w2, sc2, bi2, asum, a0, a1, a2, a3, a4, a5, a6, a7);
-            if (n_rows > 3u) t3[m] += dot8_q8(w3, sc3, bi3, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+            t1[m] += dot8_q8(w1, sc1, bi1, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+            t2[m] += dot8_q8(w2, sc2, bi2, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+            t3[m] += dot8_q8(w3, sc3, bi3, asum, a0, a1, a2, a3, a4, a5, a6, a7);
         }
     }
 
     for (uint m = 0u; m < 4u; ++m) {
         if (m >= cnt) break;
         float r0 = xor_reduce16(t0[m]);
-        float r1 = (n_rows > 1u) ? xor_reduce16(t1[m]) : 0.0;
-        float r2 = (n_rows > 2u) ? xor_reduce16(t2[m]) : 0.0;
-        float r3 = (n_rows > 3u) ? xor_reduce16(t3[m]) : 0.0;
+        float r1 = xor_reduce16(t1[m]);
+        float r2 = xor_reduce16(t2[m]);
+        float r3 = xor_reduce16(t3[m]);
         if (lane == 0u) {
             uint y_base = (tok0 + m) * pc.y_stride + pc.out_offset;
             uint16_t v0 = to_bf16(r0);

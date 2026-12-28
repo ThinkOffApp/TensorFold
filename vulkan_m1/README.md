@@ -154,6 +154,13 @@ Debugging switches read by `vk_dense.zig`: `TF_VK_DENSE_LAYERS` (run only the fi
 `TF_VK_DENSE_DUMP=<folder>` (write the scratch buffers after each forward), `TF_VK_DENSE_SYNC=1` (one submit a
 dispatch).
 
+To check the batched Q8 reduction, run a fresh dense chat with a 4–32 token prompt,
+`TF_VK_DENSE_BITS=8 TF_VK_DENSE_LAYERS=1 TF_VK_CHAT_MAX_TOKENS=1 TF_VK_DENSE_DUMP=<folder>`.
+Copy `act.bf16` and `y.bf16` to the host and run
+`python3 check_dense_projection.py <same-checkpoint> <folder>` from this directory.
+Each group of output rows must stay within 1% relative L2 error. A single generated token
+keeps the decode pass from overwriting the prefill dump.
+
 ## Chunked prefill
 
 By default the prompt is prefilled the way replies are decoded: one pass through all 40 layers per token (per
