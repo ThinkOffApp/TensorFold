@@ -154,7 +154,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     const want_max_ctx: u32 = blk: {
         if (std.c.getenv("TF_VK_MAX_CTX")) |v| {
             const parsed = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 2048;
-            break :blk @max(@as(u32, 256), @min(@as(u32, 4096), parsed));
+            break :blk @max(@as(u32, 256), @min(@as(u32, 16384), parsed));
         }
         break :blk 2048;
     };
