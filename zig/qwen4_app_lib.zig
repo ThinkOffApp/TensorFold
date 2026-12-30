@@ -689,7 +689,9 @@ fn prefillPlain(s: *Session, ids: []const u32, head: ?*Draft) !void {
     var at: usize = 0;
     var win: usize = 0;
     while (at < ids.len) : (win += 1) {
-        const end = @min(ids.len, at + 16);
+        // A full 16-row window overflows the scratch arena in the routed-expert layers (16 rows x 9 expert slots
+        // at once, Qwen4ScratchFull), and a turn of exactly 16 new tokens takes this path, so steps are 8 rows.
+        const end = @min(ids.len, at + 8);
         const t0 = if (log_stats) PrefillSnap.capture(s.e, &s.commands) else PrefillSnap{};
         try s.e.forward(&.{.{ .state = &s.slot.state, .tokens = ids[at..end] }}, E.NoDraw{}, &p);
         try s.e.keep(s.slot, end - at);
