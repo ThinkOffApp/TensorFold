@@ -53,13 +53,14 @@ void main() {
     uint slot = gl_WorkGroupID.y;
     uint n_slots = pc.slots & 255u;
     uint slot_mask = pc.slots >> 8u;
-    if (col0 >= pc.n || slot >= n_slots) return;
+    if (gl_WorkGroupID.x * 4u >= pc.n || slot >= n_slots) return;
+    bool in_bounds = (col0 < pc.n);
     if (slot_mask != 0u && ((slot_mask >> slot) & 1u) == 0u) return;
 
     uint eid = IDS[slot];
     uint pslot = SLOT_MAP[eid];
     if (pslot == 0xffffffffu) {
-        if (lane == 0u) {
+        if (in_bounds && lane == 0u) {
             OUT[slot * pc.n + col0] = uint16_t(0u);
             if (col0 + 1u < pc.n) OUT[slot * pc.n + col0 + 1u] = uint16_t(0u);
         }
@@ -86,7 +87,7 @@ void main() {
     uint s1_row = s_base + c1 * ks;
 
     float t0 = 0.0, t1 = 0.0;
-    if (use_hi) {
+    if (in_bounds && use_hi) {
         for (uint blk = lane; blk < ks; blk += 32u) {
             uint xoff = x8_base + (blk << 1u);
             uvec4 xa = X8[xoff];
@@ -110,7 +111,7 @@ void main() {
                      + dot8_q2(p1 >> 16u, a8, a9, a10, a11, a12, a13, a14, a15);
             t1 = fma(d1, fp8_e4m3(S[s1_row + blk]), t1);
         }
-    } else {
+    } else if (in_bounds) {
         for (uint blk = lane; blk < ks; blk += 32u) {
             uint xoff = x8_base + (blk << 1u);
             uvec4 xa = X8[xoff];
@@ -139,7 +140,7 @@ void main() {
     t0 = xor_reduce32(t0) * gs;
     t1 = xor_reduce32(t1) * gs;
 
-    if (lane == 0u) {
+    if (in_bounds && lane == 0u) {
         OUT[slot * pc.n + col0] = to_bf16(t0);
         if (col0 + 1u < pc.n) OUT[slot * pc.n + col0 + 1u] = to_bf16(t1);
     }

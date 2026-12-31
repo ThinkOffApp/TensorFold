@@ -26,20 +26,22 @@ void main() {
     uint warp = tid >> 5u; // 0..7
     uint total_cols = pc.experts + 1u;
 
-    for (uint col = warp; col < total_cols; col += 8u) {
+    for (uint col_base = 0u; col_base < total_cols; col_base += 8u) {
+        uint col = col_base + warp;
+        bool in_bounds = (col < total_cols);
         float acc = 0.0;
         if (col < pc.experts) {
             uint base = col * pc.k;
             for (uint i = lane; i < pc.k; i += 32u) {
                 acc = fma(bf(X[i]), bf(RW[base + i]), acc);
             }
-        } else {
+        } else if (in_bounds) {
             for (uint i = lane; i < pc.k; i += 32u) {
                 acc = fma(bf(X[i]), bf(GW[i]), acc);
             }
         }
         float sum = xor_reduce32(acc);
-        if (lane == 0u) sh_logits[col] = sum;
+        if (in_bounds && lane == 0u) sh_logits[col] = sum;
     }
     barrier();
 

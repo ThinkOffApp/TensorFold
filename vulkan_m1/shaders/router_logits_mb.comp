@@ -5,6 +5,7 @@
 // Reads BF16 router weights ONCE per 4 tokens! 100% bit-identical to router_logits_m2.comp.
 // Dispatch: ((experts + 1 + 1) / 2, (n_tok + 3) / 4, 1) with 64 threads/group.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+shared vec4 sh_xr[64];
 
 layout(set = 0, binding = 0) readonly buffer XBuf { uint X2[]; };       // [n_tok * K/2] packed 2x bf16
 layout(set = 0, binding = 1) readonly buffer RwBuf { uint RW2[]; };     // [256 * K/2]
@@ -24,7 +25,8 @@ void main() {
     uint lane = gl_LocalInvocationID.x & 31u; // 0..31
     uint col = gl_WorkGroupID.x * 2u + warp;
     uint loc0 = gl_WorkGroupID.y * 4u;
-    if (col > pc.experts || loc0 >= pc.n_tok) return;
+    if (gl_WorkGroupID.x * 2u > pc.experts || loc0 >= pc.n_tok) return;
+    bool in_bounds = (col <= pc.experts);
 
     uint cnt = min(4u, pc.n_tok - loc0);
     uint tok0 = pc.tok_off + loc0;
@@ -46,7 +48,7 @@ void main() {
                 w_cur = w_next;
             }
         }
-    } else {
+    } else if (in_bounds) {
         if (lane < k2) {
             uint w_cur = GW2[lane];
             for (uint i = lane; i < k2; i += 32u) {
@@ -61,12 +63,20 @@ void main() {
             }
         }
     }
-    acc += subgroupShuffleXor(acc, 16u);
+    if (gl_SubgroupSize >= 32u) {
+        acc += subgroupShuffleXor(acc, 16u);
+    } else {
+        uint tid = gl_LocalInvocationID.x;
+        sh_xr[tid] = acc;
+        barrier();
+        acc += sh_xr[tid ^ 16u];
+        barrier();
+    }
     acc += subgroupShuffleXor(acc, 8u);
     acc += subgroupShuffleXor(acc, 4u);
     acc += subgroupShuffleXor(acc, 2u);
     acc += subgroupShuffleXor(acc, 1u);
-    if (lane == 0u) {
+    if (in_bounds && lane == 0u) {
         LOGS[tok0 * pc.out_stride + col] = acc.x;
         if (cnt > 1u) LOGS[(tok0 + 1u) * pc.out_stride + col] = acc.y;
         if (cnt > 2u) LOGS[(tok0 + 2u) * pc.out_stride + col] = acc.z;

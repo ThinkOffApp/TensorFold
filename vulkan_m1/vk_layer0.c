@@ -4,6 +4,7 @@
 #include <sched.h>
 #include <time.h>
 #include "vk_layer0.h"
+#include "sg_lane_check_spv.h"
 #include <vulkan/vulkan.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -144,6 +145,191 @@ int32_t tf_vk_l0_probe_limits(uint64_t *max_range, uint64_t *offset_align) {
     return rc;
 }
 
+static int tf_vk_l0_check_subgroup_lanes(VkCtx *c, const char *dev_name, uint32_t prop_sg) {
+    const uint32_t sizes[4] = { 32u, 64u, 128u, 256u };
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    uint32_t *mapped = NULL;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VkDescriptorPool dpool = VK_NULL_HANDLE;
+    VkDescriptorSet dset = VK_NULL_HANDLE;
+    VkPipelineLayout pl = VK_NULL_HANDLE;
+    VkShaderModule sm = VK_NULL_HANDLE;
+    int ok = 0;
+
+    VkBufferCreateInfo bci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = 16,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+    };
+    if (vkCreateBuffer(c->device, &bci, NULL, &buf) != VK_SUCCESS) goto done;
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(c->device, buf, &mr);
+    uint32_t mem_idx = UINT32_MAX;
+    const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    for (uint32_t i = 0; i < c->mem_props.memoryTypeCount; ++i) {
+        if ((mr.memoryTypeBits & (1u << i)) && (c->mem_props.memoryTypes[i].propertyFlags & want) == want) {
+            mem_idx = i;
+            break;
+        }
+    }
+    if (mem_idx == UINT32_MAX) goto done;
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = mr.size,
+        .memoryTypeIndex = mem_idx,
+    };
+    if (vkAllocateMemory(c->device, &mai, NULL, &mem) != VK_SUCCESS) goto done;
+    if (vkBindBufferMemory(c->device, buf, mem, 0) != VK_SUCCESS) goto done;
+    if (vkMapMemory(c->device, mem, 0, 16, 0, (void **)&mapped) != VK_SUCCESS) goto done;
+
+    VkDescriptorSetLayoutBinding b0 = {
+        .binding = 0,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .descriptorCount = 1,
+        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+    };
+    VkDescriptorSetLayoutCreateInfo dslci = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = 1,
+        .pBindings = &b0,
+    };
+    if (vkCreateDescriptorSetLayout(c->device, &dslci, NULL, &dsl) != VK_SUCCESS) goto done;
+    VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 };
+    VkDescriptorPoolCreateInfo dpci = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = 1,
+        .poolSizeCount = 1,
+        .pPoolSizes = &dps,
+    };
+    if (vkCreateDescriptorPool(c->device, &dpci, NULL, &dpool) != VK_SUCCESS) goto done;
+    VkDescriptorSetAllocateInfo dsai = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = dpool,
+        .descriptorSetCount = 1,
+        .pSetLayouts = &dsl,
+    };
+    if (vkAllocateDescriptorSets(c->device, &dsai, &dset) != VK_SUCCESS) goto done;
+    VkDescriptorBufferInfo dbi = { .buffer = buf, .offset = 0, .range = 16 };
+    VkWriteDescriptorSet wds = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = dset,
+        .dstBinding = 0,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .pBufferInfo = &dbi,
+    };
+    vkUpdateDescriptorSets(c->device, 1, &wds, 0, NULL);
+
+    VkPipelineLayoutCreateInfo plci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1,
+        .pSetLayouts = &dsl,
+    };
+    if (vkCreatePipelineLayout(c->device, &plci, NULL, &pl) != VK_SUCCESS) goto done;
+    VkShaderModuleCreateInfo smci = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = sizeof(k_sg_lane_check_spv),
+        .pCode = k_sg_lane_check_spv,
+    };
+    if (vkCreateShaderModule(c->device, &smci, NULL, &sm) != VK_SUCCESS) goto done;
+
+    uint32_t obs_sg[4] = {0, 0, 0, 0};
+    uint32_t fails[4] = {0, 0, 0, 0};
+    uint32_t first_idx[4] = {0, 0, 0, 0};
+    uint32_t first_lid[4] = {0, 0, 0, 0};
+    int any_fail = 0;
+
+    for (int i = 0; i < 4; ++i) {
+        uint32_t wg_sz = sizes[i];
+        VkSpecializationMapEntry sme = { .constantID = 0, .offset = 0, .size = sizeof(uint32_t) };
+        VkSpecializationInfo si = {
+            .mapEntryCount = 1,
+            .pMapEntries = &sme,
+            .dataSize = sizeof(uint32_t),
+            .pData = &wg_sz,
+        };
+        VkComputePipelineCreateInfo cpci = {
+            .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            .stage = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                .module = sm,
+                .pName = "main",
+                .pSpecializationInfo = &si,
+            },
+            .layout = pl,
+        };
+        VkPipeline pipe = VK_NULL_HANDLE;
+        if (vkCreateComputePipelines(c->device, VK_NULL_HANDLE, 1, &cpci, NULL, &pipe) != VK_SUCCESS) goto done;
+
+        mapped[0] = 0; mapped[1] = 0; mapped[2] = 0; mapped[3] = 0;
+        vkResetCommandBuffer(c->cmd, 0);
+        VkCommandBufferBeginInfo cbbi = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+        };
+        if (vkBeginCommandBuffer(c->cmd, &cbbi) != VK_SUCCESS) { vkDestroyPipeline(c->device, pipe, NULL); goto done; }
+        vkCmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+        vkCmdBindDescriptorSets(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &dset, 0, NULL);
+        vkCmdDispatch(c->cmd, 1, 1, 1);
+        VkMemoryBarrier mb = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+        };
+        vkCmdPipelineBarrier(c->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &mb, 0, NULL, 0, NULL);
+        if (vkEndCommandBuffer(c->cmd) != VK_SUCCESS) { vkDestroyPipeline(c->device, pipe, NULL); goto done; }
+
+        vkResetFences(c->device, 1, &c->fence);
+        VkSubmitInfo sub = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &c->cmd,
+        };
+        VkResult sr = vkQueueSubmit(c->queue, 1, &sub, c->fence);
+        if (sr == VK_SUCCESS) sr = vkWaitForFences(c->device, 1, &c->fence, VK_TRUE, UINT64_MAX);
+        vkDestroyPipeline(c->device, pipe, NULL);
+        if (sr != VK_SUCCESS) goto done;
+
+        fails[i] = mapped[0];
+        obs_sg[i] = mapped[1];
+        first_idx[i] = mapped[2];
+        first_lid[i] = mapped[3];
+        if (fails[i] != 0u || obs_sg[i] < 16u) any_fail = 1;
+    }
+
+    fprintf(stderr, "VK_SG_LANE_CHECK device=\"%s\" prop_sg=%u "
+            "sz32=%s(sg=%u) sz64=%s(sg=%u) sz128=%s(sg=%u) sz256=%s(sg=%u)\n",
+            dev_name, prop_sg,
+            (fails[0] == 0u && obs_sg[0] >= 16u) ? "ok" : "FAIL", obs_sg[0],
+            (fails[1] == 0u && obs_sg[1] >= 16u) ? "ok" : "FAIL", obs_sg[1],
+            (fails[2] == 0u && obs_sg[2] >= 16u) ? "ok" : "FAIL", obs_sg[2],
+            (fails[3] == 0u && obs_sg[3] >= 16u) ? "ok" : "FAIL", obs_sg[3]);
+    if (any_fail) {
+        for (int i = 0; i < 4; ++i) {
+            if (fails[i] != 0u || obs_sg[i] < 16u) {
+                fprintf(stderr, "VK_UNSUPPORTED: subgroup lane check failed for local_size_x=%u "
+                        "(fails=%u observed_sg=%u first_idx=%u first_sg_id=%u device=\"%s\")\n",
+                        sizes[i], fails[i], obs_sg[i], first_idx[i], first_lid[i], dev_name);
+            }
+        }
+        goto done;
+    }
+    ok = 1;
+
+done:
+    if (sm) vkDestroyShaderModule(c->device, sm, NULL);
+    if (pl) vkDestroyPipelineLayout(c->device, pl, NULL);
+    if (dpool) vkDestroyDescriptorPool(c->device, dpool, NULL);
+    if (dsl) vkDestroyDescriptorSetLayout(c->device, dsl, NULL);
+    if (mapped) vkUnmapMemory(c->device, mem);
+    if (buf) vkDestroyBuffer(c->device, buf, NULL);
+    if (mem) vkFreeMemory(c->device, mem, NULL);
+    return ok ? 0 : -1;
+}
+
 void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     return tf_vk_l0_open_arrays(pipes, pipe_count, NULL, 1);
 }
@@ -224,6 +410,19 @@ void *tf_vk_l0_open_arrays(const TfVkSpv *pipes, uint32_t pipe_count, const uint
             goto fail;
         }
         array_sets_room = 32 * 2 * array_count;
+    }
+
+    if (sg.subgroupSize < 16u) {
+        fprintf(stderr, "VK_UNSUPPORTED: subgroup size %u < 16 (device=\"%s\")\n",
+                sg.subgroupSize, props2.properties.deviceName);
+        goto fail;
+    }
+    if ((sg.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) == 0u ||
+        (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) == 0u) {
+        fprintf(stderr, "VK_UNSUPPORTED: compute subgroup shuffle not supported "
+                "(sg_ops=0x%x stages=0x%x device=\"%s\")\n",
+                sg.supportedOperations, sg.supportedStages, props2.properties.deviceName);
+        goto fail;
     }
 
     uint32_t nq = 0;
@@ -362,6 +561,7 @@ void *tf_vk_l0_open_arrays(const TfVkSpv *pipes, uint32_t pipe_count, const uint
     CHECK(vkAllocateCommandBuffers(c->device, &scbai, c->static_cmds));
     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     CHECK(vkCreateFence(c->device, &fci, NULL, &c->fence));
+    if (tf_vk_l0_check_subgroup_lanes(c, props2.properties.deviceName, sg.subgroupSize) != 0) goto fail;
     VkQueryPoolCreateInfo qpci = {
         .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
         .queryType = VK_QUERY_TYPE_TIMESTAMP,

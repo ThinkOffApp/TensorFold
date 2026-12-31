@@ -53,8 +53,22 @@ float fp8_e4m3(uint8_t code) {
     return uintBitsToFloat(sign | ((e + 120u) << 23u) | (m << 20u));
 }
 
+shared float _xr32_shm[256];
+
 float xor_reduce32(float v) {
-    v += subgroupShuffleXor(v, 16u);
+    if (gl_SubgroupSize >= 32u) {
+        v += subgroupShuffleXor(v, 16u);
+        v += subgroupShuffleXor(v, 8u);
+        v += subgroupShuffleXor(v, 4u);
+        v += subgroupShuffleXor(v, 2u);
+        v += subgroupShuffleXor(v, 1u);
+        return v;
+    }
+    uint tid = gl_LocalInvocationIndex;
+    _xr32_shm[tid] = v;
+    barrier();
+    v += _xr32_shm[tid ^ 16u];
+    barrier();
     v += subgroupShuffleXor(v, 8u);
     v += subgroupShuffleXor(v, 4u);
     v += subgroupShuffleXor(v, 2u);

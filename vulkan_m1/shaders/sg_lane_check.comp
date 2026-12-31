@@ -1,0 +1,27 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+
+// Startup probe verifying gl_SubgroupInvocationID == gl_LocalInvocationIndex % gl_SubgroupSize
+// and gl_SubgroupSize >= 16 across workgroup sizes 32, 64, 128, and 256 (via spec constant 0).
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer OutBuf {
+    uint fail_count;
+    uint observed_sg;
+    uint first_idx;
+    uint first_sg_id;
+};
+
+void main() {
+    uint idx = gl_LocalInvocationIndex;
+    uint sg = gl_SubgroupSize;
+    uint lid = gl_SubgroupInvocationID;
+    if (idx == 0u) observed_sg = sg;
+    if (sg < 16u || lid != (idx % sg)) {
+        uint prev = atomicAdd(fail_count, 1u);
+        if (prev == 0u) {
+            first_idx = idx;
+            first_sg_id = lid;
+        }
+    }
+}

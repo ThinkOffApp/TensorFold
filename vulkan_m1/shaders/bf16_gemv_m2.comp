@@ -21,6 +21,7 @@ layout(push_constant) uniform PC {
 
 const uint GT = 128u;
 shared vec2 sh_sum[GT];
+shared vec2 sh_xr[256];
 
 void main() {
     uint d = gl_LocalInvocationID.x;
@@ -42,7 +43,14 @@ void main() {
             vec2 x0 = vec2(bf(X[k0]), bf(X[K + k0]));
             vec2 x1 = vec2(bf(X[k1]), bf(X[K + k1]));
             precise vec2 v = fma(x1, vec2(w1), fma(x0, vec2(w0), vec2(0.0)));
-            v += subgroupShuffleXor(v, 16u);
+            if (gl_SubgroupSize >= 32u) {
+                v += subgroupShuffleXor(v, 16u);
+            } else {
+                sh_xr[d] = v;
+                barrier();
+                v += sh_xr[d ^ 16u];
+                barrier();
+            }
             v += subgroupShuffleXor(v, 8u);
             v += subgroupShuffleXor(v, 4u);
             v += subgroupShuffleXor(v, 2u);

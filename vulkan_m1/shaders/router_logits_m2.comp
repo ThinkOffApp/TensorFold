@@ -21,7 +21,8 @@ void main() {
     uint warp = gl_LocalInvocationID.x >> 5u; // 0..1
     uint lane = gl_LocalInvocationID.x & 31u; // 0..31
     uint col = gl_WorkGroupID.x * 2u + warp;
-    if (col > pc.experts) return;
+    if (gl_WorkGroupID.x * 2u > pc.experts) return;
+    bool in_bounds = (col <= pc.experts);
 
     uint k2 = pc.k >> 1u;
     float acc0 = 0.0;
@@ -39,7 +40,7 @@ void main() {
             acc1 = fma(uintBitsToFloat((xv1 & 0xffffu) << 16u), w0, acc1);
             acc1 = fma(uintBitsToFloat(xv1 & 0xffff0000u), w1, acc1);
         }
-    } else {
+    } else if (in_bounds) {
         for (uint i = lane; i < k2; i += 32u) {
             uint wv = GW2[i];
             float w0 = uintBitsToFloat((wv & 0xffffu) << 16u);
@@ -54,7 +55,7 @@ void main() {
     }
     float sum0 = xor_reduce32(acc0);
     float sum1 = xor_reduce32(acc1);
-    if (lane == 0u) {
+    if (in_bounds && lane == 0u) {
         LOGS[col] = sum0;
         LOGS[pc.out_stride + col] = sum1;
     }
